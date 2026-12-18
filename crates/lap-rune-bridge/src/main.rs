@@ -95,6 +95,12 @@ struct Cli {
     open_url: Option<String>,
     video_prepare: Option<PathBuf>,
     video_cache_dir: Option<PathBuf>,
+    clear_video_cache: Option<PathBuf>,
+    dir_thumbs: Option<String>,
+    cache_migration: Option<String>,
+    cache_migration_count: Option<PathBuf>,
+    cache_migration_cancel_after: Option<u64>,
+    cache_migration_allow_missing: bool,
     diagnostics: bool,
     check_access: Option<PathBuf>,
     index_album: Option<i64>,
@@ -221,6 +227,12 @@ fn parse_args() -> Result<Cli, String> {
     let mut open_url: Option<String> = None;
     let mut video_prepare: Option<PathBuf> = None;
     let mut video_cache_dir: Option<PathBuf> = None;
+    let mut clear_video_cache: Option<PathBuf> = None;
+    let mut dir_thumbs: Option<String> = None;
+    let mut cache_migration: Option<String> = None;
+    let mut cache_migration_count: Option<PathBuf> = None;
+    let mut cache_migration_cancel_after: Option<u64> = None;
+    let mut cache_migration_allow_missing = false;
     let mut diagnostics = false;
     let mut check_access: Option<PathBuf> = None;
     let mut index_album: Option<i64> = None;
@@ -831,6 +843,22 @@ fn parse_args() -> Result<Cli, String> {
             "--video-cache-dir" => {
                 if let Some(value) = args.get(i + 1) { video_cache_dir = Some(PathBuf::from(value)); i += 1; }
             }
+            "--clear-video-cache" => {
+                if let Some(value) = args.get(i + 1) { clear_video_cache = Some(PathBuf::from(value)); i += 1; }
+            }
+            "--dir-thumbs" => {
+                if let Some(value) = args.get(i + 1) { dir_thumbs = Some(value.clone()); i += 1; }
+            }
+            "--cache-migration" => {
+                if let Some(value) = args.get(i + 1) { cache_migration = Some(value.clone()); i += 1; }
+            }
+            "--cache-migration-count" => {
+                if let Some(value) = args.get(i + 1) { cache_migration_count = Some(PathBuf::from(value)); i += 1; }
+            }
+            "--cache-migration-cancel-after" => {
+                if let Some(value) = args.get(i + 1) { cache_migration_cancel_after = value.parse().ok(); i += 1; }
+            }
+            "--cache-migration-allow-missing" => cache_migration_allow_missing = true,
             "--diagnostics" => diagnostics = true,
             "--check-access" => {
                 if let Some(value) = args.get(i + 1) { check_access = Some(PathBuf::from(value)); i += 1; }
@@ -1002,6 +1030,12 @@ fn parse_args() -> Result<Cli, String> {
         open_url,
         video_prepare,
         video_cache_dir,
+        clear_video_cache,
+        dir_thumbs,
+        cache_migration,
+        cache_migration_count,
+        cache_migration_cancel_after,
+        cache_migration_allow_missing,
         diagnostics,
         check_access,
         index_album,
@@ -4375,6 +4409,38 @@ fn main() {
             Err(error) => format!("VideoPrepare unavailable: {error}"),
         }
     } else { "VideoPrepare: not requested".to_string() };
+    let video_extra_line = if let Some(dir) = &cli.clear_video_cache {
+        let (files, bytes) = lap_core::clear_video_cache(dir);
+        format!("ClearVideoCache: dir={} removed_files={files} removed_bytes={bytes}", dir.display())
+    } else if let Some(spec) = &cli.dir_thumbs {
+        let parts: Vec<&str> = spec.splitn(3, ':').collect();
+        if parts.len() >= 2 {
+            let size = parts.get(2).and_then(|v| v.parse::<u32>().ok()).unwrap_or(256);
+            match lap_core::generate_directory_thumbnails(Path::new(parts[0]), Path::new(parts[1]), size) {
+                Ok(s) => format!("DirThumbs: src={} out={} size={size} visited={} written={} skipped={}", parts[0], parts[1], s.visited, s.written, s.skipped),
+                Err(error) => format!("DirThumbs unavailable: {error}"),
+            }
+        } else { "DirThumbs unavailable: expected <src>:<out>[:size]".to_string() }
+    } else if let Some(spec) = &cli.cache_migration {
+        if let Some((src, dst)) = spec.split_once(':') {
+            let cancel_after = cli.cache_migration_cancel_after;
+            let seen = std::cell::Cell::new(0u64);
+            match lap_core::migrate_cache_dir(Path::new(src), Path::new(dst), cli.cache_migration_allow_missing, || {
+                seen.set(seen.get() + 1);
+                cancel_after.is_some_and(|limit| seen.get() > limit)
+            }) {
+                Ok(o) => format!("CacheMigration: files={} bytes={} copied={} cancelled={} allow_missing={}", o.files, o.bytes, o.copied, o.cancelled, o.source_missing_allowed),
+                Err(error) => format!("CacheMigration unavailable: {error}"),
+            }
+        } else {
+            "CacheMigration unavailable: expected <src>:<dst>".to_string()
+        }
+    } else if let Some(dir) = &cli.cache_migration_count {
+        let (files, bytes) = lap_core::cache_migration_count(dir);
+        format!("CacheMigrationCount: dir={} files={files} bytes={bytes}", dir.display())
+    } else {
+        "CacheMigration: not requested".to_string()
+    };
     let diagnostics_line = if cli.diagnostics {
         match lap_core::database_health(&cli.db_path) {
             Ok(h) => format!(
@@ -4779,7 +4845,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{video_prepare_line}\n{diagnostics_line}\n{access_line}\n{native_line}\n{thumb_maint_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{video_prepare_line}\n{video_extra_line}\n{diagnostics_line}\n{access_line}\n{native_line}\n{thumb_maint_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
@@ -5088,6 +5154,10 @@ fn main() {
         || cli.paste_text.is_some()
         || cli.open_url.is_some()
         || cli.video_prepare.is_some()
+        || cli.clear_video_cache.is_some()
+        || cli.dir_thumbs.is_some()
+        || cli.cache_migration.is_some()
+        || cli.cache_migration_count.is_some()
         || cli.diagnostics
         || cli.check_access.is_some()
         || cli.thumb_maint.is_some()

@@ -4494,6 +4494,7 @@ pub struct VideoPrepareOutcome {
     pub bytes: u64,
     pub valid: bool,
     pub reused: bool,
+    pub transcoded: bool,
     pub probe: VideoProbeInfo,
 }
 
@@ -4574,34 +4575,195 @@ where
     if let Ok(meta) = std::fs::metadata(&dest) {
         if meta.len() > 32 * 1024 {
             return Ok(VideoPrepareOutcome {
-                cache_path: dest, bytes: meta.len(), valid: true, reused: true, probe,
+                cache_path: dest, bytes: meta.len(), valid: true, reused: true, transcoded: false, probe,
             });
         }
         let _ = std::fs::remove_file(&dest);
     }
     let tmp = cache_dir.join(format!("{name}.{}.tmp", std::process::id()));
-    let status = std::process::Command::new(ffmpeg)
+    let mut transcoded = false;
+    let remux = std::process::Command::new(ffmpeg)
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(input)
         .args(["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart", "-f", "mp4"])
         .arg(&tmp)
         .status()
         .map_err(|e| format!("ffmpeg prepare: {e}"))?;
-    if !status.success() {
+    let mut bytes = if remux.success() { std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) } else { 0 };
+    if !remux.success() || bytes <= 32 * 1024 {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("ffmpeg prepare failed for {}", input.display()));
+        if cancel() {
+            return Err("cancelled before transcode".to_string());
+        }
+        let transcode = std::process::Command::new(ffmpeg)
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(input)
+            .args(["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", "-f", "mp4"])
+            .arg(&tmp)
+            .status()
+            .map_err(|e| format!("ffmpeg transcode: {e}"))?;
+        if !transcode.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("ffmpeg prepare/transcode failed for {}", input.display()));
+        }
+        transcoded = true;
+        bytes = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     }
     if cancel() {
         let _ = std::fs::remove_file(&tmp);
         return Err("cancelled during prepare".to_string());
     }
-    let bytes = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     if bytes <= 32 * 1024 {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("prepared video below 32KB validation: {bytes} bytes"));
+        return Err(format!("prepared video below 32KB validation after transcode: {bytes} bytes"));
     }
     std::fs::rename(&tmp, &dest).map_err(|e| format!("install video cache: {e}"))?;
-    Ok(VideoPrepareOutcome { cache_path: dest, bytes, valid: true, reused: false, probe })
+    Ok(VideoPrepareOutcome { cache_path: dest, bytes, valid: true, reused: false, transcoded, probe })
+}
+
+pub fn clear_video_cache(cache_dir: &std::path::Path) -> (u64, u64) {
+    let mut files = Vec::new();
+    walk_cache_files(cache_dir, &mut files);
+    let mut removed = 0u64;
+    let mut bytes = 0u64;
+    for (path, size) in files {
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+            bytes += size;
+        }
+    }
+    (removed, bytes)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DirThumbStats {
+    pub visited: u64,
+    pub written: u64,
+    pub skipped: u64,
+}
+
+/// Recursive visible-image directory thumbnail generation (Lap semantics:
+/// preserve relative path with `.jpg` extension under output_dir).
+pub fn generate_directory_thumbnails(
+    dir: &std::path::Path,
+    output_dir: &std::path::Path,
+    size: u32,
+) -> Result<DirThumbStats, String> {
+    if !dir.is_dir() {
+        return Err(format!("directory not found: {}", dir.display()));
+    }
+    std::fs::create_dir_all(output_dir).map_err(|e| format!("create dir thumbs: {e}"))?;
+    fn walk(src: &std::path::Path, root: &std::path::Path, out_root: &std::path::Path, size: u32, stats: &mut DirThumbStats) -> Result<(), String> {
+        let entries = std::fs::read_dir(src).map_err(|e| format!("read dir {}: {e}", src.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') { continue; }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.is_dir() {
+                walk(&path, root, out_root, size, stats)?;
+                continue;
+            }
+            if !meta.is_file() { continue; }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif") {
+                continue;
+            }
+            stats.visited += 1;
+            let Ok(img) = image::open(&path) else { stats.skipped += 1; continue };
+            let scaled = img.thumbnail(size, size);
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            let target = out_root.join(rel).with_extension("jpg");
+            if let Some(parent) = target.parent() { let _ = std::fs::create_dir_all(parent); }
+            let tmp = target.with_extension(format!("jpg.tmp-{}", std::process::id()));
+            let mut bytes = Vec::new();
+            let mut cursor = std::io::Cursor::new(&mut bytes);
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 80);
+            if scaled.write_with_encoder(encoder).is_err() || std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &target).is_err() {
+                stats.skipped += 1;
+                continue;
+            }
+            stats.written += 1;
+        }
+        Ok(())
+    }
+    let mut stats = DirThumbStats::default();
+    walk(dir, dir, output_dir, size, &mut stats)?;
+    Ok(stats)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CacheMigrationOutcome {
+    pub files: u64,
+    pub bytes: u64,
+    pub copied: u64,
+    pub cancelled: bool,
+    pub source_missing_allowed: bool,
+}
+
+pub fn cache_migration_count(root: &std::path::Path) -> (u64, u64) {
+    let mut files = Vec::new();
+    walk_cache_files(root, &mut files);
+    (files.len() as u64, files.iter().map(|(_, s)| *s).sum())
+}
+
+/// Move a thumbnail cache tree into target_dir, preserving relative paths.
+/// Cancellation or errors leave source intact; target overlap/symlink rejected.
+pub fn migrate_cache_dir<F>(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    allow_missing_source: bool,
+    cancel: F,
+) -> Result<CacheMigrationOutcome, String>
+where
+    F: Fn() -> bool,
+{
+    if source == target || source.starts_with(target) || target.starts_with(source) {
+        return Err("cache migration target overlaps source".to_string());
+    }
+    if !source.exists() {
+        if allow_missing_source {
+            std::fs::create_dir_all(target).map_err(|e| format!("create target: {e}"))?;
+            return Ok(CacheMigrationOutcome { source_missing_allowed: true, ..Default::default() });
+        }
+        return Err(format!("cache source unavailable: {}", source.display()));
+    }
+    if std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("cache target must not be a symlink".to_string());
+    }
+    let (total_files, total_bytes) = cache_migration_count(source);
+    let mut files = Vec::new();
+    walk_cache_files(source, &mut files);
+    std::fs::create_dir_all(target).map_err(|e| format!("create target: {e}"))?;
+    let mut copied = 0u64;
+    let mut bytes = 0u64;
+    for (path, size) in &files {
+        if cancel() {
+            return Ok(CacheMigrationOutcome { files: total_files, bytes: total_bytes, copied, cancelled: true, source_missing_allowed: false });
+        }
+        let rel = path.strip_prefix(source).map_err(|e| format!("relative cache path: {e}"))?;
+        let dest = target.join(rel);
+        if let Some(parent) = dest.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("create cache dir: {e}"))?; }
+        let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::copy(path, &tmp).map_err(|e| format!("copy cache {}: {e}", path.display()))?;
+        std::fs::rename(&tmp, &dest).map_err(|e| format!("install cache {}: {e}", dest.display()))?;
+        copied += 1;
+        bytes += *size;
+    }
+    for (path, _) in &files {
+        std::fs::remove_file(path).map_err(|e| format!("remove migrated source {}: {e}", path.display()))?;
+    }
+    let mut dirs = Vec::new();
+    fn collect_dirs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() { collect_dirs(&p, out); out.push(p); }
+        }
+    }
+    collect_dirs(source, &mut dirs);
+    for d in dirs { let _ = std::fs::remove_dir(d); }
+    Ok(CacheMigrationOutcome { files: total_files, bytes, copied, cancelled: false, source_missing_allowed: false })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -87,12 +87,14 @@ headlessly), **OWNER ONLY** (real window / platform / credentials).
 - Native drag/URL/clipboard seams: **PARTIAL/DONE headless** — DropImport uses import_and_organize (fixture dropped2 accepted1 rejected1 imported1); HandleArg file/dir/url classification (URL validation only); PastePath validates pasted newline/semicolon list (accepted1 rejected1); OpenUrl scheme validation only, no browser spawn; real GUI drag/drop/IME/clipboard owner-at-machine remains.
 - Video prepare/cache: **PARTIAL/DONE core** — `video_cache_name` FNV-1a path + size + mtime `.mp4` matches Lap naming; `probe_video_basic` ffprobe width/height/duration/codec; `prepare_video_cache` validates >32KB, reuses valid cache, remux copy `-c copy -movflags +faststart -f mp4` atomic temp+rename. Fixture 320x240 h264 3000ms MP4 52995B: `valid=true reused=false`, rerun `reused=true`; small d.mp4 10984B rejected below 32KB. Cancel-video/clear-video-cache/transcode fallback GAP; poster layout remains scan thumb_cache_path.
 - Diagnostics/access checks: **PARTIAL/DONE** — `database_health` PRAGMA quick_check + user_version + files + bytes (official copy ok/corrupted=false/24/15678/76816384); `path_accessibility` file/dir/read/writable (motion-photo.jpg true/false/true/true); bridge `--diagnostics`, `--check-access`. Build-time/full app config/log diagnostics GAP.
-- Legacy totals 103 COVERED/13 DROP/127 GAP; next GAP groups (HTTPS downloader/manifest, directory thumbnails/migration, real GUI actions, remaining query/folder/config inventory).
+- Video cancel/clear/transcode: **PARTIAL/DONE** — prepare remux fallback to libx264/aac transcode when remux fails or <=32KB; clear_video_cache fixture removed 1/52995B; small d.mp4 remux 10875B? transcode produced 10875B still rejected <32KB (fallback exercised); mid-ffmpeg cancel still only pre/post; no persistent cancel op id.
+- Directory thumbnails + cache migration: **PARTIAL/DONE fixtures** — `generate_directory_thumbnails` recursive visible images 256px preserving relative .jpg (fixture visited5 written4 skipped1: HEIC skipped by image crate); `cache_migration_count` files2 bytes8; `migrate_cache_dir` rejects overlap/symlink, copies temp+rename then removes source, cancel-after1 copied1 cancelled=true leaves source 2; full copied2 source0 target2. Missing source allow_missing seam; config pointer/update + persistent operation registry GAP.
+- Legacy totals 108 COVERED/13 DROP/122 GAP; next GAP groups (HTTPS downloader/manifest, real GUI actions, query/folder/config inventory, directory HEIC/RAW thumbs).
 - Full legacy Tauri command inventory: **DONE table / GAP work remains** - `docs/legacy-command-inventory.md` (generated from live `generate_handler!`,
-  243 commands: 103 COVERED, 13 DROP, 127 GAP; no GAP claimed complete).
-  Top GAP groups: directory thumbnails/migration, HTTPS model downloader/manifest,
-  smart/collection query groups, library switch/UI, video cancel/clear/transcode,
-  native GUI actions, diagnostics extras.
+  243 commands: 108 COVERED, 13 DROP, 122 GAP; no GAP claimed complete).
+  Top GAP groups: HTTPS model downloader/manifest, smart/collection query groups,
+  library switch/UI, person page/thumbnail, native GUI actions, directory HEIC/RAW
+  thumbs, diagnostics extras.
 - Real AF fixture: **LOCAL GAP** — parser wired and unit tests cover mocked
   MakerNote tags; repo fixtures have no AF tags; no exiftool binary installed
   to synthesize vendor MakerNotes. Need a real camera JPEG/NEF with Nikon/
