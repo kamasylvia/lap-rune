@@ -17,14 +17,19 @@ use std::cell::{Cell, RefCell};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use lap_core::{AlbumQueryBackend, FileQueryBackend, FilesQuery, SqliteAlbumQuery, SqliteFileQuery};
 use lap_rune::service::LapService;
-use rune::{App, AppSpec, ColorScheme, Cx, El, PresentedOutcome, Tx, col, row, text};
+use rune::{
+    App, AppSpec, ColorScheme, Cx, El, Image, ImageCache, PresentedOutcome, SurfaceFit, Tx, col,
+    row, text,
+};
 
 struct Cli {
     db_path: PathBuf,
+    thumb_path: PathBuf,
     probe: bool,
     demo_migration_count: bool,
     passthrough: Vec<String>,
@@ -47,6 +52,9 @@ fn parse_args() -> Result<Cli, String> {
                 i += 1;
             }
             "--probe" => probe = true,
+            "--thumb" => {
+                i += 1;
+            }
             "--demo-migration-count" => demo_migration_count = true,
             other => {
                 passthrough.push(other.to_string());
@@ -62,8 +70,15 @@ fn parse_args() -> Result<Cli, String> {
         i += 1;
     }
     let db_path = db_path.ok_or_else(|| "missing required --db <library.db>".to_string())?;
+    let thumb_path = args
+        .iter()
+        .position(|arg| arg == "--thumb")
+        .and_then(|index| args.get(index + 1))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/lap-thumb-test.png"));
     Ok(Cli {
         db_path,
+        thumb_path,
         probe,
         demo_migration_count,
         passthrough,
@@ -74,6 +89,7 @@ struct AppState {
     lines: Rc<str>,
     job_status: Rc<RefCell<String>>,
     finished: Cell<bool>,
+    images: Rc<Vec<Image>>,
 }
 
 fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
@@ -106,6 +122,13 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     for line in s.lines.lines() {
         column = column.child(text(line.to_string()));
     }
+    let mut strip = row().gap(8.0);
+    for image in s.images.iter() {
+        let mut preview = rune::el().w(200.0).h(150.0).role("img");
+        preview = preview.pixels_fit(image.pixels(), SurfaceFit::Fit);
+        strip = strip.child(preview);
+    }
+    column = column.child(strip);
     column = column.child(text(s.job_status.borrow().clone()));
     row().child(column).w_full().h_full()
 }
@@ -213,8 +236,17 @@ fn main() {
         run_migration_job(LapService, Rc::clone(&job_status));
     }
 
+    let mut images: Vec<Image> = Vec::new();
+    if let Ok(bytes) = std::fs::read(&cli.thumb_path) {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+        let image = cache.load_scaled(bytes, 200.0, 2.0);
+        let _ = image.wait();
+        images.push(image);
+    }
     let state_lines: Rc<str> = Rc::from(lines);
     let state_job_status = job_status.clone();
+    let state_images: Rc<Vec<Image>> = Rc::new(images);
 
     let spec = AppSpec {
         poll: Some(poll),
@@ -232,6 +264,7 @@ fn main() {
             lines: state_lines.clone(),
             job_status: state_job_status.clone(),
             finished: Cell::new(false),
+            images: state_images.clone(),
         },
     )
     .run();
