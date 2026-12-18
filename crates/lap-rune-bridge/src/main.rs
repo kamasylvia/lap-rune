@@ -554,7 +554,7 @@ fn main() {
                             playback.restart();
                             playback.seek_fraction(0.5);
                             format!(
-                                "Playback: {}/{}ms playing={} progress={:.2}",
+                                "Playback: {}/{}ms playing={} progress={:.2} controls=play,skip,restart,seek",
                                 playback.position_ms,
                                 playback.duration_ms,
                                 playback.playing,
@@ -632,14 +632,67 @@ fn main() {
                                 Arc::from(fetch.bytes.clone().into_boxed_slice());
                             let img = cache.load_scaled(tile_bytes, 256.0, 2.0);
                             let _ = img.wait();
+                            let viewport = lap_core::viewport_tiles(lat, lon, cli.map_zoom, 3, 3)
+                                .unwrap_or_default();
+                            let mut hits = 0usize;
+                            let mut misses = 0usize;
+                            let mut bytes_total = fetch.bytes.len();
+                            let mut errors = 0usize;
+                            for &(tx, ty) in viewport.iter().filter(|tile| **tile != (x, y)) {
+                                match lap_core::fetch_tile_cached(
+                                    map_template,
+                                    &root,
+                                    cli.map_zoom,
+                                    tx,
+                                    ty,
+                                    |url| {
+                                        let out = std::process::Command::new("/usr/bin/curl")
+                                            .args([
+                                                "-fsSL",
+                                                "--max-time",
+                                                "20",
+                                                "-A",
+                                                "LapRune/0.5 (bridge POC)",
+                                                url,
+                                            ])
+                                            .output()
+                                            .map_err(|e| format!("curl tile: {e}"))?;
+                                        if out.status.success() {
+                                            Ok(out.stdout)
+                                        } else {
+                                            Err(format!(
+                                                "curl tile failed: {}",
+                                                String::from_utf8_lossy(&out.stderr).trim()
+                                            ))
+                                        }
+                                    },
+                                ) {
+                                    Ok(other) => {
+                                        if other.cache_hit {
+                                            hits += 1;
+                                        } else {
+                                            misses += 1;
+                                        }
+                                        bytes_total += other.bytes.len();
+                                    }
+                                    Err(_) => errors += 1,
+                                }
+                            }
+                            if fetch.cache_hit {
+                                hits += 1;
+                            } else {
+                                misses += 1;
+                            }
                             format!(
-                                "Map: z{} tile {}/{} {} cache={} bytes={} path={} rendered=ok",
+                                "Map: z{} tiles={} hit={} miss={} errors={} bytes={} center={}/{} path={} rendered=ok",
                                 cli.map_zoom,
+                                viewport.len().max(1),
+                                hits,
+                                misses,
+                                errors,
+                                bytes_total,
                                 x,
                                 y,
-                                fetch.url,
-                                if fetch.cache_hit { "hit" } else { "miss" },
-                                fetch.bytes.len(),
                                 fetch.path.display()
                             )
                         }

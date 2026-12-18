@@ -615,6 +615,34 @@ where
     })
 }
 
+/// Tiles in a `cols`x`rows` viewport centered on a lat/lng (row-major,
+/// clamped to the valid tile range at the chosen zoom).
+pub fn viewport_tiles(
+    center_lat: f64,
+    center_lng: f64,
+    zoom: u32,
+    cols: u32,
+    rows: u32,
+) -> Result<Vec<(u32, u32)>, String> {
+    if zoom > 22 {
+        return Err(format!("invalid zoom: {zoom}"));
+    }
+    if cols == 0 || rows == 0 {
+        return Ok(Vec::new());
+    }
+    let (cx, cy) = latlon_to_tile(center_lat, center_lng, zoom);
+    let max = (1u32 << zoom) - 1;
+    let mut tiles = Vec::with_capacity((cols * rows) as usize);
+    for dy in 0..rows {
+        for dx in 0..cols {
+            let x = (cx as i64 - cols as i64 / 2 + dx as i64).clamp(0, max as i64) as u32;
+            let y = (cy as i64 - rows as i64 / 2 + dy as i64).clamp(0, max as i64) as u32;
+            tiles.push((x, y));
+        }
+    }
+    Ok(tiles)
+}
+
 /// Grid-cell clustering of slippy tiles for map markers (R3).
 /// Groups tiles by `(x/cell, y/cell)` and returns `(cell, count)` sorted by cell.
 pub fn cluster_tiles(tiles: &[(u32, u32)], cell_size: u32) -> Vec<((u32, u32), usize)> {
@@ -1804,6 +1832,14 @@ mod tests {
         assert!(tile_url("https://example.com/{z}/{x}.png", 1, 0, 0).is_err());
         assert!(tile_url("https://example.com/{z}/{x}/{y}.png", 1, 2, 0).is_err());
         assert!(tile_url("https://example.com/{z}/{x}/{y}.png", 23, 0, 0).is_err());
+        let viewport = viewport_tiles(48.8566, 2.3522, 12, 3, 3).unwrap();
+        assert_eq!(viewport.len(), 9);
+        assert!(viewport.contains(&(2074, 1409)));
+        assert_eq!(viewport[4], (2074, 1409));
+        let pole = viewport_tiles(85.05112878, -180.0, 2, 3, 3).unwrap();
+        assert!(pole.iter().all(|&(x, y)| x < 4 && y < 4));
+        assert!(viewport_tiles(0.0, 0.0, 23, 3, 3).is_err());
+        assert!(viewport_tiles(0.0, 0.0, 12, 0, 3).unwrap().is_empty());
         let clusters = cluster_tiles(&[(0, 0), (1, 1), (9, 9), (10, 10)], 8);
         assert_eq!(clusters, vec![((0, 0), 2), ((1, 1), 2)]);
         assert!(cluster_tiles(&[], 8).is_empty());
