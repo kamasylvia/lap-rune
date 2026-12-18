@@ -9,16 +9,21 @@ THUMB_DIR=${3:-}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
+# Per-invocation hard timeout (perl alarm; macOS runners lack GNU timeout).
+run_timed() {
+  perl -e 'alarm shift; exec @ARGV' -- "$@"
+}
+
 common=(--db "$DB")
 if [ -n "$THUMB_DIR" ]; then
   common+=(--thumb-dir "$THUMB_DIR")
 fi
 
-probe=$("$BIN" "${common[@]}" --probe)
+probe=$(run_timed 180 "$BIN" "${common[@]}" --probe)
 printf '%s\n' "$probe"
 printf '%s\n' "$probe" | head -1 | jq -e '.status == "ok" and .files > 0' >/dev/null
 
-"$BIN" "${common[@]}" --snap "$TMP/frame.png" >"$TMP/snap.log" 2>&1
+run_timed 180 "$BIN" "${common[@]}" --snap "$TMP/frame.png" >"$TMP/snap.log" 2>&1
 cat "$TMP/snap.log"
 first_frame_ms=$(grep -o 'first frame [0-9.]* ms' "$TMP/snap.log" | awk '{print $3}')
 if [ -z "$first_frame_ms" ]; then
@@ -30,7 +35,7 @@ awk -v t="$first_frame_ms" 'BEGIN { exit !(t <= 2000) }' || {
   exit 1
 }
 
-"$BIN" "${common[@]}" --tree "$TMP/tree.txt" >/dev/null 2>&1
+run_timed 180 "$BIN" "${common[@]}" --tree "$TMP/tree.txt" >/dev/null 2>&1
 img_count=$(grep -c '"role": "img"' "$TMP/tree.txt" || true)
 echo "gate: first_frame_ms=$first_frame_ms mounted_img=$img_count"
 awk -v c="$img_count" 'BEGIN { exit !(c > 0 && c <= 500) }' || {
@@ -39,14 +44,14 @@ awk -v c="$img_count" 'BEGIN { exit !(c > 0 && c <= 500) }' || {
 }
 
 # Scrolled window must stay virtualized too (programmatic scroll proof).
-"$BIN" "${common[@]}" --scroll-y 50000 --tree "$TMP/scrolled.txt" >/dev/null 2>&1
+run_timed 180 "$BIN" "${common[@]}" --scroll-y 50000 --tree "$TMP/scrolled.txt" >/dev/null 2>&1
 scrolled_img=$(grep -c '"role": "img"' "$TMP/scrolled.txt" || true)
 echo "gate: scrolled_mounted_img=$scrolled_img"
 awk -v c="$scrolled_img" 'BEGIN { exit !(c > 0 && c <= 500) }' || {
   echo "gate: scrolled mounted image count ${scrolled_img} outside 1..500 (virtualization regression)" >&2
   exit 1
 }
-bench_json=$("$BIN" "${common[@]}" --bench-scroll)
+bench_json=$(run_timed 180 "$BIN" "${common[@]}" --bench-scroll)
 bench_line=$(printf '%s\n' "$bench_json" | grep '"bench_frames"' | tail -1)
 frames=$(printf '%s' "$bench_line" | jq -r '.bench_frames')
 max_ms=$(printf '%s' "$bench_line" | jq -r '.max_ms')

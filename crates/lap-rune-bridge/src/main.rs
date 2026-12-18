@@ -161,16 +161,7 @@ struct AppState {
     bench_ms: Rc<RefCell<Vec<f64>>>,
 }
 
-fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
-    if s.finished.get() {
-        return;
-    }
-    if outcome.is_discarded() {
-        tx.after_presented(on_presented);
-        tx.wake_after(Duration::ZERO);
-        return;
-    }
-    s.finished.set(true);
+fn status_payload(s: &AppState) -> String {
     let mut payload = String::new();
     payload.push_str(&format!(
         "{{\"status\":\"ok\",\"lines\":{},\"albums\":{},\"files\":{},\"thumbs\":{}}}\n",
@@ -190,7 +181,20 @@ fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
         "{{\"job\":\"{}\"}}\n",
         s.job_status.borrow().replace('"', "'")
     ));
-    print!("{payload}");
+    payload
+}
+
+fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
+    if s.finished.get() {
+        return;
+    }
+    if outcome.is_discarded() {
+        tx.after_presented(on_presented);
+        tx.wake_after(Duration::ZERO);
+        return;
+    }
+    s.finished.set(true);
+    print!("{}", status_payload(s));
     let _ = std::io::stdout().flush();
     tx.quit();
 }
@@ -343,13 +347,34 @@ fn run_migration_job(service: LapService, status: Rc<RefCell<String>>) {
     }
 }
 
-fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
     if s.bench_scroll {
+        if !s.finished.get() && clock > 120.0 {
+            s.finished.set(true);
+            let mut times = s.bench_ms.borrow().clone();
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            println!(
+                "{{\"bench_frames\":{},\"max_ms\":{:.2},\"timeout\":true}}",
+                times.len(),
+                times.last().copied().unwrap_or(0.0)
+            );
+            let _ = std::io::stdout().flush();
+            tx.quit();
+            return false;
+        }
         if !s.finished.get() && !s.bench_waiting.get() {
             s.bench_waiting.set(true);
             tx.after_presented(on_bench_presented);
             tx.wake_after(Duration::ZERO);
         }
+        return false;
+    }
+    if !s.finished.get() && clock > 20.0 {
+        // Headless runners may only ever discard frames; never hang forever.
+        s.finished.set(true);
+        print!("{}", status_payload(s));
+        let _ = std::io::stdout().flush();
+        tx.quit();
         return false;
     }
     if !s.finished.get() {
