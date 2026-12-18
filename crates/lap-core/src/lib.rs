@@ -1842,6 +1842,144 @@ pub fn import_and_organize(
     Ok(outcomes)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupStats {
+    pub db_bytes: u64,
+    pub cache_files: u64,
+    pub cache_bytes: u64,
+}
+
+fn copy_tree_files(
+    src_dir: &std::path::Path,
+    dest_dir: &std::path::Path,
+    skip_existing: bool,
+) -> Result<(u64, u64), String> {
+    if !src_dir.exists() {
+        return Ok((0, 0));
+    }
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![src_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .map_err(|e| format!("read dir {}: {}", dir.display(), e))?
+        {
+            let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(src_dir)
+                .map_err(|e| format!("strip prefix: {e}"))?;
+            let target = dest_dir.join(rel);
+            let ty = entry.file_type().map_err(|e| format!("file type: {e}"))?;
+            if ty.is_dir() {
+                std::fs::create_dir_all(&target)
+                    .map_err(|e| format!("create {}: {}", target.display(), e))?;
+                stack.push(path);
+            } else if ty.is_file() {
+                if skip_existing && target.exists() {
+                    continue;
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("create {}: {}", parent.display(), e))?;
+                }
+                let copied = std::fs::copy(&path, &target)
+                    .map_err(|e| format!("copy {} -> {}: {}", path.display(), target.display(), e))?;
+                files += 1;
+                bytes += copied;
+            }
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// Snapshot a library DB (read-only source via SQLite backup) + thumbnail cache
+/// into a new backup dir. Refuses an existing destination DB.
+pub fn backup_library(
+    db_path: &std::path::Path,
+    thumb_cache_root: &std::path::Path,
+    dest_dir: &std::path::Path,
+) -> Result<BackupStats, String> {
+    let dest_db = dest_dir.join("library.db");
+    if dest_db.exists() {
+        return Err(format!("backup destination exists: {}", dest_db.display()));
+    }
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("create {}: {}", dest_dir.display(), e))?;
+    let src = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open source {}: {}", db_path.display(), e))?;
+    let mut dst = rusqlite::Connection::open(&dest_db)
+        .map_err(|e| format!("create backup {}: {}", dest_db.display(), e))?;
+    {
+        let backup = rusqlite::backup::Backup::new(&src, &mut dst)
+            .map_err(|e| format!("backup init: {e}"))?;
+        backup
+            .run_to_completion(256, std::time::Duration::from_millis(0), None)
+            .map_err(|e| format!("backup run: {e}"))?;
+    }
+    drop(dst);
+    let db_bytes = std::fs::metadata(&dest_db).map(|m| m.len()).unwrap_or(0);
+    let (cache_files, cache_bytes) = copy_tree_files(
+        thumb_cache_root,
+        &dest_dir.join("thumbnails"),
+        false,
+    )?;
+    Ok(BackupStats {
+        db_bytes,
+        cache_files,
+        cache_bytes,
+    })
+}
+
+/// Restore a backup into new DB/thumb locations; refuses existing targets.
+pub fn restore_library(
+    backup_dir: &std::path::Path,
+    dest_db: &std::path::Path,
+    dest_thumb_root: &std::path::Path,
+) -> Result<BackupStats, String> {
+    let src_db = backup_dir.join("library.db");
+    if !src_db.is_file() {
+        return Err(format!("backup missing: {}", src_db.display()));
+    }
+    if dest_db.exists() {
+        return Err(format!("restore destination exists: {}", dest_db.display()));
+    }
+    if let Some(parent) = dest_db.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {}", parent.display(), e))?;
+    }
+    let tmp = dest_db.with_extension("db.restore-tmp");
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::copy(&src_db, &tmp)
+        .map_err(|e| format!("copy backup {}: {}", src_db.display(), e))?;
+    let check = rusqlite::Connection::open_with_flags(
+        &tmp,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open backup {}: {}", tmp.display(), e))?;
+    let version: i64 = check
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| format!("read backup version: {e}"))?;
+    if version > 28 {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("backup schema too new: {version}"));
+    }
+    drop(check);
+    std::fs::rename(&tmp, dest_db)
+        .map_err(|e| format!("install restore {}: {}", dest_db.display(), e))?;
+    let (cache_files, cache_bytes) =
+        copy_tree_files(&backup_dir.join("thumbnails"), dest_thumb_root, true)?;
+    let db_bytes = std::fs::metadata(dest_db).map(|m| m.len()).unwrap_or(0);
+    Ok(BackupStats {
+        db_bytes,
+        cache_files,
+        cache_bytes,
+    })
+}
+
 /// XMP sidecar writeback (R4 metadata seam): `<image>.xmp`, atomic write.
 pub struct XmpSidecar;
 
@@ -2595,6 +2733,19 @@ mod tests {
         assert!(!moved[0].skipped_duplicate);
         assert!(!f3.exists());
         assert!(std::path::Path::new(&moved[0].dest).exists());
+        let backup_dir = dir.join("backup");
+        let stats = backup_library(&db_path, &rename_dir, &backup_dir).unwrap();
+        assert!(stats.db_bytes > 0);
+        assert!(stats.cache_files >= 1);
+        assert!(backup_library(&db_path, &rename_dir, &backup_dir).is_err());
+        let restored_db = dir.join("restored").join("library.db");
+        let restored_thumbs = dir.join("restored-thumbs");
+        let restored = restore_library(&backup_dir, &restored_db, &restored_thumbs).unwrap();
+        assert!(restored.db_bytes > 0);
+        assert!(restored_db.exists());
+        assert!(restore_library(&backup_dir, &restored_db, &restored_thumbs).is_err());
+        let missing = restore_library(&dir.join("missing-backup"), &dir.join("x.db"), &dir.join("x-thumbs"));
+        assert!(missing.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

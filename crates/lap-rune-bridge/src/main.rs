@@ -59,6 +59,16 @@ struct Cli {
     xmp_rating: Option<u8>,
     attach_tag: Option<String>,
     detach_tag: Option<String>,
+    import_files: Vec<PathBuf>,
+    import_dest: Option<PathBuf>,
+    import_move: bool,
+    db_rename: Option<String>,
+    rename_policy: String,
+    backup_to: Option<PathBuf>,
+    backup_cache_root: Option<PathBuf>,
+    restore_from: Option<PathBuf>,
+    restore_db_dest: Option<PathBuf>,
+    restore_thumb_dest: Option<PathBuf>,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -89,6 +99,16 @@ fn parse_args() -> Result<Cli, String> {
     let mut xmp_rating: Option<u8> = None;
     let mut attach_tag: Option<String> = None;
     let mut detach_tag: Option<String> = None;
+    let mut import_files: Vec<PathBuf> = Vec::new();
+    let mut import_dest: Option<PathBuf> = None;
+    let mut import_move = false;
+    let mut db_rename: Option<String> = None;
+    let mut rename_policy = "suffix".to_string();
+    let mut backup_to: Option<PathBuf> = None;
+    let mut backup_cache_root: Option<PathBuf> = None;
+    let mut restore_from: Option<PathBuf> = None;
+    let mut restore_db_dest: Option<PathBuf> = None;
+    let mut restore_thumb_dest: Option<PathBuf> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -140,6 +160,63 @@ fn parse_args() -> Result<Cli, String> {
             "--map-lon" => {
                 if let Some(value) = args.get(i + 1) {
                     map_lon = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--import-file" => {
+                if let Some(value) = args.get(i + 1) {
+                    import_files.push(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--import-dest" => {
+                if let Some(value) = args.get(i + 1) {
+                    import_dest = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--import-move" => {
+                import_move = true;
+            }
+            "--backup-to" => {
+                if let Some(value) = args.get(i + 1) {
+                    backup_to = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--backup-cache-root" => {
+                if let Some(value) = args.get(i + 1) {
+                    backup_cache_root = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--restore-from" => {
+                if let Some(value) = args.get(i + 1) {
+                    restore_from = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--restore-db-dest" => {
+                if let Some(value) = args.get(i + 1) {
+                    restore_db_dest = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--restore-thumb-dest" => {
+                if let Some(value) = args.get(i + 1) {
+                    restore_thumb_dest = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--db-rename" => {
+                if let Some(value) = args.get(i + 1) {
+                    db_rename = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--rename-policy" => {
+                if let Some(value) = args.get(i + 1) {
+                    rename_policy = value.clone();
                     i += 1;
                 }
             }
@@ -277,6 +354,16 @@ fn parse_args() -> Result<Cli, String> {
         xmp_rating,
         attach_tag,
         detach_tag,
+        import_files,
+        import_dest,
+        import_move,
+        db_rename,
+        rename_policy,
+        backup_to,
+        backup_cache_root,
+        restore_from,
+        restore_db_dest,
+        restore_thumb_dest,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -731,6 +818,39 @@ fn main() {
         }
     };
 
+    if let Some(backup_to) = &cli.backup_to {
+        let cache_root = cli
+            .backup_cache_root
+            .clone()
+            .or_else(|| cli.db_path.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_default();
+        match lap_core::backup_library(&cli.db_path, &cache_root, backup_to) {
+            Ok(stats) => println!(
+                "{{\"backup\":\"ok\",\"db_bytes\":{},\"cache_files\":{},\"cache_bytes\":{}}}",
+                stats.db_bytes, stats.cache_files, stats.cache_bytes
+            ),
+            Err(error) => {
+                eprintln!("backup unavailable: {error}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    if let Some(restore_from) = &cli.restore_from {
+        let db_dest = cli.restore_db_dest.clone().unwrap_or_default();
+        let thumb_dest = cli.restore_thumb_dest.clone().unwrap_or_default();
+        match lap_core::restore_library(restore_from, &db_dest, &thumb_dest) {
+            Ok(stats) => println!(
+                "{{\"restore\":\"ok\",\"db_bytes\":{},\"cache_files\":{},\"cache_bytes\":{}}}",
+                stats.db_bytes, stats.cache_files, stats.cache_bytes
+            ),
+            Err(error) => {
+                eprintln!("restore unavailable: {error}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if let Some(path) = &cli.image_soak {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
@@ -1115,6 +1235,58 @@ fn main() {
             Err(error) => format!("Xmp unavailable: {error}"),
         },
     };
+    let import_line = if let Some(dest_root) = &cli.import_dest {
+        let mode = if cli.import_move {
+            lap_core::ImportMode::Move
+        } else {
+            lap_core::ImportMode::Copy
+        };
+        match lap_core::import_and_organize(&cli.import_files, dest_root, mode) {
+            Ok(outcomes) => format!(
+                "ImportOrganize: imported={} skipped={} dest_root={}",
+                outcomes.iter().filter(|o| !o.skipped_duplicate).count(),
+                outcomes.iter().filter(|o| o.skipped_duplicate).count(),
+                dest_root.display()
+            ),
+            Err(error) => format!("ImportOrganize unavailable: {error}"),
+        }
+    } else {
+        String::new()
+    };
+    let db_rename_line = if let Some(spec) = &cli.db_rename {
+        let policy = match cli.rename_policy.as_str() {
+            "skip" => lap_core::RenameConflictPolicy::Skip,
+            "reject" => lap_core::RenameConflictPolicy::Reject,
+            _ => lap_core::RenameConflictPolicy::Suffix,
+        };
+        match spec.split_once(':') {
+            Some((file_id, new_name)) => match file_id.trim().parse::<i64>() {
+                Ok(id) => match lap_core::apply_batch_rename(
+                    &cli.db_path,
+                    &[(id, cli.thumb_path.clone(), new_name.to_string())],
+                    policy,
+                ) {
+                    Ok(outcomes) => outcomes
+                        .iter()
+                        .map(|o| {
+                            format!(
+                                "DbRename: file={} skipped={} to={}",
+                                o.file_id,
+                                o.skipped,
+                                o.to.as_deref().unwrap_or("-")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    Err(error) => format!("DbRename unavailable: {error}"),
+                },
+                Err(_) => format!("DbRename unavailable: bad file id {file_id}"),
+            },
+            None => "DbRename unavailable: expected <file_id>:<new_name>".to_string(),
+        }
+    } else {
+        String::new()
+    };
     let tag_op_line = if let Some(spec) = &cli.attach_tag {
         match spec.split_once(':') {
             Some((file_id, tag)) => match file_id.trim().parse::<i64>() {
@@ -1225,7 +1397,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{tag_op_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{tag_op_line}\n{import_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
