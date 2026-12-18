@@ -88,6 +88,7 @@ struct Cli {
     folder_delete: Option<i64>,
     folder_trash_dir: Option<PathBuf>,
     folder_permanent: bool,
+    thumb_cache_root: Option<PathBuf>,
     montage_output: Option<PathBuf>,
     montage_files: Vec<PathBuf>,
     montage_border: u32,
@@ -167,6 +168,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut folder_delete: Option<i64> = None;
     let mut folder_trash_dir: Option<PathBuf> = None;
     let mut folder_permanent = false;
+    let mut thumb_cache_root: Option<PathBuf> = None;
     let mut montage_output: Option<PathBuf> = None;
     let mut montage_files: Vec<PathBuf> = Vec::new();
     let mut montage_border: u32 = 0;
@@ -405,6 +407,12 @@ fn parse_args() -> Result<Cli, String> {
             "--folder-delete" => {
                 if let Some(value) = args.get(i + 1) {
                     folder_delete = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--thumb-cache-root" => {
+                if let Some(value) = args.get(i + 1) {
+                    thumb_cache_root = Some(PathBuf::from(value));
                     i += 1;
                 }
             }
@@ -680,6 +688,7 @@ fn parse_args() -> Result<Cli, String> {
         folder_delete,
         folder_trash_dir,
         folder_permanent,
+        thumb_cache_root,
         montage_output,
         montage_files,
         montage_border,
@@ -2046,8 +2055,41 @@ fn main() {
         let parent = parts.next();
         match (id, album, parent) {
             (Some(id), Some(album), Some(parent)) => {
+                let old_album = lap_core::folder_album_id(&cli.db_path, id).ok();
                 match lap_core::FolderOps::move_to(&cli.db_path, id, album, parent) {
-                    Ok(path) => format!("FolderOp: move id={id} album={album} path={path}"),
+                    Ok(path) => {
+                        let mut thumbs_moved = 0usize;
+                        let mut thumb_error: Option<String> = None;
+                        if let (Some(old), Some(cache_root)) =
+                            (old_album, cli.thumb_cache_root.as_ref())
+                        {
+                            for ext in ["jpg", "webp", "png"] {
+                                match lap_core::relocate_folder_thumbs(
+                                    &cli.db_path,
+                                    id,
+                                    old,
+                                    album,
+                                    cache_root,
+                                    &cli.library_id,
+                                    ext,
+                                ) {
+                                    Ok(count) => thumbs_moved += count,
+                                    Err(error) => {
+                                        thumb_error = Some(error);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        match thumb_error {
+                            Some(error) => {
+                                format!("FolderOp unavailable: move id={id} thumbs: {error}")
+                            }
+                            None => format!(
+                                "FolderOp: move id={id} album={album} path={path} thumbs_moved={thumbs_moved}"
+                            ),
+                        }
+                    }
                     Err(error) => format!("FolderOp unavailable: {error}"),
                 }
             }

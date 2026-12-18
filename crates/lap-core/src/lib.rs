@@ -2287,6 +2287,94 @@ where
     })
 }
 
+pub fn folder_album_id(db_path: &std::path::Path, folder_id: i64) -> Result<i64, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open read-only {}: {}", db_path.display(), e))?;
+    conn.query_row("SELECT album_id FROM afolders WHERE id = ?1", [folder_id], |r| r.get(0))
+        .map_err(|e| format!("folder album {folder_id}: {e}"))
+}
+
+/// Relocate thumbnail cache files from old album dir to new album dir.
+pub fn relocate_thumb_files(
+    cache_root: &std::path::Path,
+    library_id: &str,
+    old_album_id: i64,
+    new_album_id: i64,
+    thumb_keys: &[String],
+    extension: &str,
+) -> Result<usize, String> {
+    if old_album_id == new_album_id {
+        return Ok(0);
+    }
+    let mut moved = 0usize;
+    for key in thumb_keys {
+        let old_path = thumb_cache_path(cache_root, library_id, old_album_id, key, extension)?;
+        if !old_path.exists() {
+            continue;
+        }
+        let new_path = thumb_cache_path(cache_root, library_id, new_album_id, key, extension)?;
+        if new_path.exists() {
+            continue;
+        }
+        if let Some(parent) = new_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {}", parent.display(), e))?;
+        }
+        std::fs::rename(&old_path, &new_path)
+            .map_err(|e| format!("relocate {} -> {}: {}", old_path.display(), new_path.display(), e))?;
+        moved += 1;
+    }
+    Ok(moved)
+}
+
+/// Relocate all athumbs keys referenced by a moved folder subtree.
+pub fn relocate_folder_thumbs(
+    db_path: &std::path::Path,
+    folder_id: i64,
+    old_album_id: i64,
+    new_album_id: i64,
+    cache_root: &std::path::Path,
+    library_id: &str,
+    extension: &str,
+) -> Result<usize, String> {
+    if old_album_id == new_album_id {
+        return Ok(0);
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open read-only {}: {}", db_path.display(), e))?;
+    let has_thumbs: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='athumbs')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("inspect athumbs: {e}"))?;
+    if !has_thumbs {
+        return Ok(0);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT t.thumb_key FROM athumbs t JOIN afiles f ON f.id = t.file_id \
+             JOIN afolders fo ON fo.id = f.folder_id \
+             WHERE t.thumb_key IS NOT NULL AND (fo.id = ?1 OR fo.path LIKE (SELECT path FROM afolders WHERE id = ?1) || '/%')",
+        )
+        .map_err(|e| format!("prepare thumb keys: {e}"))?;
+    let rows = stmt
+        .query_map([folder_id], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("query thumb keys: {e}"))?;
+    let mut keys = Vec::new();
+    for row in rows {
+        keys.push(row.map_err(|e| format!("thumb key row: {e}"))?);
+    }
+    relocate_thumb_files(cache_root, library_id, old_album_id, new_album_id, &keys, extension)
+}
+
 pub struct FolderOps;
 
 impl FolderOps {
@@ -3582,6 +3670,26 @@ mod tests {
         assert!(similar.top[0].2 > 0.99);
         let cancelled_similar = scan_similar_images(&embed_db, 0.95, || true).unwrap();
         assert!(cancelled_similar.cancelled);
+        let old_album = folder_album_id(&folder_db, fid).unwrap_or(2);
+        assert_eq!(old_album, 2);
+        let thumb_keys = vec!["aabbcc".to_string(), "ddeeff".to_string()];
+        for key in &thumb_keys {
+            let p = thumb_cache_path(&fld_root.join("cache"), "default", 1, key, "jpg").unwrap();
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"thumb").unwrap();
+        }
+        let moved_thumbs =
+            relocate_thumb_files(&fld_root.join("cache"), "default", 1, 2, &thumb_keys, "jpg")
+                .unwrap();
+        assert_eq!(moved_thumbs, 2);
+        assert!(thumb_cache_path(&fld_root.join("cache"), "default", 2, "aabbcc", "jpg")
+            .unwrap()
+            .exists());
+        assert_eq!(
+            relocate_thumb_files(&fld_root.join("cache"), "default", 1, 2, &thumb_keys, "jpg")
+                .unwrap(),
+            0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
