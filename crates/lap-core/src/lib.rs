@@ -614,6 +614,10 @@ pub trait FileOpsBackend {
         from: &std::path::Path,
         to: &std::path::Path,
     ) -> Result<u64, String>;
+    fn preview_batch_rename(
+        &self,
+        items: &[(std::path::PathBuf, String)],
+    ) -> Result<Vec<RenamePreview>, String>;
 }
 
 /// Filesystem-backed rename preview: rejects path separators / traversal,
@@ -621,6 +625,24 @@ pub trait FileOpsBackend {
 pub struct FsFileOps;
 
 impl FileOpsBackend for FsFileOps {
+    fn preview_batch_rename(
+        &self,
+        items: &[(std::path::PathBuf, String)],
+    ) -> Result<Vec<RenamePreview>, String> {
+        let mut previews = Vec::with_capacity(items.len());
+        let mut seen: Vec<String> = Vec::with_capacity(items.len());
+        for (from, new_name) in items {
+            let mut preview = self.preview_rename(from, new_name)?;
+            let target = preview.to.clone();
+            if seen.contains(&target) {
+                preview.would_overwrite = true;
+            }
+            seen.push(target);
+            previews.push(preview);
+        }
+        Ok(previews)
+    }
+
     fn copy_no_overwrite(
         &self,
         from: &std::path::Path,
@@ -1298,6 +1320,17 @@ mod tests {
         assert_eq!(copied, 1);
         assert_eq!(std::fs::read(&dest).unwrap(), b"x");
         assert!(FsFileOps.copy_no_overwrite(&from, &dest).is_err());
+        let batch = FsFileOps
+            .preview_batch_rename(&[
+                (from.clone(), "fresh.jpg".to_string()),
+                (from.clone(), "fresh.jpg".to_string()),
+            ])
+            .unwrap();
+        assert!(!batch[0].would_overwrite);
+        assert!(batch[1].would_overwrite);
+        assert!(FsFileOps
+            .preview_batch_rename(&[(from.clone(), "../evil.jpg".to_string())])
+            .is_err());
         let normalized = BasicEditor
             .normalize_edit(&EditPlan {
                 rotate_degrees: -90,
