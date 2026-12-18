@@ -2112,6 +2112,52 @@ pub fn store_file_embedding(
     .map_err(|e| format!("store embedding {file_id}: {e}"))
 }
 
+/// All-or-nothing batch write for AI embeddings (background jobs commit once).
+pub fn store_file_embeddings_batch(
+    db_path: &std::path::Path,
+    items: &[(i64, Vec<f32>)],
+) -> Result<usize, String> {
+    let mut conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    let tx = conn.transaction().map_err(|e| format!("begin embedding tx: {e}"))?;
+    let mut updated = 0usize;
+    for (file_id, embedding) in items {
+        updated += tx
+            .execute(
+                "UPDATE afiles SET embeds = ?1 WHERE id = ?2",
+                rusqlite::params![embedding_to_blob(embedding), file_id],
+            )
+            .map_err(|e| format!("store embedding batch {file_id}: {e}"))?;
+    }
+    tx.commit().map_err(|e| format!("commit embedding batch: {e}"))?;
+    Ok(updated)
+}
+
+/// All-or-nothing batch write for face rows (background jobs commit once).
+pub fn store_faces_batch(
+    db_path: &std::path::Path,
+    items: &[(i64, String, Vec<f32>)],
+) -> Result<usize, String> {
+    let mut conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    let tx = conn.transaction().map_err(|e| format!("begin face tx: {e}"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut inserted = 0usize;
+    for (file_id, bbox_json, embedding) in items {
+        tx.execute(
+            "INSERT INTO faces (file_id, bbox, embedding, created_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![file_id, bbox_json, embedding_to_blob(embedding), now],
+        )
+        .map_err(|e| format!("store face batch {file_id}: {e}"))?;
+        inserted += 1;
+    }
+    tx.commit().map_err(|e| format!("commit face batch: {e}"))?;
+    Ok(inserted)
+}
+
 pub fn store_face(
     db_path: &std::path::Path,
     file_id: i64,
