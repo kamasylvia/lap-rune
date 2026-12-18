@@ -539,13 +539,18 @@ pub struct RenamePreview {
     pub would_overwrite: bool,
 }
 
-/// Dry-run checks for destructive file operations (no mutation).
+/// File operations backend (dry-run preview + safe single-file copy).
 pub trait FileOpsBackend {
     fn preview_rename(
         &self,
         from: &std::path::Path,
         new_name: &str,
     ) -> Result<RenamePreview, String>;
+    fn copy_no_overwrite(
+        &self,
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) -> Result<u64, String>;
 }
 
 /// Filesystem-backed rename preview: rejects path separators / traversal,
@@ -553,6 +558,41 @@ pub trait FileOpsBackend {
 pub struct FsFileOps;
 
 impl FileOpsBackend for FsFileOps {
+    fn copy_no_overwrite(
+        &self,
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) -> Result<u64, String> {
+        if to.exists() {
+            return Err(format!("destination exists: {}", to.display()));
+        }
+        if let Some(parent) = to.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {}", parent.display(), e))?;
+        }
+        let file_name = to
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string());
+        let tmp = to.with_file_name(format!(".{}.tmp-{}", file_name, std::process::id()));
+        let copied = std::fs::copy(from, &tmp)
+            .map_err(|e| format!("copy {} -> {}: {}", from.display(), tmp.display(), e));
+        let copied = match copied {
+            Ok(copied) => copied,
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error);
+            }
+        };
+        if let Err(error) = std::fs::rename(&tmp, to) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("install {}: {}", to.display(), error));
+        }
+        Ok(copied)
+    }
+
     fn preview_rename(
         &self,
         from: &std::path::Path,
@@ -913,6 +953,11 @@ mod tests {
         let clash = FsFileOps.preview_rename(&from, "taken.jpg").unwrap();
         assert!(clash.would_overwrite);
         assert!(FsFileOps.preview_rename(&from, "../evil.jpg").is_err());
+        let dest = rename_dir.join("copied.jpg");
+        let copied = FsFileOps.copy_no_overwrite(&from, &dest).unwrap();
+        assert_eq!(copied, 1);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"x");
+        assert!(FsFileOps.copy_no_overwrite(&from, &dest).is_err());
         let normalized = BasicEditor
             .normalize_edit(&EditPlan {
                 rotate_degrees: -90,
