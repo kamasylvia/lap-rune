@@ -2726,6 +2726,51 @@ pub fn update_metadata_batch(
     Ok(updated)
 }
 
+/// Fork updater/relaunch seam (R6): parse semver-like versions, compare
+/// against fork releases only, and build relaunch argv without upstream URLs.
+pub struct UpdateSeam;
+
+impl UpdateSeam {
+    pub fn parse_version(version: &str) -> Result<[u32; 3], String> {
+        let trimmed = version.trim().trim_start_matches('v');
+        let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+        let mut parts = core.split('.');
+        let mut out = [0u32; 3];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let Some(part) = parts.next() else {
+                return Err(format!("invalid version: {version}"));
+            };
+            *slot = part
+                .parse::<u32>()
+                .map_err(|_| format!("invalid version: {version}"))?;
+            let _ = i;
+        }
+        if parts.next().is_some() {
+            return Err(format!("invalid version: {version}"));
+        }
+        Ok(out)
+    }
+
+    pub fn is_update_available(current: &str, latest: &str) -> Result<bool, String> {
+        Ok(Self::parse_version(latest)? > Self::parse_version(current)?)
+    }
+
+    pub fn release_url(version: &str) -> Result<String, String> {
+        let _ = Self::parse_version(version)?;
+        let tag = format!("v{}", version.trim().trim_start_matches('v'));
+        Ok(format!(
+            "https://github.com/kamasylvia/lap-rune/releases/tag/{tag}"
+        ))
+    }
+
+    pub fn relaunch_plan(executable: &str, args: &[String]) -> Vec<String> {
+        let mut plan = Vec::with_capacity(args.len() + 1);
+        plan.push(executable.to_string());
+        plan.extend(args.iter().cloned());
+        plan
+    }
+}
+
 /// XMP sidecar writeback (R4 metadata seam): `<image>.xmp`, atomic write.
 pub struct XmpSidecar;
 
@@ -3680,6 +3725,18 @@ mod tests {
             .unwrap();
         assert_eq!(total_after, 0);
         drop(conn_f);
+        assert_eq!(UpdateSeam::parse_version("v0.4.1").unwrap(), [0, 4, 1]);
+        assert!(UpdateSeam::is_update_available("0.4.1", "0.5.0").unwrap());
+        assert!(!UpdateSeam::is_update_available("0.4.1", "0.4.1").unwrap());
+        assert!(UpdateSeam::parse_version("0.4").is_err());
+        assert_eq!(
+            UpdateSeam::release_url("0.5.0").unwrap(),
+            "https://github.com/kamasylvia/lap-rune/releases/tag/v0.5.0"
+        );
+        assert_eq!(
+            UpdateSeam::relaunch_plan("/Applications/Lap Rune.app/bin/lap-rune", &["--x".to_string()]),
+            vec!["/Applications/Lap Rune.app/bin/lap-rune".to_string(), "--x".to_string()]
+        );
         let dup_db = dir.join("dups.db");
         {
             let conn = rusqlite::Connection::open(&dup_db).unwrap();
