@@ -22,9 +22,10 @@ use std::time::Duration;
 
 use lap_core::{
     AdvancedStatusBackend, AlbumQueryBackend, BasicEditor, EditPlan, EditPlanBackend,
-    FileInfoBackend, FileQueryBackend, FileRecord, FilesQuery, FileOpsBackend, FormatSniffer,
-    FsFileOps, MediaProbeBackend, ReleaseManifestBackend, SqliteAdvancedStatus, SqliteAlbumQuery,
-    SqliteFileInfo, SqliteFileQuery, StaticReleaseManifest,
+    FileInfoBackend, FileQueryBackend, FileRecord, FilesQuery, FileOpsBackend, FolderQueryBackend,
+    FormatSniffer, FsFileOps, MediaProbeBackend, ReleaseManifestBackend, SqliteAdvancedStatus,
+    SqliteAlbumQuery, SqliteFileInfo, SqliteFileQuery, SqliteFolderQuery,
+    StaticReleaseManifest,
 };
 use lap_rune::service::LapService;
 use rune::{
@@ -376,6 +377,10 @@ fn main() {
         ),
         Err(error) => format!("Edit unavailable: {error}"),
     };
+    let folder_line = match SqliteFolderQuery::new(&cli.db_path).list_folders(1) {
+        Ok(folders) => format!("Folders: {} album(s) folders", folders.len()),
+        Err(error) => format!("Folders unavailable: {error}"),
+    };
     let mut lines = format!(
         "Lap Rune bridge POC — {} ({} record(s), offset {}, limit {})",
         cli.db_path.display(),
@@ -384,7 +389,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{rename_line}\n{edit_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{rename_line}\n{edit_line}\n{folder_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(

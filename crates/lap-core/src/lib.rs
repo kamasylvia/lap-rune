@@ -636,6 +636,64 @@ impl ReleaseManifestBackend for StaticReleaseManifest {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderRecord {
+    pub id: i64,
+    pub album_id: i64,
+    pub name: String,
+    pub path: String,
+    pub file_count: Option<i64>,
+}
+
+/// Folder tree read backend (R2 navigation pane).
+pub trait FolderQueryBackend {
+    fn list_folders(&self, album_id: i64) -> Result<Vec<FolderRecord>, String>;
+}
+
+/// Read-only folder list over rusqlite; reports zeroes when `afolders` is absent.
+pub struct SqliteFolderQuery {
+    db_path: PathBuf,
+}
+
+impl SqliteFolderQuery {
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+        }
+    }
+}
+
+impl FolderQueryBackend for SqliteFolderQuery {
+    fn list_folders(&self, album_id: i64) -> Result<Vec<FolderRecord>, String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite::Connection::open_with_flags(&self.db_path, flags)
+            .map_err(|e| format!("open read-only {}: {}", self.db_path.display(), e))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, album_id, name, path FROM afolders WHERE album_id=?1 ORDER BY path ASC",
+            )
+            .map_err(|e| format!("prepare folder query: {}", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![album_id], |row| {
+                Ok(FolderRecord {
+                    id: row.get(0)?,
+                    album_id: row.get(1)?,
+                    name: row.get(2)?,
+                    path: row.get(3)?,
+                    file_count: None,
+                })
+            })
+            .map_err(|e| format!("run folder query: {}", e))?;
+        let mut folders = Vec::new();
+        for folder in rows {
+            folders.push(folder.map_err(|e| format!("read folder row: {}", e))?);
+        }
+        Ok(folders)
+    }
+}
+
 /// Long-running thumbnail-cache migration backend (cancellable by operation id).
 pub trait ThumbnailMigrationBackend {
     fn thumbnail_cache_migration_count(&self) -> Result<u64, String>;
@@ -717,15 +775,15 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE afiles(id INTEGER PRIMARY KEY, name TEXT, folder_id INTEGER, \
-                 file_type INTEGER, width INTEGER, height INTEGER, taken_date INTEGER); \
-                 CREATE TABLE afolders(id INTEGER PRIMARY KEY, album_id INTEGER); \
-                 CREATE TABLE athumbs(file_id INTEGER, thumb_key TEXT); \
-                 INSERT INTO afolders VALUES(10,3); \
-                 INSERT INTO athumbs VALUES(1,'aabbcc'),(2,'ddeeff'); \
-                 INSERT INTO afiles VALUES(1,'a.jpg',10,1,800,600,111),(2,'b.jpg',10,1,1024,768,222);",
-            )
+        conn.execute_batch(
+            "CREATE TABLE afiles(id INTEGER PRIMARY KEY, name TEXT, folder_id INTEGER, \
+             file_type INTEGER, width INTEGER, height INTEGER, taken_date INTEGER); \
+             CREATE TABLE afolders(id INTEGER PRIMARY KEY, album_id INTEGER, name TEXT, path TEXT); \
+             CREATE TABLE athumbs(file_id INTEGER, thumb_key TEXT); \
+             INSERT INTO afolders VALUES(10,3,'Photos','/photos'); \
+             INSERT INTO athumbs VALUES(1,'aabbcc'),(2,'ddeeff'); \
+             INSERT INTO afiles VALUES(1,'a.jpg',10,1,800,600,111),(2,'b.jpg',10,1,1024,768,222);",
+        )
             .unwrap();
         }
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -768,6 +826,13 @@ mod tests {
             .file_info(999)
             .unwrap()
             .is_none());
+        let folders = SqliteFolderQuery::new(&db_path).list_folders(3).unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].path, "/photos");
+        assert!(SqliteFolderQuery::new(&db_path)
+            .list_folders(99)
+            .unwrap()
+            .is_empty());
         let manifest = StaticReleaseManifest::lap_rune_v1().release_assets();
         assert_eq!(manifest.len(), 6);
         assert!(manifest.iter().all(|asset| asset.name.starts_with("LapRune-")));
