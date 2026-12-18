@@ -3159,12 +3159,14 @@ pub fn album_rename(db_path: &std::path::Path, album_id: i64, name: &str) -> Res
     Ok(changed > 0)
 }
 
+/// Lap `Album::delete_from_db` semantics: delete the album row only and let
+/// FK cascades remove afolders -> afiles (disk files are NOT touched).
 pub fn album_delete(db_path: &std::path::Path, album_id: i64) -> Result<bool, String> {
-    let conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
-    let folders: i64 = conn.query_row("SELECT COUNT(*) FROM afolders WHERE album_id=?1", [album_id], |r| r.get(0))
-        .map_err(|e| format!("count folders: {e}"))?;
-    if folders > 0 { return Err(format!("album not empty: {folders} folder(s)")); }
-    let changed = conn.execute("DELETE FROM albums WHERE id=?1", [album_id]).map_err(|e| e.to_string())?;
+    let mut conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let changed = tx.execute("DELETE FROM albums WHERE id=?1", [album_id]).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(changed > 0)
 }
 
@@ -3179,6 +3181,136 @@ pub fn album_reorder(db_path: &std::path::Path, ids: &[i64]) -> Result<usize, St
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(changed)
+}
+
+fn table_columns(conn: &rusqlite::Connection, table: &str) -> Vec<String> {
+    conn.prepare(&format!("PRAGMA table_info({table})")).ok()
+        .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(1)).ok()
+            .map(|rows| rows.flatten().collect()))
+        .unwrap_or_default()
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn collection_name_valid(name: &str) -> bool {
+    !name.trim().is_empty()
+}
+
+pub fn collection_create(db_path: &std::path::Path, name: &str) -> Result<i64, String> {
+    if !collection_name_valid(name) { return Err("collection name is required".to_string()); }
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
+    let cols = table_columns(&conn, "acollections");
+    let duplicate: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM acollections WHERE name=?1 COLLATE NOCASE)", [name], |r| r.get(0))
+        .map_err(|e| format!("check collection: {e}"))?;
+    if duplicate { return Err(format!("collection already exists: {name}")); }
+    let mut names = vec!["name"];
+    let mut vals: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(name.to_string())];
+    if cols.iter().any(|c| c == "sort_order") {
+        names.push("sort_order");
+        let next: i64 = conn.query_row("SELECT COALESCE(MAX(sort_order),0)+1 FROM acollections", [], |r| r.get(0)).unwrap_or(1);
+        vals.push(Box::new(next));
+    }
+    let now = now_unix_secs();
+    if cols.iter().any(|c| c == "created_at") { names.push("created_at"); vals.push(Box::new(now)); }
+    if cols.iter().any(|c| c == "updated_at") { names.push("updated_at"); vals.push(Box::new(now)); }
+    let placeholders = (1..=names.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+    let sql = format!("INSERT INTO acollections({}) VALUES({placeholders})", names.join(","));
+    let refs: Vec<&dyn rusqlite::ToSql> = vals.iter().map(|b| b.as_ref()).collect();
+    conn.execute(&sql, refs.as_slice()).map_err(|e| format!("create collection: {e}"))?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn collection_rename(db_path: &std::path::Path, id: i64, name: &str) -> Result<bool, String> {
+    if !collection_name_valid(name) { return Err("collection name is required".to_string()); }
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
+    let cols = table_columns(&conn, "acollections");
+    let changed = if cols.iter().any(|c| c == "updated_at") {
+        conn.execute("UPDATE acollections SET name=?1, updated_at=?2 WHERE id=?3", rusqlite::params![name, now_unix_secs(), id])
+    } else {
+        conn.execute("UPDATE acollections SET name=?1 WHERE id=?2", rusqlite::params![name, id])
+    }.map_err(|e| e.to_string())?;
+    if changed == 0 { return Err(format!("collection not found: {id}")); }
+    Ok(true)
+}
+
+pub fn collection_delete(db_path: &std::path::Path, id: i64) -> Result<bool, String> {
+    let mut conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM acollections_files WHERE collection_id=?1", [id]).map_err(|e| e.to_string())?;
+    let changed = tx.execute("DELETE FROM acollections WHERE id=?1", [id]).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+pub fn collection_reorder(db_path: &std::path::Path, ids: &[i64]) -> Result<usize, String> {
+    let mut conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
+    let cols = table_columns(&conn, "acollections");
+    if !cols.iter().any(|c| c == "sort_order") { return Err("acollections.sort_order missing".to_string()); }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut changed = 0usize;
+    for (i, id) in ids.iter().enumerate() {
+        changed += tx.execute("UPDATE acollections SET sort_order=?1 WHERE id=?2", rusqlite::params![(i as i64) + 1, id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(changed)
+}
+
+pub fn collection_add_files(db_path: &std::path::Path, collection_id: i64, file_ids: &[i64]) -> Result<usize, String> {
+    let mut conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(|e| e.to_string())?;
+    let cols = table_columns(&conn, "acollections_files");
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM acollections WHERE id=?1)", [collection_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if !exists { return Err(format!("collection not found: {collection_id}")); }
+    let now = now_unix_secs();
+    let mut added = 0usize;
+    for file_id in file_ids {
+        let file_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM afiles WHERE id=?1)", [file_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if !file_exists { continue; }
+        if cols.iter().any(|c| c == "added_at") {
+            added += tx.execute("INSERT OR IGNORE INTO acollections_files(collection_id,file_id,added_at) VALUES(?1,?2,?3)", rusqlite::params![collection_id, file_id, now]).map_err(|e| e.to_string())?;
+        } else {
+            added += tx.execute("INSERT OR IGNORE INTO acollections_files(collection_id,file_id) VALUES(?1,?2)", rusqlite::params![collection_id, file_id]).map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(added)
+}
+
+pub fn collection_remove_files(db_path: &std::path::Path, collection_id: i64, file_ids: &[i64]) -> Result<usize, String> {
+    let mut conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut removed = 0usize;
+    for file_id in file_ids {
+        removed += tx.execute("DELETE FROM acollections_files WHERE collection_id=?1 AND file_id=?2", rusqlite::params![collection_id, file_id]).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(removed)
+}
+
+pub fn collection_clear(db_path: &std::path::Path, collection_id: i64) -> Result<usize, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
+    conn.execute("DELETE FROM acollections_files WHERE collection_id=?1", [collection_id]).map_err(|e| e.to_string())
+}
+
+pub fn collection_stats(db_path: &std::path::Path, collection_id: i64) -> Result<(u64, i64), String> {
+    let conn = read_only_conn(db_path)?;
+    let (files, size): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(COALESCE(f.size,0)),0) FROM acollections_files cf LEFT JOIN afiles f ON f.id=cf.file_id WHERE cf.collection_id=?1",
+        [collection_id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+    Ok((files.max(0) as u64, size))
+}
+
+pub fn collection_file_ids(db_path: &std::path::Path, collection_id: i64) -> Result<Vec<i64>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn.prepare("SELECT file_id FROM acollections_files WHERE collection_id=?1 ORDER BY file_id").map_err(|e| e.to_string())?;
+    let ids = stmt.query_map([collection_id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    Ok(ids)
 }
 
 /// Sidebar snapshot for switching the active library at runtime:

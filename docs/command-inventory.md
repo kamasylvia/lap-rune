@@ -40,7 +40,7 @@ unknown Lap Tauri commands are not invented here.
 Generated table of all 243 commands from `src-tauri/src/lib.rs`
 `generate_handler!`: `docs/legacy-command-inventory.md`
 (`uv run python3 scripts/legacy_command_inventory.py`). Current totals:
-COVERED=119, DROP=13, GAP=111. Remaining GAP classification: config/library state 14, albums/folders/collections/tags 39, query/search/group/position 23, file ops/import/external 19, people/AI/dedup/similar 11, video/thumbs/diagnostics 5, misc 11. No GAP claimed done.
+COVERED=127, DROP=13, GAP=103. Remaining GAP classification: config/library state 14, albums/folders/collections/tags 39, query/search/group/position 23, file ops/import/external 19, people/AI/dedup/similar 11, video/thumbs/diagnostics 5, misc 11. No GAP claimed done.
 
 ## Headless safety (2026-12-19)
 

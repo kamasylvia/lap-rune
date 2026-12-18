@@ -112,6 +112,7 @@ struct Cli {
     query_position: Option<i64>,
     query_group_ids: Option<String>,
     album_admin: Option<String>,
+    collection_admin: Option<String>,
     thumb_maint: Option<String>,
     import_files: Vec<PathBuf>,
     import_dest: Option<PathBuf>,
@@ -251,6 +252,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut query_position: Option<i64> = None;
     let mut query_group_ids: Option<String> = None;
     let mut album_admin: Option<String> = None;
+    let mut collection_admin: Option<String> = None;
     let mut thumb_maint: Option<String> = None;
     let mut import_files: Vec<PathBuf> = Vec::new();
     let mut import_dest: Option<PathBuf> = None;
@@ -896,6 +898,9 @@ fn parse_args() -> Result<Cli, String> {
             "--album-admin" => {
                 if let Some(value) = args.get(i + 1) { album_admin = Some(value.clone()); i += 1; }
             }
+            "--collection-admin" => {
+                if let Some(value) = args.get(i + 1) { collection_admin = Some(value.clone()); i += 1; }
+            }
             "--index-album" => {
                 if let Some(value) = args.get(i + 1) {
                     index_album = value.parse().ok();
@@ -1080,6 +1085,7 @@ fn parse_args() -> Result<Cli, String> {
         query_position,
         query_group_ids,
         album_admin,
+        collection_admin,
         thumb_maint,
         import_files,
         import_dest,
@@ -4922,6 +4928,71 @@ fn main() {
     } else {
         "ThumbMaint: not requested".to_string()
     };
+    let collection_admin_line = if let Some(spec) = &cli.collection_admin {
+        let parts: Vec<&str> = spec.splitn(3, ':').collect();
+        match parts.as_slice() {
+            ["create", name] | ["create", name, ""] => match lap_core::collection_create(&cli.db_path, name) {
+                Ok(id) => format!("CollectionAdmin: create id={id} name={name}"),
+                Err(e) => format!("CollectionAdmin unavailable: {e}"),
+            },
+            ["rename", id, name] => match id.parse::<i64>() {
+                Ok(cid) => match lap_core::collection_rename(&cli.db_path, cid, name) {
+                    Ok(changed) => format!("CollectionAdmin: rename id={cid} name={name} changed={changed}"),
+                    Err(e) => format!("CollectionAdmin unavailable: {e}"),
+                },
+                Err(_) => "CollectionAdmin unavailable: bad id".to_string(),
+            },
+            ["delete", id] | ["delete", id, ""] => match id.parse::<i64>() {
+                Ok(cid) => match lap_core::collection_delete(&cli.db_path, cid) {
+                    Ok(changed) => format!("CollectionAdmin: delete id={cid} changed={changed}"),
+                    Err(e) => format!("CollectionAdmin unavailable: {e}"),
+                },
+                Err(_) => "CollectionAdmin unavailable: bad id".to_string(),
+            },
+            ["reorder", list] | ["reorder", list, ""] => {
+                let ids: Vec<i64> = list.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                match lap_core::collection_reorder(&cli.db_path, &ids) {
+                    Ok(changed) => format!("CollectionAdmin: reorder ids={ids:?} changed={changed}"),
+                    Err(e) => format!("CollectionAdmin unavailable: {e}"),
+                }
+            }
+            ["add", id, list] | ["remove", id, list] => match id.parse::<i64>() {
+                Ok(cid) => {
+                    let ids: Vec<i64> = list.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                    let result = if parts[0] == "add" { lap_core::collection_add_files(&cli.db_path, cid, &ids) } else { lap_core::collection_remove_files(&cli.db_path, cid, &ids) };
+                    match result {
+                        Ok(n) => format!("CollectionAdmin: {} id={cid} files={ids:?} changed={n}", parts[0]),
+                        Err(e) => format!("CollectionAdmin unavailable: {e}"),
+                    }
+                }
+                Err(_) => "CollectionAdmin unavailable: bad id".to_string(),
+            },
+            ["count", id] | ["count", id, ""] => match id.parse::<i64>() {
+                Ok(cid) => match lap_core::collection_stats(&cli.db_path, cid) {
+                    Ok((files, bytes)) => format!("CollectionAdmin: count id={cid} files={files} bytes={bytes}"),
+                    Err(e) => format!("CollectionAdmin unavailable: {e}"),
+                },
+                Err(_) => "CollectionAdmin unavailable: bad id".to_string(),
+            },
+            ["files", id] | ["files", id, ""] => match id.parse::<i64>() {
+                Ok(cid) => match lap_core::collection_file_ids(&cli.db_path, cid) {
+                    Ok(ids) => format!("CollectionAdmin: files id={cid} count={} ids={ids:?}", ids.len()),
+                    Err(e) => format!("CollectionAdmin unavailable: {e}"),
+                },
+                Err(_) => "CollectionAdmin unavailable: bad id".to_string(),
+            },
+            ["clear", id] | ["clear", id, ""] => match id.parse::<i64>() {
+                Ok(cid) => match lap_core::collection_clear(&cli.db_path, cid) {
+                    Ok(changed) => format!("CollectionAdmin: clear id={cid} changed={changed}"),
+                    Err(e) => format!("CollectionAdmin unavailable: {e}"),
+                },
+                Err(_) => "CollectionAdmin unavailable: bad id".to_string(),
+            },
+            _ => "CollectionAdmin unavailable: expected create:<name>|rename:<id>:<name>|delete:<id>|reorder:<ids>|add:<id>:<ids>|remove:<id>:<ids>|count:<id>|files:<id>|clear:<id>".to_string(),
+        }
+    } else {
+        "CollectionAdmin: not requested".to_string()
+    };
     let query_ext_line = if let Some(search) = &cli.query_file_ids {
         match lap_core::query_file_ids(&cli.db_path, Some(search.as_str()), 100, 0) {
             Ok(ids) => format!("QueryFileIds: count={} ids=[{}]", ids.len(), ids.iter().take(20).map(|i| i.to_string()).collect::<Vec<_>>().join(",")),
@@ -5220,7 +5291,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{video_prepare_line}\n{video_extra_line}\n{diagnostics_line}\n{access_line}\n{native_line}\n{thumb_maint_line}\n{query_ext_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{video_prepare_line}\n{video_extra_line}\n{diagnostics_line}\n{access_line}\n{native_line}\n{thumb_maint_line}\n{collection_admin_line}\n{query_ext_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
