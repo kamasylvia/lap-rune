@@ -2726,6 +2726,43 @@ pub fn update_metadata_batch(
     Ok(updated)
 }
 
+/// Move one file into a destination folder directory and update afiles.folder_id/name.
+pub fn move_file_to_folder(
+    db_path: &std::path::Path,
+    file_id: i64,
+    source: &std::path::Path,
+    dest_folder_id: i64,
+    dest_dir: &std::path::Path,
+) -> Result<PathBuf, String> {
+    if !source.is_file() {
+        return Err(format!("source not a file: {}", source.display()));
+    }
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("create folder {}: {e}", dest_dir.display()))?;
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid file name: {}", source.display()))?;
+    let dest = dest_dir.join(name);
+    if dest.exists() {
+        return Err(format!("destination exists: {}", dest.display()));
+    }
+    std::fs::rename(source, &dest)
+        .map_err(|e| format!("move {} -> {}: {e}", source.display(), dest.display()))?;
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    let changed = conn
+        .execute(
+            "UPDATE afiles SET folder_id = ?1, name = ?2 WHERE id = ?3",
+            rusqlite::params![dest_folder_id, name, file_id],
+        )
+        .map_err(|e| format!("update afiles {file_id}: {e}"))?;
+    if changed == 0 {
+        let _ = std::fs::rename(&dest, source);
+        return Err(format!("file row not found: {file_id}"));
+    }
+    Ok(dest)
+}
+
 /// Fork updater/relaunch seam (R6): parse semver-like versions, compare
 /// against fork releases only, and build relaunch argv without upstream URLs.
 pub struct UpdateSeam;
@@ -3737,6 +3774,24 @@ mod tests {
             UpdateSeam::relaunch_plan("/Applications/Lap Rune.app/bin/lap-rune", &["--x".to_string()]),
             vec!["/Applications/Lap Rune.app/bin/lap-rune".to_string(), "--x".to_string()]
         );
+        let mv_src = dir.join("mv-src.jpg");
+        std::fs::write(&mv_src, b"move").unwrap();
+        let mv_dest_dir = dir.join("moved");
+        let mv_db = dir.join("mv.db");
+        {
+            let c = rusqlite::Connection::open(&mv_db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE afiles(id INTEGER PRIMARY KEY, name TEXT, folder_id INTEGER); INSERT INTO afiles VALUES(1,'mv-src.jpg',10);",
+            ).unwrap();
+        }
+        let moved = move_file_to_folder(&mv_db, 1, &mv_src, 11, &mv_dest_dir).unwrap();
+        assert_eq!(moved, mv_dest_dir.join("mv-src.jpg"));
+        assert!(!mv_src.exists() && moved.exists());
+        let c = rusqlite::Connection::open(&mv_db).unwrap();
+        let (fid, nm): (i64, String) = c
+            .query_row("SELECT folder_id, name FROM afiles WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((fid, nm.as_str()), (11, "mv-src.jpg"));
         let dup_db = dir.join("dups.db");
         {
             let conn = rusqlite::Connection::open(&dup_db).unwrap();

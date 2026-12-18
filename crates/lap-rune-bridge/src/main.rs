@@ -900,12 +900,18 @@ struct AppState {
     settings_file: Option<Rc<PathBuf>>,
     cache_root: Rc<Option<PathBuf>>,
     thumb_size: Cell<u8>,
+    rename_policy_index: Cell<u8>,
+    rename_target: Rc<String>,
+    tag_mode: Cell<u8>,
+    tag_name: Rc<String>,
+    move_folder_id: Cell<i64>,
+    move_folder_path: Rc<PathBuf>,
     thumb_paths: Rc<Vec<Option<PathBuf>>>,
     thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
     image_cache: Rc<ImageCache>,
     sidebar: Rc<str>,
     records: Rc<RefCell<Vec<FileRecord>>>,
-    all_records: Rc<Vec<FileRecord>>,
+    all_records: Rc<RefCell<Vec<FileRecord>>>,
     search_query: RefCell<String>,
     search_cycle: Rc<Vec<String>>,
     scroll_y: f32,
@@ -1021,7 +1027,8 @@ fn album_id_from_sidebar_line(line: &str) -> Option<i64> {
 }
 
 fn apply_filters(s: &AppState) {
-    let records = s.all_records.as_ref();
+    let all = s.all_records.borrow();
+    let records = all.as_slice();
     let nav = s.selected_nav.get();
     let album = s
         .sidebar
@@ -1143,6 +1150,99 @@ fn run_delete_dialog(state: &mut AppState, permanent: bool) {
         Err(error) => format!("delete error: {error}"),
     };
     state.dialog_permanent_armed.set(false);
+    state.dialog.set(0);
+}
+
+fn run_rename_dialog(state: &mut AppState) {
+    let Some((file_id, _)) = selected_dialog_record(state) else {
+        *state.dialog_result.borrow_mut() = "rename error: no record".to_string();
+        state.dialog.set(0);
+        return;
+    };
+    let policy = match state.rename_policy_index.get() % 3 {
+        1 => lap_core::RenameConflictPolicy::Reject,
+        2 => lap_core::RenameConflictPolicy::Suffix,
+        _ => lap_core::RenameConflictPolicy::Skip,
+    };
+    let target = state.rename_target.as_ref().clone();
+    let items = [(file_id, state.op_path.as_ref().clone(), target.clone())];
+    *state.dialog_result.borrow_mut() = match lap_core::apply_batch_rename(
+        state.db_path.as_ref(),
+        &items,
+        policy,
+    ) {
+        Ok(outcomes) => {
+            let first = outcomes.first();
+            format!(
+                "rename ok file={file_id} target={target} policy={} skipped={} to={:?}",
+                state.rename_policy_index.get() % 3,
+                first.is_some_and(|o| o.skipped),
+                first.and_then(|o| o.to.clone())
+            )
+        }
+        Err(error) => format!("rename error: {error}"),
+    };
+    state.dialog.set(0);
+}
+
+fn run_tag_dialog(state: &mut AppState) {
+    let Some((file_id, _)) = selected_dialog_record(state) else {
+        *state.dialog_result.borrow_mut() = "tag error: no record".to_string();
+        state.dialog.set(0);
+        return;
+    };
+    let tag = state.tag_name.as_ref().clone();
+    let attach = state.tag_mode.get() == 0;
+    let result = if attach {
+        lap_core::TagStore::attach(state.db_path.as_ref(), file_id, &tag)
+    } else {
+        lap_core::TagStore::detach(state.db_path.as_ref(), file_id, &tag)
+    };
+    *state.dialog_result.borrow_mut() = match result {
+        Ok(changed) => format!(
+            "tag ok {} file={file_id} tag={tag} changed={changed}",
+            if attach { "attach" } else { "detach" }
+        ),
+        Err(error) => format!("tag error: {error}"),
+    };
+    state.dialog.set(0);
+}
+
+fn run_move_dialog(state: &mut AppState) {
+    let Some((file_id, _)) = selected_dialog_record(state) else {
+        *state.dialog_result.borrow_mut() = "move error: no record".to_string();
+        state.dialog.set(0);
+        return;
+    };
+    let folder_id = state.move_folder_id.get();
+    let dest_dir = state.move_folder_path.as_ref().clone();
+    match lap_core::move_file_to_folder(
+        state.db_path.as_ref(),
+        file_id,
+        state.op_path.as_ref(),
+        folder_id,
+        &dest_dir,
+    ) {
+        Ok(dest) => {
+            let album = lap_core::folder_album_id(state.db_path.as_ref(), folder_id).ok();
+            let mut all = state.all_records.borrow_mut();
+            if let Some(record) = all.iter_mut().find(|record| record.id == file_id) {
+                record.folder_id = folder_id;
+                record.album_id = album;
+                let new_name = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| record.name.clone());
+                record.name = new_name;
+            }
+            drop(all);
+            apply_filters(state);
+            *state.dialog_result.borrow_mut() =
+                format!("move ok file={file_id} folder={folder_id} dest={}", dest.display());
+        }
+        Err(error) => *state.dialog_result.borrow_mut() = format!("move error: {error}"),
+    }
     state.dialog.set(0);
 }
 
@@ -1290,6 +1390,36 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     state.dialog.set(4)
                 })
                 .child(text("Settings…")),
+        )
+        .child(
+            rune::el()
+                .key("open-rename")
+                .role("dialog-trigger")
+                .on_press(|state: &mut AppState| {
+                    state.dialog_permanent_armed.set(false);
+                    state.dialog.set(5)
+                })
+                .child(text("Rename…")),
+        )
+        .child(
+            rune::el()
+                .key("open-tag")
+                .role("dialog-trigger")
+                .on_press(|state: &mut AppState| {
+                    state.dialog_permanent_armed.set(false);
+                    state.dialog.set(6)
+                })
+                .child(text("Tags…")),
+        )
+        .child(
+            rune::el()
+                .key("open-move")
+                .role("dialog-trigger")
+                .on_press(|state: &mut AppState| {
+                    state.dialog_permanent_armed.set(false);
+                    state.dialog.set(7)
+                })
+                .child(text("Move…")),
         );
     let viewer = row()
         .key("viewer-chrome")
@@ -1426,6 +1556,31 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     s.meta_description.as_ref()
                 ),
             ),
+            5 => (
+                "Batch rename".to_string(),
+                format!(
+                    "file={record_id} preview=[{} -> {}] policy={} (DB name + sidecar kept in sync)",
+                    s.op_path.display(),
+                    s.rename_target,
+                    ["skip", "reject", "suffix"][s.rename_policy_index.get() as usize % 3]
+                ),
+            ),
+            6 => (
+                "Tags".to_string(),
+                format!(
+                    "file={record_id} action={} tag={} (persisted in atags/afile_tags)",
+                    if s.tag_mode.get() == 0 { "attach" } else { "detach" },
+                    s.tag_name
+                ),
+            ),
+            7 => (
+                "Move to folder".to_string(),
+                format!(
+                    "file={record_id} dest_folder_id={} dest_dir={} (FolderOps + DB folder_id)",
+                    s.move_folder_id.get(),
+                    s.move_folder_path.display()
+                ),
+            ),
             4 => (
                 "Settings".to_string(),
                 format!(
@@ -1528,7 +1683,54 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         .child(text("Permanent delete")),
                 );
         }
-        if active_dialog == 4 {
+        if active_dialog == 5 {
+            dialog = dialog
+                .child(
+                    rune::el()
+                        .key("dialog-rename-policy")
+                        .role("dialog-field")
+                        .on_press(|state: &mut AppState| {
+                            state.rename_policy_index.set((state.rename_policy_index.get() + 1) % 3)
+                        })
+                        .child(text(format!(
+                            "Policy: {}",
+                            ["skip", "reject", "suffix"][s.rename_policy_index.get() as usize % 3]
+                        ))),
+                )
+                .child(
+                    rune::el()
+                        .key("dialog-confirm")
+                        .role("dialog-action")
+                        .on_press(|state: &mut AppState| run_rename_dialog(state))
+                        .child(text("Apply rename")),
+                );
+        } else if active_dialog == 6 {
+            dialog = dialog
+                .child(
+                    rune::el()
+                        .key("dialog-tag-mode")
+                        .role("dialog-field")
+                        .on_press(|state: &mut AppState| {
+                            state.tag_mode.set((state.tag_mode.get() + 1) % 2)
+                        })
+                        .child(text(if s.tag_mode.get() == 0 { "Action: attach" } else { "Action: detach" })),
+                )
+                .child(
+                    rune::el()
+                        .key("dialog-confirm")
+                        .role("dialog-action")
+                        .on_press(|state: &mut AppState| run_tag_dialog(state))
+                        .child(text("Apply tag")),
+                );
+        } else if active_dialog == 7 {
+            dialog = dialog.child(
+                rune::el()
+                    .key("dialog-confirm")
+                    .role("dialog-action")
+                    .on_press(|state: &mut AppState| run_move_dialog(state))
+                    .child(text("Move file")),
+            );
+        } else if active_dialog == 4 {
             let thumb_sizes = [128u16, 200, 320];
             dialog = dialog
                 .child(
@@ -3302,7 +3504,7 @@ fn main() {
     let state_thumb_paths: Rc<Vec<Option<PathBuf>>> = Rc::new(thumb_paths);
     let state_thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>> =
         Rc::new(RefCell::new(std::collections::HashMap::new()));
-    let all_records: Rc<Vec<FileRecord>> = Rc::new(records.clone());
+    let all_records: Rc<RefCell<Vec<FileRecord>>> = Rc::new(RefCell::new(records.clone()));
     let search_cycle: Rc<Vec<String>> = Rc::new(vec![
         String::new(),
         records.first().map(|r| r.name.clone()).unwrap_or_default(),
@@ -3380,6 +3582,23 @@ fn main() {
             settings_file: state_settings_file.clone(),
             cache_root: Rc::new(cli.cache_root.clone()),
             thumb_size: Cell::new(1),
+            rename_policy_index: Cell::new(0),
+            rename_target: Rc::new(
+                std::env::var("LAP_RUNE_RENAME_TO").unwrap_or_else(|_| "renamed-dialog.jpg".to_string()),
+            ),
+            tag_mode: Cell::new(0),
+            tag_name: Rc::new(std::env::var("LAP_RUNE_TAG").unwrap_or_else(|_| "family".to_string())),
+            move_folder_id: Cell::new(
+                std::env::var("LAP_RUNE_MOVE_FOLDER_ID")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(11),
+            ),
+            move_folder_path: Rc::new(
+                std::env::var("LAP_RUNE_MOVE_DEST")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("/tmp/lap-rune-move-dest")),
+            ),
             thumb_paths: state_thumb_paths.clone(),
             thumb_cache: state_thumb_cache.clone(),
             image_cache: image_cache.clone(),
