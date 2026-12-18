@@ -27,17 +27,18 @@ unknown Lap Tauri commands are not invented here.
 | `--xmp-op import:<id>:<image>|settings:<0|1>:<0|1>|show [--xmp-settings-file]` | `import_xmp_rating`, `xmp_settings`, `save_xmp_settings` | fixture sidecar rating=4 -> import rating=Some(4), DB rating 4; settings auto_import=true auto_write=false persisted/show |
 | `--person-op list|stats|rename:<id>:<name>|delete:<id>|merge:<src>:<dst>|faces:<person>|file-faces:<file>` | `PersonStore::{list,stats,rename,delete,merge,faces_for_person,faces_for_file}` | fixture persons Alice/Bob faces 2/1: list; stats 2/3/3; rename Alicia; merge 2->1 moved=1 -> faces=3; delete -> persons 0 faces 3 assigned 0 |
 | `--ai-status [--model-dir]`, `--ai-install <name:src>` | `ai_model_status`, `ai_install_model` | default dir five models present with sizes (vision 89117001, text 64504507, tokenizer 2224041, det 2524817, emb 13616099); injected install tokenizer 2224041 to /tmp/model-install; network download/cancel GAP |
+| `--index-album <id> [--index-cancel-after N]` | `index_album` recursive scan (afolders/afiles incremental, cancel closure, progress) | album 900 fixture: scanned=5 added=5 skipped=0 folders_added=2 sidecars=1 raw_jpeg_pairs=1 thumbs_pending=5; rerun added=0 skipped=5; DB 2 folders/5 files, athumbs 0. Cancel-after=2 on fresh DB: scanned=2 added=2 cancelled=true, DB 2 folders/2 files, no partial row. Thumbs deferred (no fabricated athumbs). Dimensions/EXIF/hash not extracted yet. |
 
 ## Full legacy command inventory
 
 Generated table of all 243 commands from `src-tauri/src/lib.rs`
 `generate_handler!`: `docs/legacy-command-inventory.md`
 (`uv run python3 scripts/legacy_command_inventory.py`). Current totals:
-COVERED=87, DROP=13, GAP=143. Top GAP groups: smart/collection query
-groups/positions, **index_album/cancel_indexing scan engine (next priority)**,
-library switch/UI wiring, full XMP metadata import, HTTP model download/cancel,
-person page/thumbnail, video prepare/cache, thumb maintenance/cloud checks,
-native drag/import/URL/clipboard, diagnostics. No GAP claimed done.
+COVERED=89, DROP=13, GAP=141. Top GAP groups: smart/collection query
+groups/positions, library switch/UI wiring, full XMP metadata import, HTTP
+model download/cancel, person page/thumbnail, video prepare/cache, thumbnail
+pixel generation/maintenance/cloud checks, native drag/import/URL/clipboard,
+diagnostics. No GAP claimed done.
 
 ## Headless safety (2026-12-19)
 

@@ -85,6 +85,8 @@ struct Cli {
     ai_status: bool,
     model_dir: Option<PathBuf>,
     ai_install: Option<String>,
+    index_album: Option<i64>,
+    index_cancel_after: Option<u64>,
     import_files: Vec<PathBuf>,
     import_dest: Option<PathBuf>,
     import_move: bool,
@@ -196,6 +198,8 @@ fn parse_args() -> Result<Cli, String> {
     let mut ai_status = false;
     let mut model_dir: Option<PathBuf> = None;
     let mut ai_install: Option<String> = None;
+    let mut index_album: Option<i64> = None;
+    let mut index_cancel_after: Option<u64> = None;
     let mut import_files: Vec<PathBuf> = Vec::new();
     let mut import_dest: Option<PathBuf> = None;
     let mut import_move = false;
@@ -756,6 +760,18 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--index-album" => {
+                if let Some(value) = args.get(i + 1) {
+                    index_album = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--index-cancel-after" => {
+                if let Some(value) = args.get(i + 1) {
+                    index_cancel_after = value.parse().ok();
+                    i += 1;
+                }
+            }
             "--xmp-rating" => {
                 if let Some(value) = args.get(i + 1) {
                     xmp_rating = value.parse().ok();
@@ -901,6 +917,8 @@ fn parse_args() -> Result<Cli, String> {
         ai_status,
         model_dir,
         ai_install,
+        index_album,
+        index_cancel_after,
         import_files,
         import_dest,
         import_move,
@@ -2604,6 +2622,42 @@ fn main() {
         }
     };
 
+    if let Some(album_id) = cli.index_album {
+        let count = std::cell::Cell::new(0u64);
+        let cancel_after = cli.index_cancel_after;
+        let mut last_progress = 0u64;
+        let result = lap_core::index_album(
+            &cli.db_path,
+            album_id,
+            || cancel_after.is_some_and(|limit| count.get() >= limit),
+            |scanned, total| {
+                count.set(scanned);
+                last_progress = total;
+            },
+        );
+        match result {
+            Ok(outcome) => {
+                println!(
+                    "AlbumIndex: album={} scanned={} total={} added={} skipped={} folders_added={} sidecars={} raw_jpeg_pairs={} thumbs_pending={} cancelled={}",
+                    outcome.album_id,
+                    outcome.scanned,
+                    last_progress,
+                    outcome.files_added,
+                    outcome.files_skipped,
+                    outcome.folders_added,
+                    outcome.sidecars_seen,
+                    outcome.raw_jpeg_pairs,
+                    outcome.thumbs_pending,
+                    outcome.cancelled
+                );
+                return;
+            }
+            Err(error) => {
+                eprintln!("AlbumIndex unavailable: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
     if cli.probe {
         let records = match SqliteFileQuery::new(&cli.db_path).query_files(&FilesQuery {
             offset: 0,
@@ -4672,6 +4726,7 @@ fn main() {
         || cli.person_op.is_some()
         || cli.ai_status
         || cli.ai_install.is_some()
+        || cli.index_album.is_some()
         || !cli.import_files.is_empty()
         || cli.import_dest.is_some()
         || cli.db_rename.is_some()

@@ -3111,6 +3111,255 @@ impl XmpSidecar {
 /// Tag writeback persistence (R4 tags) aligned with Lap schema v24/v28:
 /// `atags(id, name, parent_id, source)` + `afile_tags(file_id, tag_id)` with
 /// Lap's indexes/unique constraints. Hierarchical names use `/` components.
+/// Album index scan outcome (R4 core scan runner).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumIndexOutcome {
+    pub album_id: i64,
+    pub scanned: u64,
+    pub files_added: u64,
+    pub files_skipped: u64,
+    pub folders_added: u64,
+    pub sidecars_seen: u64,
+    pub raw_jpeg_pairs: u64,
+    pub thumbs_pending: u64,
+    pub cancelled: bool,
+}
+
+fn has_column(conn: &rusqlite::Connection, table: &str, col: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        rusqlite::params![table, col],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn ensure_afolder(
+    conn: &rusqlite::Connection,
+    album_id: i64,
+    dir: &std::path::Path,
+) -> Result<i64, String> {
+    let path = dir.to_string_lossy().into_owned();
+    let existing: Option<i64> = match conn.query_row(
+        "SELECT id FROM afolders WHERE album_id=?1 AND path=?2 ORDER BY id LIMIT 1",
+        rusqlite::params![album_id, path],
+        |r| r.get(0),
+    ) {
+        Ok(id) => Some(id),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(format!("find folder {path}: {e}")),
+    };
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let meta = std::fs::metadata(dir).ok();
+    let created = meta.as_ref().and_then(|m| m.created().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+    let modified = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+    let mut cols = vec!["album_id", "name", "path"];
+    let mut vals: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(album_id), Box::new(name), Box::new(path.clone())];
+    for (col, val) in [("created_at", created), ("modified_at", modified)] {
+        if has_column(conn, "afolders", col) {
+            cols.push(col);
+            vals.push(Box::new(val));
+        }
+    }
+    let placeholders = (1..=cols.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+    conn.execute(
+        &format!("INSERT INTO afolders({}) VALUES({placeholders})", cols.join(",")),
+        rusqlite::params_from_iter(vals.iter().map(|v| v.as_ref())),
+    )
+    .map_err(|e| format!("insert folder {path}: {e}"))?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn scan_tree(dir: &std::path::Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("read dir {}: {e}", dir.display()))?
+        .filter_map(|e| e.ok())
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || name == "@eaDir" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            dirs.push(path.clone());
+            scan_tree(&path, files, dirs)?;
+        } else if meta.is_file() {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Recursive album scan: inserts afolders/afiles rows incrementally (one file per
+/// transaction), skips duplicates, reports sidecars/pairs, defers thumbnails
+/// honestly (no athumbs rows are fabricated; thumbs_pending counts new files).
+pub fn index_album<F, G>(
+    db_path: &std::path::Path,
+    album_id: i64,
+    cancel: F,
+    mut progress: G,
+) -> Result<AlbumIndexOutcome, String>
+where
+    F: Fn() -> bool,
+    G: FnMut(u64, u64),
+{
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    let root_string: String = conn
+        .query_row("SELECT path FROM albums WHERE id = ?1", [album_id], |r| r.get(0))
+        .map_err(|e| format!("album {album_id}: {e}"))?;
+    let root = PathBuf::from(&root_string);
+    if !root.is_dir() {
+        return Err(format!("album root missing: {}", root.display()));
+    }
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    scan_tree(&root, &mut files, &mut dirs)?;
+    let mut sidecars_seen = 0u64;
+    let mut media = Vec::new();
+    for path in files {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext == "xmp" {
+            sidecars_seen += 1;
+            continue;
+        }
+        if matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "heic"
+                | "heif" | "avif" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf"
+                | "rw2" | "pef" | "srw" | "mp4" | "mov" | "m4v" | "avi" | "mkv" | "mts" | "m2ts"
+        ) {
+            media.push((path, ext));
+        }
+    }
+    let mut stems: std::collections::HashMap<(PathBuf, String), Vec<String>> = std::collections::HashMap::new();
+    for (path, ext) in &media {
+        if let (Some(stem), Some(parent)) = (path.file_stem(), path.parent()) {
+            stems
+                .entry((parent.to_path_buf(), stem.to_string_lossy().to_ascii_lowercase()))
+                .or_default()
+                .push(ext.clone());
+        }
+    }
+    let raw_jpeg_pairs = stems
+        .values()
+        .filter(|exts| {
+            let raw = exts.iter().any(|e| matches!(e.as_str(), "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2" | "pef" | "srw"));
+            let jpeg = exts.iter().any(|e| matches!(e.as_str(), "jpg" | "jpeg"));
+            raw && jpeg
+        })
+        .count() as u64;
+    let total = media.len() as u64;
+    let mut outcome = AlbumIndexOutcome {
+        album_id,
+        scanned: 0,
+        files_added: 0,
+        files_skipped: 0,
+        folders_added: 0,
+        sidecars_seen,
+        raw_jpeg_pairs,
+        thumbs_pending: 0,
+        cancelled: false,
+    };
+    let existing_folders: u64 = conn
+        .query_row("SELECT COUNT(*) FROM afolders WHERE album_id=?1", [album_id], |r| r.get::<_, i64>(0))
+        .unwrap_or(0) as u64;
+    for dir in std::iter::once(&root).chain(dirs.iter()) {
+        if cancel() {
+            outcome.cancelled = true;
+            return Ok(outcome);
+        }
+        ensure_afolder(&conn, album_id, dir)?;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    for (path, ext) in media {
+        if cancel() {
+            outcome.cancelled = true;
+            break;
+        }
+        outcome.scanned += 1;
+        progress(outcome.scanned, total);
+        let parent = path.parent().unwrap_or(&root);
+        let folder_id = ensure_afolder(&conn, album_id, parent)?;
+        let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let duplicate: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM afiles WHERE folder_id=?1 AND name=?2)",
+                rusqlite::params![folder_id, name],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check duplicate {name}: {e}"))?;
+        if duplicate {
+            outcome.files_skipped += 1;
+            continue;
+        }
+        let meta = std::fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+        let is_video = matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "avi" | "mkv" | "mts" | "m2ts");
+        let mut cols = vec!["folder_id", "name", "size"];
+        let mut vals: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(folder_id), Box::new(name.clone()), Box::new(meta.len() as i64)];
+        for (col, val) in [
+            ("file_type", Some(if is_video { 2i64 } else { 1i64 })),
+            ("modified_at", modified),
+            ("created_at", modified),
+            ("last_scan_time", Some(now)),
+        ] {
+            if has_column(&conn, "afiles", col) {
+                cols.push(col);
+                vals.push(Box::new(val));
+            }
+        }
+        if has_column(&conn, "afiles", "format_label") {
+            cols.push("format_label");
+            vals.push(Box::new(ext.to_ascii_uppercase()));
+        }
+        // Fill any other NOT NULL columns with declared defaults if they have one.
+        let required: Vec<(String, Option<String>)> = {
+            let mut stmt = conn
+                .prepare("SELECT name, dflt_value FROM pragma_table_info('afiles') WHERE \"notnull\"=1 AND dflt_value IS NULL")
+                .map_err(|e| format!("afiles required cols: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+                .map_err(|e| format!("required rows: {e}"))?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        for (col, _) in required {
+            if col != "id" && !cols.contains(&col.as_str()) {
+                return Err(format!("afiles required column without scan value: {col}"));
+            }
+        }
+        let placeholders = (1..=cols.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+        conn.execute(
+            &format!("INSERT INTO afiles({}) VALUES({placeholders})", cols.join(",")),
+            rusqlite::params_from_iter(vals.iter().map(|v| v.as_ref())),
+        )
+        .map_err(|e| format!("insert file {name}: {e}"))?;
+        outcome.files_added += 1;
+        outcome.thumbs_pending += 1;
+    }
+    let folders_now: u64 = conn
+        .query_row("SELECT COUNT(*) FROM afolders WHERE album_id=?1", [album_id], |r| r.get::<_, i64>(0))
+        .unwrap_or(existing_folders as i64) as u64;
+    outcome.folders_added = folders_now.saturating_sub(existing_folders);
+    Ok(outcome)
+}
+
 /// Album relink seam: remap an album root path and its folder subtree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlbumRelinkPreview {
