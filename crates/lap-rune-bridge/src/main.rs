@@ -56,6 +56,9 @@ struct Cli {
     image_soak: Option<PathBuf>,
     image_soak_frames: usize,
     apply_rename: Option<String>,
+    xmp_rating: Option<u8>,
+    attach_tag: Option<String>,
+    detach_tag: Option<String>,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -83,6 +86,9 @@ fn parse_args() -> Result<Cli, String> {
     let mut image_soak: Option<PathBuf> = None;
     let mut image_soak_frames: usize = 8;
     let mut apply_rename: Option<String> = None;
+    let mut xmp_rating: Option<u8> = None;
+    let mut attach_tag: Option<String> = None;
+    let mut detach_tag: Option<String> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -134,6 +140,24 @@ fn parse_args() -> Result<Cli, String> {
             "--map-lon" => {
                 if let Some(value) = args.get(i + 1) {
                     map_lon = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--attach-tag" => {
+                if let Some(value) = args.get(i + 1) {
+                    attach_tag = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--detach-tag" => {
+                if let Some(value) = args.get(i + 1) {
+                    detach_tag = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--xmp-rating" => {
+                if let Some(value) = args.get(i + 1) {
+                    xmp_rating = value.parse().ok();
                     i += 1;
                 }
             }
@@ -250,6 +274,9 @@ fn parse_args() -> Result<Cli, String> {
         image_soak,
         image_soak_frames,
         apply_rename,
+        xmp_rating,
+        attach_tag,
+        detach_tag,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -1077,6 +1104,42 @@ fn main() {
         }
         _ => "Map: (no coordinate)".to_string(),
     };
+    let xmp_line = match cli.xmp_rating {
+        Some(rating) => match lap_core::XmpSidecar::write_rating(&cli.thumb_path, rating) {
+            Ok(path) => format!("Xmp: rating={rating} path={path}"),
+            Err(error) => format!("Xmp unavailable: {error}"),
+        },
+        None => match lap_core::XmpSidecar::read(&cli.thumb_path) {
+            Ok(Some(text)) => format!("Xmp: existing {} bytes", text.len()),
+            Ok(None) => "Xmp: none".to_string(),
+            Err(error) => format!("Xmp unavailable: {error}"),
+        },
+    };
+    let tag_op_line = if let Some(spec) = &cli.attach_tag {
+        match spec.split_once(':') {
+            Some((file_id, tag)) => match file_id.trim().parse::<i64>() {
+                Ok(id) => match lap_core::TagStore::attach(&cli.db_path, id, tag) {
+                    Ok(changed) => format!("TagOp: attach file={id} tag={tag} changed={changed}"),
+                    Err(error) => format!("TagOp unavailable: {error}"),
+                },
+                Err(_) => format!("TagOp unavailable: bad file id {file_id}"),
+            },
+            None => "TagOp unavailable: expected <file_id>:<tag>".to_string(),
+        }
+    } else if let Some(spec) = &cli.detach_tag {
+        match spec.split_once(':') {
+            Some((file_id, tag)) => match file_id.trim().parse::<i64>() {
+                Ok(id) => match lap_core::TagStore::detach(&cli.db_path, id, tag) {
+                    Ok(changed) => format!("TagOp: detach file={id} tag={tag} changed={changed}"),
+                    Err(error) => format!("TagOp unavailable: {error}"),
+                },
+                Err(_) => format!("TagOp unavailable: bad file id {file_id}"),
+            },
+            None => "TagOp unavailable: expected <file_id>:<tag>".to_string(),
+        }
+    } else {
+        String::new()
+    };
     let rename_apply_line = match &cli.apply_rename {
         Some(new_name) => match FsFileOps.rename_no_overwrite(&cli.thumb_path, new_name) {
             Ok(to) => format!("RenameApply: {} -> {to}", cli.thumb_path.display()),
@@ -1162,7 +1225,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{tag_op_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(

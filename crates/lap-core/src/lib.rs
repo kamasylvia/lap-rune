@@ -1598,6 +1598,141 @@ impl LivePhotoBackend for SqliteLivePhotoQuery {
     }
 }
 
+/// XMP sidecar writeback (R4 metadata seam): `<image>.xmp`, atomic write.
+pub struct XmpSidecar;
+
+impl XmpSidecar {
+    pub fn path_for(image: &std::path::Path) -> PathBuf {
+        image.with_extension("xmp")
+    }
+
+    pub fn read(image: &std::path::Path) -> Result<Option<String>, String> {
+        let path = Self::path_for(image);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("read {}: {}", path.display(), error)),
+        }
+    }
+
+    /// Write/update `xmp:Rating` (0..=5) in the sidecar; returns sidecar path.
+    pub fn write_rating(image: &std::path::Path, rating: u8) -> Result<String, String> {
+        if rating > 5 {
+            return Err(format!("invalid rating: {rating}"));
+        }
+        let path = Self::path_for(image);
+        let xml = format!(
+            "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
+ <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+  <rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"{rating}\"/>\n\
+ </rdf:RDF>\n\
+</x:xmpmeta>\n\
+<?xpacket end=\"w\"?>"
+        );
+        let tmp = path.with_file_name(format!(
+            ".{}.tmp-{}",
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "sidecar.xmp".to_string()),
+            std::process::id()
+        ));
+        std::fs::write(&tmp, xml.as_bytes())
+            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| format!("install {}: {}", path.display(), e))?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+}
+
+/// Tag writeback persistence (R4 tags): creates tables when absent, idempotent
+/// attach/detach in a transaction; rejects empty or slash-containing names.
+pub struct TagStore;
+
+impl TagStore {
+    fn validate_tag(tag: &str) -> Result<&str, String> {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+            return Err(format!("invalid tag: {tag}"));
+        }
+        Ok(trimmed)
+    }
+
+    pub fn attach(db_path: &std::path::Path, file_id: i64, tag: &str) -> Result<bool, String> {
+        let tag = Self::validate_tag(tag)?;
+        let mut conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS atags (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE); \
+             CREATE TABLE IF NOT EXISTS afile_tags (file_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, \
+             PRIMARY KEY (file_id, tag_id));",
+        )
+        .map_err(|e| format!("ensure tag tables: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin tag tx: {e}"))?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM afiles WHERE id = ?1)",
+                [file_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("check file {file_id}: {e}"))?;
+        if !exists {
+            return Err(format!("file not found: {file_id}"));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO atags(name) VALUES(?1)",
+            [tag],
+        )
+        .map_err(|e| format!("insert tag: {e}"))?;
+        let tag_id: i64 = tx
+            .query_row("SELECT id FROM atags WHERE name = ?1", [tag], |row| {
+                row.get(0)
+            })
+            .map_err(|e| format!("load tag id: {e}"))?;
+        let already: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM afile_tags WHERE file_id = ?1 AND tag_id = ?2)",
+                rusqlite::params![file_id, tag_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("check existing tag link: {e}"))?;
+        if !already {
+            tx.execute(
+                "INSERT INTO afile_tags(file_id, tag_id) VALUES(?1, ?2)",
+                rusqlite::params![file_id, tag_id],
+            )
+            .map_err(|e| format!("attach tag: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("commit tag tx: {e}"))?;
+        Ok(!already)
+    }
+
+    pub fn detach(db_path: &std::path::Path, file_id: i64, tag: &str) -> Result<bool, String> {
+        let tag = Self::validate_tag(tag)?;
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+        let has_tables: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='afile_tags')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("inspect tag tables: {e}"))?;
+        if !has_tables {
+            return Ok(false);
+        }
+        let changed = conn
+            .execute(
+                "DELETE FROM afile_tags WHERE file_id = ?1 AND tag_id IN (SELECT id FROM atags WHERE name = ?2)",
+                rusqlite::params![file_id, tag],
+            )
+            .map_err(|e| format!("detach tag: {e}"))?;
+        Ok(changed > 0)
+    }
+}
+
 /// Long-running thumbnail-cache migration backend (cancellable by operation id).
 pub trait ThumbnailMigrationBackend {
     fn thumbnail_cache_migration_count(&self) -> Result<u64, String>;
@@ -2051,6 +2186,21 @@ mod tests {
         assert_eq!(status.duplicate_file_count, 2);
         assert_eq!(status.similar_group_count, 0);
         assert_eq!(status.ai_indexed_count, 0);
+        let xmp_image = dir.join("sidecar.jpg");
+        std::fs::write(&xmp_image, b"jpeg").unwrap();
+        assert!(XmpSidecar::read(&xmp_image).unwrap().is_none());
+        let xmp_path = XmpSidecar::write_rating(&xmp_image, 4).unwrap();
+        assert!(xmp_path.ends_with("sidecar.xmp"));
+        let xmp = XmpSidecar::read(&xmp_image).unwrap().unwrap();
+        assert!(xmp.contains("xmp:Rating=\"4\""));
+        assert!(XmpSidecar::write_rating(&xmp_image, 6).is_err());
+        assert_eq!(std::fs::read(&xmp_image).unwrap(), b"jpeg");
+        assert!(TagStore::attach(&db_path, 1, "family/trip").is_err());
+        assert!(TagStore::attach(&db_path, 1, "Fav").unwrap());
+        assert!(!TagStore::attach(&db_path, 1, "Fav").unwrap());
+        assert!(TagStore::attach(&db_path, 999, "Fav").is_err());
+        assert!(TagStore::detach(&db_path, 1, "Fav").unwrap());
+        assert!(!TagStore::detach(&db_path, 1, "Fav").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
