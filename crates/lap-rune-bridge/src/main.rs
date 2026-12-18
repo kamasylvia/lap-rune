@@ -185,6 +185,7 @@ struct AppState {
     job_status: Rc<RefCell<String>>,
     finished: Cell<bool>,
     images: Rc<Vec<Image>>,
+    map_images: Rc<Vec<Image>>,
     thumb_paths: Rc<Vec<Option<PathBuf>>>,
     thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
     image_cache: Rc<ImageCache>,
@@ -297,6 +298,15 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let mut column = col().px(24.0).py(24.0).gap(8.0);
     for line in s.lines.lines() {
         column = column.child(text(line.to_string()));
+    }
+    if !s.map_images.is_empty() {
+        let mut strip = row().gap(4.0);
+        for image in s.map_images.iter() {
+            let mut preview = rune::el().w(120.0).h(120.0).role("map-tile");
+            preview = preview.pixels_fit(image.pixels(), SurfaceFit::Fit);
+            strip = strip.child(preview);
+        }
+        column = column.child(strip);
     }
     let grid = col()
         .key("file-grid")
@@ -842,6 +852,23 @@ fn main() {
     let state_lines: Rc<str> = Rc::from(lines);
     let state_job_status = job_status.clone();
     let state_images: Rc<Vec<Image>> = Rc::new(images);
+    let mut map_images: Vec<Image> = Vec::new();
+    if let (Some(root), Some(lat), Some(lon)) = (&cli.tile_cache_dir, cli.map_lat, cli.map_lon)
+        && let Ok(viewport) = lap_core::viewport_tiles(lat, lon, cli.map_zoom, 3, 3)
+    {
+        for (tx, ty) in viewport {
+            let Ok(path) = lap_core::tile_cache_path(root, cli.map_zoom, tx, ty) else {
+                continue;
+            };
+            if let Ok(bytes) = std::fs::read(&path) {
+                let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+                let image = image_cache.load_scaled(bytes, 256.0, 2.0);
+                let _ = image.wait();
+                map_images.push(image);
+            }
+        }
+    }
+    let state_map_images: Rc<Vec<Image>> = Rc::new(map_images);
     let thumb_paths: Vec<Option<PathBuf>> = records
         .iter()
         .map(|record| {
@@ -878,6 +905,7 @@ fn main() {
             job_status: state_job_status.clone(),
             finished: Cell::new(false),
             images: state_images.clone(),
+            map_images: state_map_images.clone(),
             thumb_paths: state_thumb_paths.clone(),
             thumb_cache: state_thumb_cache.clone(),
             image_cache: image_cache.clone(),
