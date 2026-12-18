@@ -2144,6 +2144,76 @@ pub fn nearest_embeddings(
     Ok(scores)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimilarScanOutcome {
+    pub pairs: usize,
+    pub cancelled: bool,
+    pub top: Vec<(i64, i64, f32)>,
+}
+
+/// Similar-image scan over stored `afiles.embeds` by pairwise cosine; polls
+/// cancellation per loaded row and per outer pair loop.
+pub fn scan_similar_images<F>(
+    db_path: &std::path::Path,
+    threshold: f32,
+    should_cancel: F,
+) -> Result<SimilarScanOutcome, String>
+where
+    F: Fn() -> bool,
+{
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open read-only {}: {}", db_path.display(), e))?;
+    let mut stmt = conn
+        .prepare("SELECT id, embeds FROM afiles WHERE embeds IS NOT NULL")
+        .map_err(|e| format!("prepare similar scan: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            let blob: Vec<u8> = row.get(1)?;
+            Ok((id, blob))
+        })
+        .map_err(|e| format!("query similar scan: {e}"))?;
+    let mut items: Vec<(i64, Vec<f32>)> = Vec::new();
+    for row in rows {
+        if should_cancel() {
+            return Ok(SimilarScanOutcome {
+                pairs: 0,
+                cancelled: true,
+                top: Vec::new(),
+            });
+        }
+        let (id, blob) = row.map_err(|e| format!("row: {e}"))?;
+        items.push((id, embedding_from_blob(&blob)));
+    }
+    let mut matches: Vec<(i64, i64, f32)> = Vec::new();
+    for i in 0..items.len() {
+        if should_cancel() {
+            return Ok(SimilarScanOutcome {
+                pairs: 0,
+                cancelled: true,
+                top: Vec::new(),
+            });
+        }
+        for j in (i + 1)..items.len() {
+            let score = cosine_similarity(&items[i].1, &items[j].1);
+            if score >= threshold {
+                matches.push((items[i].0, items[j].0, score));
+            }
+        }
+    }
+    let pairs = matches.len();
+    matches.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    matches.truncate(10);
+    Ok(SimilarScanOutcome {
+        pairs,
+        cancelled: false,
+        top: matches,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DedupScanOutcome {
     pub groups: usize,
@@ -3493,8 +3563,8 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&embed_db).unwrap();
             conn.execute_batch(
-                "CREATE TABLE afiles(id INTEGER PRIMARY KEY, embeds BLOB); \
-                 INSERT INTO afiles(id) VALUES(1),(2);",
+                 "CREATE TABLE afiles(id INTEGER PRIMARY KEY, embeds BLOB); \
+                 INSERT INTO afiles(id) VALUES(1),(2),(3);",
             )
             .unwrap();
         }
@@ -3504,6 +3574,14 @@ mod tests {
         let near = nearest_embeddings(&embed_db, &[0.9, 0.1], 2).unwrap();
         assert_eq!(near[0].0, 1);
         assert!(near[0].1 > near[1].1);
+        assert_eq!(store_file_embedding(&embed_db, 3, &[0.99, 0.05]).unwrap(), 1);
+        let similar = scan_similar_images(&embed_db, 0.95, || false).unwrap();
+        assert!(!similar.cancelled);
+        assert_eq!(similar.pairs, 1);
+        assert_eq!((similar.top[0].0, similar.top[0].1), (1, 3));
+        assert!(similar.top[0].2 > 0.99);
+        let cancelled_similar = scan_similar_images(&embed_db, 0.95, || true).unwrap();
+        assert!(cancelled_similar.cancelled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

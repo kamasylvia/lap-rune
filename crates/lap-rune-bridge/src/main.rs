@@ -107,6 +107,9 @@ struct Cli {
     ai_text_model: Option<PathBuf>,
     ai_tokenizer: Option<PathBuf>,
     ai_limit: usize,
+    similar_scan: bool,
+    similar_threshold: f32,
+    similar_cancel_after: Option<usize>,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -183,6 +186,9 @@ fn parse_args() -> Result<Cli, String> {
     let mut ai_text_model: Option<PathBuf> = None;
     let mut ai_tokenizer: Option<PathBuf> = None;
     let mut ai_limit: usize = 5;
+    let mut similar_scan = false;
+    let mut similar_threshold: f32 = 0.9;
+    let mut similar_cancel_after: Option<usize> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -251,6 +257,21 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--import-move" => {
                 import_move = true;
+            }
+            "--similar-scan" => {
+                similar_scan = true;
+            }
+            "--similar-threshold" => {
+                if let Some(value) = args.get(i + 1) {
+                    similar_threshold = value.parse().unwrap_or(0.9);
+                    i += 1;
+                }
+            }
+            "--similar-cancel-after" => {
+                if let Some(value) = args.get(i + 1) {
+                    similar_cancel_after = value.parse().ok();
+                    i += 1;
+                }
             }
             "--ai-embed" => {
                 if let Some(value) = args.get(i + 1) {
@@ -678,6 +699,9 @@ fn parse_args() -> Result<Cli, String> {
         ai_text_model,
         ai_tokenizer,
         ai_limit,
+        similar_scan,
+        similar_threshold,
+        similar_cancel_after,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -1936,6 +1960,32 @@ fn main() {
         }
         _ => "Map: (no coordinate)".to_string(),
     };
+    let similar_line = if cli.similar_scan {
+        let polls = std::cell::Cell::new(0usize);
+        let cancel_after = cli.similar_cancel_after;
+        match lap_core::scan_similar_images(&cli.db_path, cli.similar_threshold, || {
+            let seen = polls.get() + 1;
+            polls.set(seen);
+            cancel_after.is_some_and(|limit| seen > limit)
+        }) {
+            Ok(outcome) => {
+                let top: Vec<String> = outcome
+                    .top
+                    .iter()
+                    .map(|(a, b, s)| format!("{a}-{b}:{s:.4}"))
+                    .collect();
+                format!(
+                    "SimilarScan: pairs={} cancelled={} top=[{}]",
+                    outcome.pairs,
+                    outcome.cancelled,
+                    top.join(" ")
+                )
+            }
+            Err(error) => format!("SimilarScan unavailable: {error}"),
+        }
+    } else {
+        String::new()
+    };
     let dedup_line = if cli.dedup_scan {
         let polls = std::cell::Cell::new(0usize);
         let cancel_after = cli.dedup_cancel_after;
@@ -2277,7 +2327,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{metadata_line}\n{tag_op_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
