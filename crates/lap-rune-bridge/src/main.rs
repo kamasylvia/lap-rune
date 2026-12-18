@@ -35,6 +35,7 @@ use rune::{
 struct Cli {
     db_path: PathBuf,
     thumb_path: PathBuf,
+    thumb_dir: Option<PathBuf>,
     search: Option<String>,
     probe: bool,
     demo_migration_count: bool,
@@ -60,6 +61,9 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--probe" => probe = true,
             "--thumb" => {
+                i += 1;
+            }
+            "--thumb-dir" => {
                 i += 1;
             }
             "--search" => {
@@ -89,9 +93,15 @@ fn parse_args() -> Result<Cli, String> {
         .and_then(|index| args.get(index + 1))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/lap-thumb-test.png"));
+    let thumb_dir = args
+        .iter()
+        .position(|arg| arg == "--thumb-dir")
+        .and_then(|index| args.get(index + 1))
+        .map(PathBuf::from);
     Ok(Cli {
         db_path,
         thumb_path,
+        thumb_dir,
         search,
         probe,
         demo_migration_count,
@@ -109,7 +119,10 @@ struct AppState {
 }
 
 fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
-    if outcome.is_discarded() && !s.finished.get() {
+    if s.finished.get() {
+        return;
+    }
+    if outcome.is_discarded() {
         tx.after_presented(on_presented);
         tx.wake_after(Duration::ZERO);
         return;
@@ -158,7 +171,8 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .padding(4.0)
                     .gap(4.0)
                     .child(text(format!("#{} {}", record.id, record.name)));
-                if let Some(image) = s.images.first() {
+                if !s.images.is_empty() {
+                    let image = &s.images[(record.id.max(0) as usize) % s.images.len()];
                     let mut preview = rune::el().w(148.0).h(100.0).role("img");
                     preview = preview.pixels_fit(image.pixels(), SurfaceFit::Fit);
                     cell_el = cell_el.child(preview);
@@ -342,13 +356,32 @@ fn main() {
         run_migration_job(LapService, Rc::clone(&job_status));
     }
 
+    let mut image_paths = vec![cli.thumb_path.clone()];
+    if let Some(dir) = &cli.thumb_dir
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+            })
+            .collect();
+        paths.sort();
+        if !paths.is_empty() {
+            image_paths = paths;
+        }
+    }
     let mut images: Vec<Image> = Vec::new();
-    if let Ok(bytes) = std::fs::read(&cli.thumb_path) {
-        let cache = ImageCache::new(Arc::new(|| {}));
-        let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
-        let image = cache.load_scaled(bytes, 200.0, 2.0);
-        let _ = image.wait();
-        images.push(image);
+    let cache = ImageCache::new(Arc::new(|| {}));
+    for path in image_paths.iter().take(64) {
+        if let Ok(bytes) = std::fs::read(path) {
+            let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+            let image = cache.load_scaled(bytes, 200.0, 2.0);
+            let _ = image.wait();
+            images.push(image);
+        }
     }
     let sidebar_lines_init = sidebar_lines.clone();
     let state_lines: Rc<str> = Rc::from(lines);
