@@ -490,6 +490,17 @@ pub fn latlon_to_tile(lat: f64, lon: f64, zoom: u32) -> (u32, u32) {
     (x as u32, y as u32)
 }
 
+/// Grid-cell clustering of slippy tiles for map markers (R3).
+/// Groups tiles by `(x/cell, y/cell)` and returns `(cell, count)` sorted by cell.
+pub fn cluster_tiles(tiles: &[(u32, u32)], cell_size: u32) -> Vec<((u32, u32), usize)> {
+    let cell = cell_size.max(1);
+    let mut counts: std::collections::BTreeMap<(u32, u32), usize> = std::collections::BTreeMap::new();
+    for &(x, y) in tiles {
+        *counts.entry((x / cell, y / cell)).or_insert(0) += 1;
+    }
+    counts.into_iter().collect()
+}
+
 /// Media inspection result for R3 viewer/video proofs (format sniff only).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -1442,6 +1453,9 @@ mod tests {
         assert_eq!(latlon_to_tile(85.05112878, -180.0, 10), (0, 0));
         assert_eq!(latlon_to_tile(-85.05112878, 179.999, 10), (1023, 1023));
         assert_eq!(latlon_to_tile(48.8566, 2.3522, 10).0, 518);
+        let clusters = cluster_tiles(&[(0, 0), (1, 1), (9, 9), (10, 10)], 8);
+        assert_eq!(clusters, vec![((0, 0), 2), ((1, 1), 2)]);
+        assert!(cluster_tiles(&[], 8).is_empty());
         let status = SqliteAdvancedStatus::new(&db_path).advanced_status().unwrap();
         assert_eq!(status.face_file_count, 2);
         assert_eq!(status.person_count, 2);
