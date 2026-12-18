@@ -334,6 +334,74 @@ impl AdvancedStatusBackend for SqliteAdvancedStatus {
     }
 }
 
+/// One release asset descriptor for the `gh release` manifest (R6).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub platform: String,
+    pub size_bytes: u64,
+}
+
+/// Ordered release asset list (builds the `gh release` upload manifest).
+pub trait ReleaseManifestBackend {
+    fn release_assets(&self) -> Vec<ReleaseAsset>;
+}
+
+/// Static `gh release` manifest: one asset per target.
+pub struct StaticReleaseManifest {
+    assets: Vec<ReleaseAsset>,
+}
+
+impl StaticReleaseManifest {
+    pub fn new(assets: Vec<ReleaseAsset>) -> Self {
+        Self { assets }
+    }
+
+    /// Current lap-rune release targets (Tauri reference bundles until the
+    /// Rune bundle replaces them; no notarization per owner decision).
+    pub fn lap_rune_v1() -> Self {
+        Self::new(vec![
+            ReleaseAsset {
+                name: "LapRune-macOS-arm64.dmg".to_string(),
+                platform: "macos-aarch64".to_string(),
+                size_bytes: 0,
+            },
+            ReleaseAsset {
+                name: "LapRune-macOS-x64.dmg".to_string(),
+                platform: "macos-x86_64".to_string(),
+                size_bytes: 0,
+            },
+            ReleaseAsset {
+                name: "LapRune-Windows-arm64.msi".to_string(),
+                platform: "windows-aarch64".to_string(),
+                size_bytes: 0,
+            },
+            ReleaseAsset {
+                name: "LapRune-Windows-x64.msi".to_string(),
+                platform: "windows-x86_64".to_string(),
+                size_bytes: 0,
+            },
+            ReleaseAsset {
+                name: "LapRune-Linux-arm64.deb".to_string(),
+                platform: "linux-aarch64".to_string(),
+                size_bytes: 0,
+            },
+            ReleaseAsset {
+                name: "LapRune-Linux-x64.deb".to_string(),
+                platform: "linux-x86_64".to_string(),
+                size_bytes: 0,
+            },
+        ])
+    }
+}
+
+impl ReleaseManifestBackend for StaticReleaseManifest {
+    fn release_assets(&self) -> Vec<ReleaseAsset> {
+        self.assets.clone()
+    }
+}
+
 /// Long-running thumbnail-cache migration backend (cancellable by operation id).
 pub trait ThumbnailMigrationBackend {
     fn thumbnail_cache_migration_count(&self) -> Result<u64, String>;
@@ -446,6 +514,9 @@ mod tests {
             .file_info(999)
             .unwrap()
             .is_none());
+        let manifest = StaticReleaseManifest::lap_rune_v1().release_assets();
+        assert_eq!(manifest.len(), 6);
+        assert!(manifest.iter().all(|asset| asset.name.starts_with("LapRune-")));
         let status = SqliteAdvancedStatus::new(&db_path).advanced_status().unwrap();
         assert_eq!(status.face_file_count, 0);
         assert_eq!(status.person_count, 0);

@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use lap_core::{
     AdvancedStatusBackend, AlbumQueryBackend, FileInfoBackend, FileQueryBackend, FilesQuery,
-    SqliteAdvancedStatus, SqliteAlbumQuery, SqliteFileInfo, SqliteFileQuery,
+    ReleaseManifestBackend, SqliteAdvancedStatus, SqliteAlbumQuery, SqliteFileInfo,
+    SqliteFileQuery, StaticReleaseManifest,
 };
 use lap_rune::service::LapService;
 use rune::{
@@ -235,6 +236,15 @@ fn main() {
         ),
         Err(error) => format!("Advanced unavailable: {error}"),
     };
+    let release_line = format!(
+        "Release: gh assets [{}]",
+        StaticReleaseManifest::lap_rune_v1()
+            .release_assets()
+            .iter()
+            .map(|asset| asset.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let mut lines = format!(
         "Lap Rune bridge POC — {} ({} record(s), offset {}, limit {})",
         cli.db_path.display(),
@@ -242,7 +252,9 @@ fn main() {
         query.offset,
         query.limit
     );
-    lines.push_str(&format!("\n{album_lines}\n{info_line}\n{advanced_line}"));
+    lines.push_str(&format!(
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}"
+    ));
     for record in &records {
         lines.push_str(&format!(
             "\n#{} {} {}x{:?}",
