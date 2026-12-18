@@ -922,6 +922,12 @@ pub trait FileOpsBackend {
         &self,
         items: &[(std::path::PathBuf, String)],
     ) -> Result<Vec<RenamePreview>, String>;
+    /// Apply a single rename without overwriting an existing destination.
+    fn rename_no_overwrite(
+        &self,
+        from: &std::path::Path,
+        new_name: &str,
+    ) -> Result<String, String>;
 }
 
 /// Filesystem-backed rename preview: rejects path separators / traversal,
@@ -980,6 +986,24 @@ impl FileOpsBackend for FsFileOps {
             return Err(format!("install {}: {}", to.display(), error));
         }
         Ok(copied)
+    }
+
+    fn rename_no_overwrite(
+        &self,
+        from: &std::path::Path,
+        new_name: &str,
+    ) -> Result<String, String> {
+        let preview = self.preview_rename(from, new_name)?;
+        let target = std::path::PathBuf::from(&preview.to);
+        if preview.would_overwrite {
+            return Err(format!("destination exists: {}", target.display()));
+        }
+        if !from.exists() {
+            return Err(format!("source not found: {}", from.display()));
+        }
+        std::fs::rename(from, &target)
+            .map_err(|e| format!("rename {} -> {}: {}", from.display(), target.display(), e))?;
+        Ok(preview.to)
     }
 
     fn preview_rename(
@@ -1930,6 +1954,14 @@ mod tests {
         assert!(FsFileOps
             .preview_batch_rename(&[(from.clone(), "../evil.jpg".to_string())])
             .is_err());
+        assert!(FsFileOps.rename_no_overwrite(&from, "taken.jpg").is_err());
+        assert!(FsFileOps.rename_no_overwrite(&from, "../evil.jpg").is_err());
+        let applied = FsFileOps
+            .rename_no_overwrite(&from, "applied.jpg")
+            .unwrap();
+        assert!(applied.ends_with("applied.jpg"));
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(rename_dir.join("applied.jpg")).unwrap(), b"x");
         let normalized = BasicEditor
             .normalize_edit(&EditPlan {
                 rotate_degrees: -90,

@@ -55,6 +55,7 @@ struct Cli {
     tile_cache_dir: Option<PathBuf>,
     image_soak: Option<PathBuf>,
     image_soak_frames: usize,
+    apply_rename: Option<String>,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -81,6 +82,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut tile_cache_dir: Option<PathBuf> = None;
     let mut image_soak: Option<PathBuf> = None;
     let mut image_soak_frames: usize = 8;
+    let mut apply_rename: Option<String> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -132,6 +134,12 @@ fn parse_args() -> Result<Cli, String> {
             "--map-lon" => {
                 if let Some(value) = args.get(i + 1) {
                     map_lon = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--apply-rename" => {
+                if let Some(value) = args.get(i + 1) {
+                    apply_rename = Some(value.clone());
                     i += 1;
                 }
             }
@@ -241,6 +249,7 @@ fn parse_args() -> Result<Cli, String> {
         tile_cache_dir,
         image_soak,
         image_soak_frames,
+        apply_rename,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -467,13 +476,17 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         column = column.child(text(line.to_string()));
     }
     if !s.map_images.is_empty() {
-        let mut strip = row().gap(4.0);
-        for image in s.map_images.iter() {
-            let mut preview = rune::el().w(120.0).h(120.0).role("map-tile");
-            preview = preview.pixels_fit(image.pixels(), SurfaceFit::Fit);
-            strip = strip.child(preview);
+        let mut tile_grid = col().gap(2.0);
+        for chunk in s.map_images.chunks(3) {
+            let mut tile_row = row().gap(2.0);
+            for image in chunk {
+                let mut preview = rune::el().w(120.0).h(120.0).role("map-tile");
+                preview = preview.pixels_fit(image.pixels(), SurfaceFit::Fit);
+                tile_row = tile_row.child(preview);
+            }
+            tile_grid = tile_grid.child(tile_row);
         }
-        column = column.child(strip);
+        column = column.child(tile_grid);
     }
     if !s.live_pairs.is_empty() {
         let mut live_row = row().gap(4.0);
@@ -531,12 +544,21 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         };
         let projected = lap_core::project_markers(&inputs, vp.zoom);
         let mut marker_row = row().gap(4.0);
-        for (x, y) in projected {
+        for (x, y) in &projected {
             marker_row = marker_row.child(
                 rune::el()
                     .role("marker")
                     .child(text(format!("M {x}/{y}"))),
             );
+        }
+        for ((cx, cy), count) in lap_core::cluster_tiles(&projected, 2) {
+            if count > 1 {
+                marker_row = marker_row.child(
+                    rune::el()
+                        .role("marker-cluster")
+                        .child(text(format!("C {cx}/{cy}x{count}"))),
+                );
+            }
         }
         column = column.child(marker_row);
     }
@@ -1055,6 +1077,13 @@ fn main() {
         }
         _ => "Map: (no coordinate)".to_string(),
     };
+    let rename_apply_line = match &cli.apply_rename {
+        Some(new_name) => match FsFileOps.rename_no_overwrite(&cli.thumb_path, new_name) {
+            Ok(to) => format!("RenameApply: {} -> {to}", cli.thumb_path.display()),
+            Err(error) => format!("RenameApply unavailable: {error}"),
+        },
+        None => "RenameApply: not requested".to_string(),
+    };
     let rename_line = match FsFileOps.preview_rename(&cli.thumb_path, "renamed.jpg") {
         Ok(preview) => format!(
             "Rename: {} -> {} overwrite={}",
@@ -1133,7 +1162,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{rename_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
