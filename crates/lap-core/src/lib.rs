@@ -2065,6 +2065,87 @@ where
     })
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetadataPatch {
+    pub rating: Option<i64>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+}
+
+/// Batch metadata update: DB columns (`rating`, `e_title`, `e_description`)
+/// plus XMP sidecar rating when present, all file paths explicit.
+pub fn update_metadata_batch(
+    db_path: &std::path::Path,
+    items: &[(i64, PathBuf)],
+    patch: &MetadataPatch,
+) -> Result<usize, String> {
+    if let Some(rating) = patch.rating
+        && !(0..=5).contains(&rating)
+    {
+        return Err(format!("invalid rating: {rating}"));
+    }
+    let mut conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    let mut cols: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(afiles)")
+            .map_err(|e| format!("table_info afiles: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("table_info rows: {e}"))?;
+        for name in rows {
+            cols.push(name.map_err(|e| format!("column name: {e}"))?);
+        }
+    }
+    let wants = [
+        ("rating", patch.rating.is_some()),
+        ("e_title", patch.title.is_some()),
+        ("e_description", patch.description.is_some()),
+    ];
+    for (col, wanted) in wants {
+        if wanted && !cols.iter().any(|c| c == col) {
+            return Err(format!("afiles missing column: {col}"));
+        }
+    }
+    if let Some(rating) = patch.rating {
+        let rating = rating as u8;
+        for (_, path) in items {
+            XmpSidecar::write_rating(path, rating)?;
+        }
+    }
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("begin metadata tx: {e}"))?;
+    let mut updated = 0usize;
+    for (id, _) in items {
+        let mut sets: Vec<&str> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(rating) = patch.rating {
+            sets.push("rating = ?");
+            values.push(rating.into());
+        }
+        if let Some(title) = &patch.title {
+            sets.push("e_title = ?");
+            values.push(title.clone().into());
+        }
+        if let Some(description) = &patch.description {
+            sets.push("e_description = ?");
+            values.push(description.clone().into());
+        }
+        if sets.is_empty() {
+            continue;
+        }
+        values.push((*id).into());
+        let sql = format!("UPDATE afiles SET {} WHERE id = ?", sets.join(", "));
+        updated += tx
+            .execute(&sql, rusqlite::params_from_iter(values))
+            .map_err(|e| format!("update metadata {id}: {e}"))?;
+    }
+    tx.commit().map_err(|e| format!("commit metadata tx: {e}"))?;
+    Ok(updated)
+}
+
 /// XMP sidecar writeback (R4 metadata seam): `<image>.xmp`, atomic write.
 pub struct XmpSidecar;
 
@@ -2885,6 +2966,48 @@ mod tests {
             .query_row("SELECT count(*) FROM afiles WHERE id = 2", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, 0);
+        let meta_db = dir.join("meta.db");
+        {
+            let conn = rusqlite::Connection::open(&meta_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE afiles(id INTEGER PRIMARY KEY, name TEXT, rating INTEGER DEFAULT 0, e_title TEXT, e_description TEXT); \
+                 INSERT INTO afiles(id, name) VALUES(1,'meta.jpg');",
+            )
+            .unwrap();
+        }
+        let meta_file = dir.join("meta.jpg");
+        std::fs::write(&meta_file, b"img").unwrap();
+        let updated = update_metadata_batch(
+            &meta_db,
+            &[(1, meta_file.clone())],
+            &MetadataPatch {
+                rating: Some(5),
+                title: Some("Trip".to_string()),
+                description: Some("desc".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated, 1);
+        let conn_meta = rusqlite::Connection::open(&meta_db).unwrap();
+        let row: (i64, String, String) = conn_meta
+            .query_row(
+                "SELECT rating, e_title, e_description FROM afiles WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (5, "Trip".to_string(), "desc".to_string()));
+        let xmp = XmpSidecar::read(&meta_file).unwrap().unwrap();
+        assert!(xmp.contains("xmp:Rating=\"5\""));
+        assert!(update_metadata_batch(
+            &meta_db,
+            &[(1, meta_file.clone())],
+            &MetadataPatch {
+                rating: Some(6),
+                ..Default::default()
+            }
+        )
+        .is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

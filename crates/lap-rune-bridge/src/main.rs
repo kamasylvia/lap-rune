@@ -76,6 +76,10 @@ struct Cli {
     delete_companions: Vec<PathBuf>,
     trash_dir: Option<PathBuf>,
     delete_permanent: bool,
+    meta_files: Vec<String>,
+    meta_rating: Option<i64>,
+    meta_title: Option<String>,
+    meta_description: Option<String>,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -123,6 +127,10 @@ fn parse_args() -> Result<Cli, String> {
     let mut delete_companions: Vec<PathBuf> = Vec::new();
     let mut trash_dir: Option<PathBuf> = None;
     let mut delete_permanent = false;
+    let mut meta_files: Vec<String> = Vec::new();
+    let mut meta_rating: Option<i64> = None;
+    let mut meta_title: Option<String> = None;
+    let mut meta_description: Option<String> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -191,6 +199,30 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--import-move" => {
                 import_move = true;
+            }
+            "--meta-file" => {
+                if let Some(value) = args.get(i + 1) {
+                    meta_files.push(value.clone());
+                    i += 1;
+                }
+            }
+            "--meta-rating" => {
+                if let Some(value) = args.get(i + 1) {
+                    meta_rating = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--meta-title" => {
+                if let Some(value) = args.get(i + 1) {
+                    meta_title = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--meta-description" => {
+                if let Some(value) = args.get(i + 1) {
+                    meta_description = Some(value.clone());
+                    i += 1;
+                }
             }
             "--delete-file" => {
                 if let Some(value) = args.get(i + 1) {
@@ -421,6 +453,10 @@ fn parse_args() -> Result<Cli, String> {
         delete_companions,
         trash_dir,
         delete_permanent,
+        meta_files,
+        meta_rating,
+        meta_title,
+        meta_description,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -1383,6 +1419,34 @@ fn main() {
             Err(error) => format!("Xmp unavailable: {error}"),
         },
     };
+    let metadata_line = if cli.meta_files.is_empty() {
+        String::new()
+    } else {
+        let mut items = Vec::new();
+        let mut parse_err = None;
+        for spec in &cli.meta_files {
+            match spec.split_once(':') {
+                Some((id, path)) => match id.trim().parse::<i64>() {
+                    Ok(id) => items.push((id, PathBuf::from(path))),
+                    Err(_) => parse_err = Some(format!("bad file id {id}")),
+                },
+                None => parse_err = Some("expected <file_id>:<path>".to_string()),
+            }
+        }
+        if let Some(error) = parse_err {
+            format!("MetadataBatch unavailable: {error}")
+        } else {
+            let patch = lap_core::MetadataPatch {
+                rating: cli.meta_rating,
+                title: cli.meta_title.clone(),
+                description: cli.meta_description.clone(),
+            };
+            match lap_core::update_metadata_batch(&cli.db_path, &items, &patch) {
+                Ok(updated) => format!("MetadataBatch: updated={updated}"),
+                Err(error) => format!("MetadataBatch unavailable: {error}"),
+            }
+        }
+    };
     let delete_line = if cli.delete_files.is_empty() {
         String::new()
     } else {
@@ -1598,7 +1662,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{tag_op_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{metadata_line}\n{tag_op_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
