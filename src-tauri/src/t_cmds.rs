@@ -5747,14 +5747,14 @@ pub fn is_official_lap_running() -> Result<bool, String> {
 }
 
 #[tauri::command]
-pub fn get_official_lap_import_info() -> Result<t_storage::OfficialLapImportInfo, String> {
+pub fn get_official_lap_import_info() -> Result<lap_core::OfficialImportInfo, String> {
     crate::service::LapService.get_official_lap_import_info()
 }
 
 #[tauri::command]
 pub fn import_official_lap_libraries(
     library_ids: Vec<String>,
-) -> Result<t_storage::OfficialLapImportResult, String> {
+) -> Result<lap_core::OfficialImportResult, String> {
     crate::service::LapService.import_official_lap_libraries(&library_ids)
 }
 

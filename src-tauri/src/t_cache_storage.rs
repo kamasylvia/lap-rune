@@ -616,6 +616,12 @@ impl From<&str> for CacheChangeError {
     }
 }
 
+impl std::fmt::Display for CacheChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
 fn migration_source(
     custom: Option<&str>,
     default: &Path,

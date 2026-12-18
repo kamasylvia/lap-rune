@@ -2971,6 +2971,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lap-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "lap-rune"
 version = "0.4.1"
 dependencies = [
@@ -2992,6 +2999,7 @@ dependencies = [
  "imagesize",
  "jxl-oxide",
  "kamadak-exif",
+ "lap-core",
  "libc",
  "little_exif",
  "memmap2",
