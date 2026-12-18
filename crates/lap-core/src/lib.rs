@@ -91,11 +91,13 @@ pub struct OfficialImportResult {
 
 /// Narrow POC read query: one page of the current library's files.
 /// Full `QueryParams` parity lands with the browse slice (R2).
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FilesQuery {
     pub offset: i64,
     pub limit: i64,
+    #[serde(default)]
+    pub name_contains: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -131,30 +133,50 @@ impl SqliteFileQuery {
     }
 }
 
+fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
+    Ok(FileRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        folder_id: row.get(2)?,
+        file_type: row.get(3)?,
+        width: row.get(4)?,
+        height: row.get(5)?,
+        taken_date: row.get(6)?,
+    })
+}
+
 impl FileQueryBackend for SqliteFileQuery {
     fn query_files(&self, query: &FilesQuery) -> Result<Vec<FileRecord>, String> {
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = rusqlite::Connection::open_with_flags(&self.db_path, flags)
             .map_err(|e| format!("open read-only {}: {}", self.db_path.display(), e))?;
-        let mut stmt = conn
-            .prepare(
+        let search = query
+            .name_contains
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let (sql, params): (&str, Vec<Box<dyn rusqlite::ToSql>>) = match search {
+            Some(pattern) => (
+                "SELECT a.id, a.name, a.folder_id, a.file_type, a.width, a.height, a.taken_date \
+                 FROM afiles a WHERE a.name LIKE ?3 ORDER BY a.id LIMIT ?1 OFFSET ?2",
+                vec![
+                    Box::new(query.limit),
+                    Box::new(query.offset),
+                    Box::new(format!("%{}%", pattern)),
+                ],
+            ),
+            None => (
                 "SELECT a.id, a.name, a.folder_id, a.file_type, a.width, a.height, a.taken_date \
                  FROM afiles a ORDER BY a.id LIMIT ?1 OFFSET ?2",
-            )
+                vec![Box::new(query.limit), Box::new(query.offset)],
+            ),
+        };
+        let mut stmt = conn
+            .prepare(sql)
             .map_err(|e| format!("prepare query: {}", e))?;
         let rows = stmt
-            .query_map(rusqlite::params![query.limit, query.offset], |row| {
-                Ok(FileRecord {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    folder_id: row.get(2)?,
-                    file_type: row.get(3)?,
-                    width: row.get(4)?,
-                    height: row.get(5)?,
-                    taken_date: row.get(6)?,
-                })
-            })
+            .query_map(rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())), map_file_row)
             .map_err(|e| format!("run query: {}", e))?;
         let mut records = Vec::new();
         for record in rows {
@@ -629,6 +651,7 @@ mod tests {
             .query_files(&FilesQuery {
                 offset: 0,
                 limit: 2,
+                name_contains: None,
             })
             .unwrap();
         assert_eq!(records[0].name, "a.jpg");
@@ -668,10 +691,20 @@ mod tests {
             .query_files(&FilesQuery {
                 offset: 1,
                 limit: 1,
+                name_contains: None,
             })
             .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].name, "b.jpg");
+        let filtered = backend
+            .query_files(&FilesQuery {
+                offset: 0,
+                limit: 10,
+                name_contains: Some("a.".to_string()),
+            })
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "a.jpg");
         assert_eq!(page[0].width, Some(1024));
         let info = SqliteFileInfo::new(&db_path).file_info(1).unwrap().unwrap();
         assert_eq!(info.name, "a.jpg");

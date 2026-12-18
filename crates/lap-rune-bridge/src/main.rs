@@ -243,6 +243,7 @@ fn main() {
     let query = FilesQuery {
         offset: 0,
         limit: 10_000,
+        name_contains: None,
     };
     let records = match backend.query_files(&query) {
         Ok(records) => records,
