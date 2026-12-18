@@ -285,6 +285,34 @@ fn setup(s: &mut AppState, waker: Waker) {
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if let Some(video) = &s.video {
+        match &ev.key {
+            Key::Text(t) if t == " " => {
+                let mut playback = s.playback.borrow_mut();
+                if playback.playing {
+                    playback.pause();
+                    video.pause();
+                } else {
+                    playback.play();
+                    video.play();
+                }
+                return true;
+            }
+            Key::Text(t) if t == "." => {
+                let mut playback = s.playback.borrow_mut();
+                playback.skip_forward(250);
+                video.seek(playback.position_ms as f64 / 1000.0);
+                return true;
+            }
+            Key::Text(t) if t == "," => {
+                let mut playback = s.playback.borrow_mut();
+                playback.skip_back(250);
+                video.seek(playback.position_ms as f64 / 1000.0);
+                return true;
+            }
+            _ => {}
+        }
+    }
     let token = match &ev.key {
         Key::Right => "right",
         Key::Left => "left",
@@ -311,6 +339,7 @@ struct AppState {
     images: Rc<Vec<Image>>,
     video: Option<Player>,
     video_poster: Option<Image>,
+    playback: RefCell<lap_core::PlaybackState>,
     map_images: Rc<Vec<Image>>,
     map_vp: RefCell<Option<lap_core::MapViewport>>,
     map_markers: Rc<Vec<(f64, f64)>>,
@@ -443,6 +472,16 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             strip = strip.child(preview);
         }
         column = column.child(strip);
+    }
+    {
+        let playback = s.playback.borrow();
+        column = column.child(text(format!(
+            "PlaybackState: pos={}/{}ms playing={} progress={:.2}",
+            playback.position_ms,
+            playback.duration_ms,
+            playback.playing,
+            playback.progress()
+        )));
     }
     if let Some(video) = &s.video {
         if let Some(poster) = &s.video_poster {
@@ -786,13 +825,13 @@ fn main() {
         }
         Err(error) => format!("Motion unavailable: {error}"),
     };
+    let mut clip_duration_ms: u64 = 1000;
     let playback_line = {
         let clip = PathBuf::from("/tmp/lap-motion-clip.mp4");
         if !clip.exists() {
             "Playback: (no motion clip)".to_string()
         } else {
-            let ffprobe =
-                PathBuf::from("src-tauri/resources/ffmpeg/ffprobe-aarch64-apple-darwin");
+            let ffprobe = ffmpeg_bin.replace("ffmpeg-", "ffprobe-");
             match std::process::Command::new(&ffprobe)
                 .args([
                     "-v",
@@ -810,6 +849,7 @@ fn main() {
                     match text.trim().parse::<f64>() {
                         Ok(seconds) if seconds >= 0.0 => {
                             let duration_ms = (seconds * 1000.0).round() as u64;
+                            clip_duration_ms = duration_ms;
                             let mut playback = lap_core::PlaybackState::new(duration_ms);
                             playback.play();
                             playback.advance(250);
@@ -1211,6 +1251,7 @@ fn main() {
             images: state_images.clone(),
             video: state_video.clone(),
             video_poster: state_video_poster.clone(),
+            playback: RefCell::new(lap_core::PlaybackState::new(clip_duration_ms)),
             map_images: state_map_images.clone(),
             map_vp: RefCell::new(map_viewport.clone()),
             map_markers: state_map_markers.clone(),
