@@ -5370,6 +5370,12 @@ fn main() {
                 Ok(rows) => format!("DbHelper: location distinct={} top={:?}", rows.len(), rows.iter().take(3).collect::<Vec<_>>()),
                 Err(e) => format!("DbHelper unavailable: {e}"),
             },
+            ["album-cover", id] => id.parse::<i64>().map_err(|_| "bad id".to_string()).and_then(|v| lap_core::album_cover(&cli.db_path, v))
+                .map_or_else(|e| format!("DbHelper unavailable: {e}"), |v| format!("DbHelper: album-cover id={id} file={v:?}")),
+            ["set-album-cover", id, file] => match (id.parse::<i64>(), file.parse::<i64>()) {
+                (Ok(aid), Ok(fid)) => lap_core::album_set_cover(&cli.db_path, aid, fid).map_or_else(|e| format!("DbHelper unavailable: {e}"), |c| format!("DbHelper: set-album-cover id={aid} file={fid} changed={c}")),
+                _ => "DbHelper unavailable: bad args".to_string(),
+            },
             ["storage-info"] => match lap_core::storage_file_info(&cli.db_path) {
                 Ok((bytes, quick, ver)) => format!("DbHelper: storage bytes={bytes} quick_check={quick} user_version={ver}"),
                 Err(e) => format!("DbHelper unavailable: {e}"),
@@ -5494,6 +5500,15 @@ fn main() {
                         Ok(groups) => {
                             let brief: Vec<String> = groups.iter().take(limit).map(|g| format!("{}:{}:{}", g.group, g.count, g.size)).collect();
                             format!("SmartHelper: op={op} group_by={gb} groups={} first={brief:?}", groups.len())
+                        }
+                        Err(e) => format!("SmartHelper unavailable: {e}"),
+                    }
+                }
+                "group-ids" | "collection-group-ids" => {
+                    match lap_core::smart_grouped_query_rows(&cli.db_path, &q_filter, group_by, prefix) {
+                        Ok(groups) => {
+                            let brief: Vec<String> = groups.iter().take(limit).map(|g| format!("{}:{:?}", g.group, g.ids)).collect();
+                            format!("SmartHelper: op={op} group_by={group_by} groups={} first={brief:?}", groups.len())
                         }
                         Err(e) => format!("SmartHelper unavailable: {e}"),
                     }

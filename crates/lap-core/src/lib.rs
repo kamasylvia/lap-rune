@@ -2806,6 +2806,21 @@ pub fn folder_album_id(db_path: &std::path::Path, folder_id: i64) -> Result<i64,
         .map_err(|e| format!("folder album {folder_id}: {e}"))
 }
 
+pub fn album_set_cover(db_path: &std::path::Path, album_id: i64, file_id: i64) -> Result<bool, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    let changed = conn.execute(
+        "UPDATE albums SET cover_file_id=?1 WHERE id=?2",
+        rusqlite::params![file_id, album_id],
+    ).map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+pub fn album_cover(db_path: &std::path::Path, album_id: i64) -> Result<Option<i64>, String> {
+    let conn = read_only_conn(db_path)?;
+    conn.query_row("SELECT cover_file_id FROM albums WHERE id=?1", [album_id], |r| r.get(0))
+        .map_err(|e| format!("album cover {album_id}: {e}"))
+}
+
 pub fn folder_path(db_path: &std::path::Path, folder_id: i64) -> Result<String, String> {
     let conn = read_only_conn(db_path)?;
     conn.query_row("SELECT path FROM afolders WHERE id = ?1", [folder_id], |r| r.get(0))
