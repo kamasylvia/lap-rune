@@ -52,6 +52,8 @@ struct Cli {
     markers: Vec<(f64, f64)>,
     events: Vec<String>,
     tile_cache_dir: Option<PathBuf>,
+    image_soak: Option<PathBuf>,
+    image_soak_frames: usize,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -76,6 +78,8 @@ fn parse_args() -> Result<Cli, String> {
     let mut markers: Vec<(f64, f64)> = Vec::new();
     let mut events: Vec<String> = Vec::new();
     let mut tile_cache_dir: Option<PathBuf> = None;
+    let mut image_soak: Option<PathBuf> = None;
+    let mut image_soak_frames: usize = 8;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -127,6 +131,18 @@ fn parse_args() -> Result<Cli, String> {
             "--map-lon" => {
                 if let Some(value) = args.get(i + 1) {
                     map_lon = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--image-soak" => {
+                if let Some(value) = args.get(i + 1) {
+                    image_soak = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--image-soak-frames" => {
+                if let Some(value) = args.get(i + 1) {
+                    image_soak_frames = value.parse().unwrap_or(8);
                     i += 1;
                 }
             }
@@ -222,6 +238,8 @@ fn parse_args() -> Result<Cli, String> {
         markers,
         events,
         tile_cache_dir,
+        image_soak,
+        image_soak_frames,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -612,6 +630,37 @@ fn main() {
         }
     };
 
+    if let Some(path) = &cli.image_soak {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("image soak read {}: {error}", path.display());
+                std::process::exit(2);
+            }
+        };
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let frames = cli.image_soak_frames.max(1);
+        let mut times = Vec::with_capacity(frames);
+        for index in 0..frames {
+            let target = 256.0 + (index as f32) * 128.0;
+            let started = std::time::Instant::now();
+            let chunk: Arc<[u8]> = Arc::from(bytes.clone().into_boxed_slice());
+            let image = cache.load_scaled(chunk, target, 2.0);
+            let _ = image.wait();
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p50 = times[times.len() / 2];
+        let max = times.last().copied().unwrap_or(0.0);
+        println!(
+            "{{\"image_soak_frames\":{},\"bytes\":{},\"p50_ms\":{:.2},\"max_ms\":{:.2}}}",
+            frames,
+            bytes.len(),
+            p50,
+            max
+        );
+        return;
+    }
     let album_lines = match SqliteAlbumQuery::new(&cli.db_path).list_albums() {
         Ok(albums) => albums
             .iter()

@@ -761,10 +761,15 @@ impl MediaProbeBackend for FormatSniffer {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-            let (w, h) = jpeg_dimensions(&bytes).unwrap_or((0, 0));
+            let (w, h, bits, _components) = jpeg_sof(&bytes).unwrap_or((0, 0, 0, 0));
+            let hdr = if bits > 8 {
+                format!("+bits={bits}")
+            } else {
+                String::new()
+            };
             let detail = match embedded_mp4_offset(&bytes) {
-                Some(offset) => format!("{}x{}+motion@{}", w, h, offset),
-                None => format!("{}x{}", w, h),
+                Some(offset) => format!("{}x{}{}+motion@{}", w, h, hdr, offset),
+                None => format!("{}x{}{}", w, h, hdr),
             };
             return Ok(MediaProbe {
                 path: name,
@@ -817,7 +822,8 @@ pub fn embedded_mp4(bytes: &[u8]) -> Option<&[u8]> {
     embedded_mp4_offset(bytes).map(|offset| &bytes[offset..])
 }
 
-fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+/// SOF fields: `(width, height, bits_per_sample, components)`; never decodes pixels.
+pub fn jpeg_sof(bytes: &[u8]) -> Option<(u32, u32, u8, u8)> {
     let mut i = 2usize;
     while i + 8 < bytes.len() {
         if bytes[i] != 0xFF {
@@ -829,9 +835,11 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             break;
         }
         if (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker) {
+            let bits = bytes[i + 4];
             let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
             let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
-            return Some((w, h));
+            let components = bytes.get(i + 9).copied().unwrap_or(0);
+            return Some((w, h, bits, components));
         }
         if i + 3 >= bytes.len() {
             break;
@@ -1808,6 +1816,8 @@ mod tests {
         let probe = FormatSniffer.probe_media(&manifest_probe_dir).unwrap();
         assert_eq!(probe.kind, "jpeg");
         assert_eq!(probe.detail, "12288x16384");
+        let hdr_sof = [0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 10, 0x40, 0x00, 0x30, 0x00, 3];
+        assert_eq!(jpeg_sof(&hdr_sof), Some((12288, 16384, 10, 3)));
         let motion_path = dir.join("motion.jpg");
         let mut motion_bytes = vec![
             0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0x40, 0x00, 0x30, 0x00,
