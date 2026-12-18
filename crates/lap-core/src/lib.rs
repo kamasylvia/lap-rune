@@ -220,6 +220,85 @@ impl FileQueryBackend for SqliteFileQuery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QueryStats {
+    pub count: u64,
+    pub size_bytes: i64,
+}
+
+/// Read-only count/size aggregate for the basic name filter (R2 query stats).
+pub fn query_count_and_sum(
+    db_path: &std::path::Path,
+    name_contains: Option<&str>,
+) -> Result<QueryStats, String> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(db_path, flags)
+        .map_err(|e| format!("open read-only {}: {}", db_path.display(), e))?;
+    let has_size: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('afiles') WHERE name='size')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let search = name_contains.map(str::trim).filter(|s| !s.is_empty());
+    let size_expr = if has_size { "COALESCE(SUM(size),0)" } else { "0" };
+    let sql = if search.is_some() {
+        format!("SELECT COUNT(*), {size_expr} FROM afiles WHERE name LIKE ?1")
+    } else {
+        format!("SELECT COUNT(*), {size_expr} FROM afiles")
+    };
+    let params: Vec<Box<dyn rusqlite::ToSql>> = search
+        .map(|s| vec![Box::new(format!("%{s}%")) as Box<dyn rusqlite::ToSql>])
+        .unwrap_or_default();
+    conn.query_row(
+        &sql,
+        rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+        |r| {
+            Ok(QueryStats {
+                count: r.get::<_, i64>(0)? as u64,
+                size_bytes: r.get::<_, i64>(1)?,
+            })
+        },
+    )
+    .map_err(|e| format!("query stats: {e}"))
+}
+
+/// Basic grouped counts by an optional integer/rating column.
+pub fn query_group_counts(
+    db_path: &std::path::Path,
+    column: &str,
+) -> Result<Vec<(String, u64)>, String> {
+    if !matches!(column, "file_type" | "rating" | "folder_id") {
+        return Err(format!("unsupported group column: {column}"));
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(db_path, flags)
+        .map_err(|e| format!("open read-only {}: {}", db_path.display(), e))?;
+    let has_col: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('afiles') WHERE name=?1)",
+            [column],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_col {
+        return Err(format!("column not found: {column}"));
+    }
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT COALESCE(CAST({column} AS TEXT),'null'), COUNT(*) FROM afiles GROUP BY {column} ORDER BY 1"
+        ))
+        .map_err(|e| format!("group query: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))
+        .map_err(|e| format!("group rows: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("group decode: {e}"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ThumbnailMigrationRequest {
     pub dest_dir: Option<PathBuf>,
     pub allow_missing_source: bool,
@@ -3280,6 +3359,120 @@ impl TagStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("file tags decode: {e}"))?;
         ids.into_iter().map(|id| Self::tag_path(&conn, id)).collect()
+    }
+
+    pub fn name(db_path: &std::path::Path, tag_id: i64) -> Result<Option<String>, String> {
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+        Self::ensure_schema(&conn)?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM atags WHERE id = ?1)",
+                [tag_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check tag {tag_id}: {e}"))?;
+        if !exists {
+            return Ok(None);
+        }
+        Self::tag_path(&conn, tag_id).map(Some)
+    }
+
+    pub fn subtree(
+        db_path: &std::path::Path,
+        tag_id: i64,
+    ) -> Result<Vec<(i64, String, u64)>, String> {
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+        Self::ensure_schema(&conn)?;
+        let mut stmt = conn
+            .prepare(
+                "WITH RECURSIVE sub(id) AS (\
+                   SELECT id FROM atags WHERE id = ?1 \
+                   UNION ALL SELECT t.id FROM atags t JOIN sub ON t.parent_id = sub.id\
+                 ) SELECT id FROM sub ORDER BY id",
+            )
+            .map_err(|e| format!("subtree prepare: {e}"))?;
+        let ids: Vec<i64> = stmt
+            .query_map([tag_id], |r| r.get(0))
+            .map_err(|e| format!("subtree query: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("subtree decode: {e}"))?;
+        let mut out = Vec::new();
+        for id in ids {
+            let path = Self::tag_path(&conn, id)?;
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM afile_tags WHERE tag_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("tag count {id}: {e}"))?;
+            out.push((id, path, count as u64));
+        }
+        Ok(out)
+    }
+
+    pub fn move_to(
+        db_path: &std::path::Path,
+        tag_id: i64,
+        new_parent: Option<i64>,
+    ) -> Result<bool, String> {
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+        Self::ensure_schema(&conn)?;
+        if new_parent == Some(tag_id) {
+            return Err("cannot move tag under itself".to_string());
+        }
+        if let Some(parent_id) = new_parent {
+            let parent_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM atags WHERE id = ?1)",
+                    [parent_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("check parent {parent_id}: {e}"))?;
+            if !parent_exists {
+                return Err(format!("parent tag not found: {parent_id}"));
+            }
+            let descendant: bool = conn
+                .query_row(
+                    "WITH RECURSIVE sub(id) AS (\
+                       SELECT id FROM atags WHERE id = ?1 \
+                       UNION ALL SELECT t.id FROM atags t JOIN sub ON t.parent_id = sub.id\
+                     ) SELECT EXISTS(SELECT 1 FROM sub WHERE id = ?2)",
+                    rusqlite::params![tag_id, parent_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("check tag cycle: {e}"))?;
+            if descendant {
+                return Err("cannot move tag under its descendant".to_string());
+            }
+        }
+        let changed = conn
+            .execute(
+                "UPDATE atags SET parent_id = ?1 WHERE id = ?2",
+                rusqlite::params![new_parent, tag_id],
+            )
+            .map_err(|e| format!("move tag {tag_id}: {e}"))?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_many(db_path: &std::path::Path, ids: &[i64]) -> Result<usize, String> {
+        let mut conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+        Self::ensure_schema(&conn)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON")
+            .map_err(|e| format!("enable foreign keys: {e}"))?;
+        let tx = conn.transaction().map_err(|e| format!("begin delete tags: {e}"))?;
+        let mut removed = 0usize;
+        for id in ids {
+            removed += tx
+                .execute("DELETE FROM atags WHERE id = ?1", [id])
+                .map_err(|e| format!("delete tag {id}: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("commit delete tags: {e}"))?;
+        Ok(removed)
     }
 
     pub fn apply_to_files(

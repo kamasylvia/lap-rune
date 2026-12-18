@@ -55,6 +55,13 @@ COVERED = {
     "rename_tag": "TagStore::rename fixture kids->children changed=true",
     "delete_tag": "TagStore::delete fixture id=13 removed + cascade links 0",
     "apply_tags_to_files": "TagStore::apply_to_files fixture files=2 added=2",
+    "get_tag_name": "TagStore::name fixture id=14 path=kids",
+    "get_tag_subtree_info": "TagStore::subtree fixture family rows 12/14/15",
+    "move_tag": "TagStore::move_to fixture kids->root->family changed=true",
+    "delete_tags": "TagStore::delete_many fixture removed=1 + row 0",
+    "get_query_count_and_sum": "query_count_and_sum official 15678/1020784785643; fixture 10000/0",
+    "get_grouped_query_rows": "query_group_counts basic buckets fixture file_type 1:10000; official rating",
+    "get_query_file_ids": "bridge --query-ids fixture count=1 first=[1]",
     "add_tag_to_file": "TagStore attach fixture",
     "remove_tag_from_file": "TagStore detach fixture",
     "get_af_areas": "host t_af_area read_af_areas wired; repo fixture tags absent",
@@ -99,9 +106,10 @@ DROP_REASON = {
 }
 # Some COVERED entries are only partial; list explicit caveats in the output row.
 PARTIAL_NOTES = {
-    "get_query_count_and_sum": "count covered; size/sum query not wired",
+    "get_query_count_and_sum": "basic count/size covered; smart/collection/sum filters missing",
+    "get_grouped_query_rows": "basic group counts only; grouped rows/positions missing",
     "get_collection_files": "sidebar filter covered; grouped/smart query APIs not",
-    "get_all_tags": "list/ids covered; full subtree/move admin remains",
+    "get_all_tags": "list/counts/subtree/move/name/batch-delete covered; collection/tag selection counts missing",
     "save_xmp_metadata": "rating only; full XMP metadata writer missing",
     "get_af_areas": "parser wired; no non-empty repo fixture",
     "get_gps_map_points": "map marker seam covered; DB GPS loader missing",

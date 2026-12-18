@@ -69,6 +69,13 @@ struct Cli {
     tag_rename: Option<String>,
     tag_delete: Option<i64>,
     tag_apply: Option<String>,
+    tag_subtree: Option<i64>,
+    tag_move: Option<String>,
+    tag_delete_batch: Option<String>,
+    tag_name: Option<i64>,
+    query_stats: bool,
+    query_group: Option<String>,
+    query_ids: bool,
     import_files: Vec<PathBuf>,
     import_dest: Option<PathBuf>,
     import_move: bool,
@@ -164,6 +171,13 @@ fn parse_args() -> Result<Cli, String> {
     let mut tag_rename: Option<String> = None;
     let mut tag_delete: Option<i64> = None;
     let mut tag_apply: Option<String> = None;
+    let mut tag_subtree: Option<i64> = None;
+    let mut tag_move: Option<String> = None;
+    let mut tag_delete_batch: Option<String> = None;
+    let mut tag_name: Option<i64> = None;
+    let mut query_stats = false;
+    let mut query_group: Option<String> = None;
+    let mut query_ids = false;
     let mut import_files: Vec<PathBuf> = Vec::new();
     let mut import_dest: Option<PathBuf> = None;
     let mut import_move = false;
@@ -643,6 +657,38 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--tag-subtree" => {
+                if let Some(value) = args.get(i + 1) {
+                    tag_subtree = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--tag-move" => {
+                if let Some(value) = args.get(i + 1) {
+                    tag_move = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--tag-delete-batch" => {
+                if let Some(value) = args.get(i + 1) {
+                    tag_delete_batch = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--tag-name" => {
+                if let Some(value) = args.get(i + 1) {
+                    tag_name = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--query-stats" => query_stats = true,
+            "--query-group" => {
+                if let Some(value) = args.get(i + 1) {
+                    query_group = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--query-ids" => query_ids = true,
             "--xmp-rating" => {
                 if let Some(value) = args.get(i + 1) {
                     xmp_rating = value.parse().ok();
@@ -772,6 +818,13 @@ fn parse_args() -> Result<Cli, String> {
         tag_rename,
         tag_delete,
         tag_apply,
+        tag_subtree,
+        tag_move,
+        tag_delete_batch,
+        tag_name,
+        query_stats,
+        query_group,
+        query_ids,
         import_files,
         import_dest,
         import_move,
@@ -3731,6 +3784,46 @@ fn main() {
     } else {
         String::new()
     };
+    let query_stats_line = if cli.query_stats {
+        match lap_core::query_count_and_sum(&cli.db_path, cli.search.as_deref()) {
+            Ok(stats) => format!(
+                "QueryStats: count={} size_bytes={} search={:?}",
+                stats.count, stats.size_bytes, cli.search
+            ),
+            Err(error) => format!("QueryStats unavailable: {error}"),
+        }
+    } else if let Some(column) = &cli.query_group {
+        match lap_core::query_group_counts(&cli.db_path, column) {
+            Ok(groups) => format!(
+                "QueryGroup: column={column} buckets=[{}]",
+                groups
+                    .iter()
+                    .map(|(value, count)| format!("{value}:{count}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Err(error) => format!("QueryGroup unavailable: {error}"),
+        }
+    } else if cli.query_ids {
+        match SqliteFileQuery::new(&cli.db_path).query_files(&FilesQuery {
+            offset: 0,
+            limit: 100_000,
+            name_contains: cli.search.clone(),
+        }) {
+            Ok(rows) => format!(
+                "QueryIds: count={} first=[{}]",
+                rows.len(),
+                rows.iter()
+                    .take(20)
+                    .map(|r| r.id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Err(error) => format!("QueryIds unavailable: {error}"),
+        }
+    } else {
+        "QueryStats: not requested".to_string()
+    };
     let tag_admin_line = if cli.tag_list {
         match lap_core::TagStore::list(&cli.db_path, true) {
             Ok(tags) => format!(
@@ -3766,6 +3859,49 @@ fn main() {
     } else if let Some(tag_id) = cli.tag_delete {
         match lap_core::TagStore::delete(&cli.db_path, tag_id) {
             Ok(changed) => format!("TagAdmin: delete id={tag_id} changed={changed}"),
+            Err(error) => format!("TagAdmin unavailable: {error}"),
+        }
+    } else if let Some(tag_id) = cli.tag_subtree {
+        match lap_core::TagStore::subtree(&cli.db_path, tag_id) {
+            Ok(rows) => format!(
+                "TagAdmin: subtree id={tag_id} rows=[{}]",
+                rows.iter()
+                    .map(|(id, path, count)| format!("{id}:{path}({count})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Err(error) => format!("TagAdmin unavailable: {error}"),
+        }
+    } else if let Some(spec) = &cli.tag_move {
+        match spec.split_once(':') {
+            Some((id, parent)) => match id.trim().parse::<i64>() {
+                Ok(tag_id) => {
+                    let parent_id = if matches!(parent.trim(), "none" | "root" | "0" | "") {
+                        None
+                    } else {
+                        parent.trim().parse::<i64>().ok()
+                    };
+                    match lap_core::TagStore::move_to(&cli.db_path, tag_id, parent_id) {
+                        Ok(changed) => format!(
+                            "TagAdmin: move id={tag_id} parent={parent} changed={changed}"
+                        ),
+                        Err(error) => format!("TagAdmin unavailable: {error}"),
+                    }
+                }
+                Err(_) => "TagAdmin unavailable: bad tag id".to_string(),
+            },
+            None => "TagAdmin unavailable: expected <id:new_parent|none>".to_string(),
+        }
+    } else if let Some(spec) = &cli.tag_delete_batch {
+        let ids: Vec<i64> = spec.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        match lap_core::TagStore::delete_many(&cli.db_path, &ids) {
+            Ok(removed) => format!("TagAdmin: delete_batch requested={} removed={removed}", ids.len()),
+            Err(error) => format!("TagAdmin unavailable: {error}"),
+        }
+    } else if let Some(tag_id) = cli.tag_name {
+        match lap_core::TagStore::name(&cli.db_path, tag_id) {
+            Ok(Some(path)) => format!("TagAdmin: name id={tag_id} path={path}"),
+            Ok(None) => format!("TagAdmin: name id={tag_id} missing"),
             Err(error) => format!("TagAdmin unavailable: {error}"),
         }
     } else if let Some(spec) = &cli.tag_apply {
@@ -3895,7 +4031,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
@@ -4185,6 +4321,13 @@ fn main() {
         || cli.tag_rename.is_some()
         || cli.tag_delete.is_some()
         || cli.tag_apply.is_some()
+        || cli.tag_subtree.is_some()
+        || cli.tag_move.is_some()
+        || cli.tag_delete_batch.is_some()
+        || cli.tag_name.is_some()
+        || cli.query_stats
+        || cli.query_group.is_some()
+        || cli.query_ids
         || !cli.import_files.is_empty()
         || cli.import_dest.is_some()
         || cli.db_rename.is_some()

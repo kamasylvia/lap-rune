@@ -20,18 +20,20 @@ unknown Lap Tauri commands are not invented here.
 | `--edit-output/rotate/hflip`, `--montage-output`, `--freeform-montage-output` | `BasicEditor.normalize_edit`, ffmpeg filters/overlays | PNG dims/pixel proofs |
 | `--script`, `--tree`, `--snap`, `--bench-scroll`, `--events` | Rune headless tooling | every UI fixture script/tree/snapshot proof |
 | UI keys: `nav-*`, `search-field`, `filter-control`, `sort-control`, `view-*`, `compare-toggle`, `slideshow-toggle`, `auto-advance-toggle`, `external-open`, `viewer-*`, `video-mute/volume/fullscreen`, `open-import/metadata/delete/rename/tag/move/settings`, `info-*`, `dialog-*`, `settings-xmp/updater/thumb-size` | `apply_filters`, `sqlite_sidebar_filters`, `save_ui_state`, `spawn_external_open`, dialogs wired to lap-core | tree/script proofs in #4/#5/#6/#7 |
-| `--tag-list`, `--tag-for-file`, `--tag-create`, `--tag-rename`, `--tag-delete`, `--tag-apply` | `TagStore::{list,for_file,create,rename,delete,apply_to_files}` | fixture: create family/kids id=13; apply files=2 added=2; file=1 tags=[family/kids]; rename changed=true; delete removes row + cascade links 0 |
+| `--tag-list`, `--tag-for-file`, `--tag-create`, `--tag-rename`, `--tag-delete`, `--tag-apply`, `--tag-subtree`, `--tag-move`, `--tag-delete-batch`, `--tag-name` | `TagStore::{list,for_file,name,create,rename,delete,apply_to_files,subtree,move_to,delete_many}` | create family/kids; apply; rename; subtree family rows [12,14,15]; move kids->root->family changed=true; delete_batch removed=1 |
+| `--query-stats`, `--query-group <file_type|rating|folder_id>`, `--query-ids` | `query_count_and_sum`, `query_group_counts`, SqliteFileQuery | official `QueryStats: count=15678 size_bytes=1020784785643`; fixture 10000/0; `QueryGroup file_type=[1:10000]`, official rating `[0:13892,1:328,2:719,3:616,4:94,5:29]`; `QueryIds count=1 first=[1]` |
 
 ## Full legacy command inventory
 
 Generated table of all 243 commands from `src-tauri/src/lib.rs`
 `generate_handler!`: `docs/legacy-command-inventory.md`
 (`uv run python3 scripts/legacy_command_inventory.py`). Current totals:
-COVERED=63, DROP=13, GAP=167. Top GAP groups: advanced query/grouped
-statistics, library management/metadata import UI, album indexing/relink,
-collection/tag administration, XMP import/settings, AI model download/status,
-person management, video prepare/cache, thumb maintenance/cloud checks,
-native drag/import/URL/clipboard, startup/diagnostics. No GAP claimed done.
+COVERED=69, DROP=13, GAP=161. Top GAP groups: advanced query/grouped stats
+(smart/collection/group positions), library management/metadata import UI,
+album indexing/relink, collection/tag selection counts, XMP import/settings, AI
+model download/status, person management, video prepare/cache, thumb
+maintenance/cloud checks, native drag/import/URL/clipboard, diagnostics.
+No GAP claimed done.
 
 ## Headless safety (2026-12-19)
 
