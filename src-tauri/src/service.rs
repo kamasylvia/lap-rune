@@ -61,6 +61,20 @@ impl LapService {
         })
     }
 
+    pub fn list_albums(&self) -> Result<Vec<lap_core::AlbumRecord>, String> {
+        let albums = t_sqlite::Album::get_all_albums()
+            .map_err(|e| format!("Error while getting all albums: {}", e))?;
+        Ok(albums
+            .into_iter()
+            .map(|album| lap_core::AlbumRecord {
+                id: album.id.unwrap_or(0),
+                name: album.name,
+                path: album.path,
+                total: album.total,
+            })
+            .collect())
+    }
+
     /// POC read query (R1 bridge): one page of the current library's files
     /// with default filters. Full `QueryParams` parity lands with R2 browse.
     pub fn query_files_page(
@@ -153,6 +167,12 @@ impl LapService {
         let value = work(token)?;
         token.check()?;
         Ok(value)
+    }
+}
+
+impl lap_core::AlbumQueryBackend for LapService {
+    fn list_albums(&self) -> Result<Vec<lap_core::AlbumRecord>, String> {
+        self.list_albums()
     }
 }
 

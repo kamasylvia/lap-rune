@@ -94,6 +94,7 @@ struct AppState {
     job_status: Rc<RefCell<String>>,
     finished: Cell<bool>,
     images: Rc<Vec<Image>>,
+    sidebar: Rc<str>,
 }
 
 fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
@@ -122,6 +123,10 @@ fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
 }
 
 fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let mut sidebar = col().px(12.0).py(24.0).gap(8.0).w(220.0);
+    for line in s.sidebar.lines() {
+        sidebar = sidebar.child(text(line.to_string()));
+    }
     let mut column = col().px(24.0).py(24.0).gap(8.0);
     for line in s.lines.lines() {
         column = column.child(text(line.to_string()));
@@ -134,7 +139,10 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     }
     column = column.child(strip);
     column = column.child(text(s.job_status.borrow().clone()));
-    row().child(column).w_full().h_full()
+    row()
+        .child(row().child(sidebar).child(column))
+        .w_full()
+        .h_full()
 }
 
 fn run_migration_job(service: LapService, status: Rc<RefCell<String>>) {
@@ -245,6 +253,7 @@ fn main() {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    let sidebar_lines: Rc<str> = Rc::from(album_lines.clone());
     let mut lines = format!(
         "Lap Rune bridge POC — {} ({} record(s), offset {}, limit {})",
         cli.db_path.display(),
@@ -278,6 +287,7 @@ fn main() {
         let _ = image.wait();
         images.push(image);
     }
+    let sidebar_lines_init = sidebar_lines.clone();
     let state_lines: Rc<str> = Rc::from(lines);
     let state_job_status = job_status.clone();
     let state_images: Rc<Vec<Image>> = Rc::new(images);
@@ -299,6 +309,7 @@ fn main() {
             job_status: state_job_status.clone(),
             finished: Cell::new(false),
             images: state_images.clone(),
+            sidebar: sidebar_lines_init.clone(),
         },
     )
     .run();
