@@ -90,12 +90,14 @@ headlessly), **OWNER ONLY** (real window / platform / credentials).
 - Video cancel/clear/transcode: **PARTIAL/DONE** — prepare remux fallback to libx264/aac transcode when remux fails or <=32KB; clear_video_cache fixture removed 1/52995B; small d.mp4 remux 10875B? transcode produced 10875B still rejected <32KB (fallback exercised); mid-ffmpeg cancel still only pre/post; no persistent cancel op id.
 - Directory thumbnails + cache migration: **PARTIAL/DONE fixtures** — `generate_directory_thumbnails` recursive visible images 256px preserving relative .jpg; HEIC/RAW callback wired to `lap_rune::t_heif`/`t_libraw`; fixture visited5 written5 skipped0 (HEIC written via libheif; RAW callback compiled, no RAW fixture); `cache_migration_count` files2 bytes8; `migrate_cache_dir` rejects overlap/symlink, copies temp+rename then removes source, cancel-after1 copied1 cancelled=true leaves source 2; full copied2 source0 target2. Missing source allow_missing seam; config pointer/update + persistent operation registry GAP.
 - HTTPS AI downloader/manifest: **PARTIAL/DONE kernel** — lap-core uses ureq 3.3 rustls for http/https (and file:// seam); `manifest_checksum_for_name` parses `<hex> [*]models/name`; bridge `--ai-manifest`. Local http manifest good tokenizer 2224041; bad checksum rejected preserving existing OLD; HTTPS compiled, no live GitHub/TLS fetch observed.
-- Legacy totals 108 COVERED/13 DROP/122 GAP; next GAP groups (HTTPS downloader/manifest, real GUI actions, query/folder/config inventory, directory HEIC/RAW thumbs).
+- Shared storage config + cache pointer: **PARTIAL/DONE headless** — bridge `--config-op show|resolve-db|resolve-cache|set-db:<dir>|set-cache:<dir>|clear-db|clear-cache` persists `db_storage_dir`/`thumbnail_cache_dir` in `LAP_RUNE_SETTINGS_FILE` shared with Rune UI state (`save_ui_state` preserves both keys). Fixture set-db /tmp, set-cache /tmp/lap-tile-cache, resolve-cache Some path, UI nav save retained config keys. Lap cache migration operation registry inspected: `MIGRATION` is an in-memory `Mutex` only (no disk persistence), so cancel-after-reload is N/A; record in #7/#13. Automatic cache migration config-pointer update remains GAP (config op separate).
+- Remaining GAP classification (118 by keyword inspect): config/library/state 14, albums/folders/collections/tags 39, query/search/group/position 23, file ops/import/external 19, people/AI/dedup/similar 11, video/thumbs/diagnostics 5, misc 11. New service ops not yet wired to AppSpec dialogs/buttons (relink dialog, library switch, model download trigger/status, thumb maintenance action); noted in #4/#5 checklist, not claimed.
+- Legacy totals 112 COVERED/13 DROP/118 GAP; next GAP groups (albums/folders/collections/tags, query/search/group/position, config/library state).
 - Full legacy Tauri command inventory: **DONE table / GAP work remains** - `docs/legacy-command-inventory.md` (generated from live `generate_handler!`,
-  243 commands: 108 COVERED, 13 DROP, 122 GAP; no GAP claimed complete).
-  Top GAP groups: HTTPS model downloader/manifest, smart/collection query groups,
-  library switch/UI, person page/thumbnail, native GUI actions, directory HEIC/RAW
-  thumbs, diagnostics extras.
+  243 commands: 112 COVERED, 13 DROP, 118 GAP; no GAP claimed complete).
+  Top GAP groups: albums/folders/collections/tags, query/search/group/position,
+  config/library state, file ops/import/external, people/AI/dedup/similar,
+  native GUI action wires for new service ops.
 - Real AF fixture: **LOCAL GAP** — parser wired and unit tests cover mocked
   MakerNote tags; repo fixtures have no AF tags; no exiftool binary installed
   to synthesize vendor MakerNotes. Need a real camera JPEG/NEF with Nikon/

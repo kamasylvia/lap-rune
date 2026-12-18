@@ -106,6 +106,7 @@ struct Cli {
     check_access: Option<PathBuf>,
     index_album: Option<i64>,
     index_cancel_after: Option<u64>,
+    config_op: Option<String>,
     thumb_maint: Option<String>,
     import_files: Vec<PathBuf>,
     import_dest: Option<PathBuf>,
@@ -239,6 +240,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut check_access: Option<PathBuf> = None;
     let mut index_album: Option<i64> = None;
     let mut index_cancel_after: Option<u64> = None;
+    let mut config_op: Option<String> = None;
     let mut thumb_maint: Option<String> = None;
     let mut import_files: Vec<PathBuf> = Vec::new();
     let mut import_dest: Option<PathBuf> = None;
@@ -868,6 +870,9 @@ fn parse_args() -> Result<Cli, String> {
             "--check-access" => {
                 if let Some(value) = args.get(i + 1) { check_access = Some(PathBuf::from(value)); i += 1; }
             }
+            "--config-op" => {
+                if let Some(value) = args.get(i + 1) { config_op = Some(value.clone()); i += 1; }
+            }
             "--index-album" => {
                 if let Some(value) = args.get(i + 1) {
                     index_album = value.parse().ok();
@@ -1046,6 +1051,7 @@ fn parse_args() -> Result<Cli, String> {
         check_access,
         index_album,
         index_cancel_after,
+        config_op,
         thumb_maint,
         import_files,
         import_dest,
@@ -1148,6 +1154,69 @@ fn setup(s: &mut AppState, waker: Waker) {
     if let Some(video) = &s.video {
         video.set_waker(waker);
     }
+}
+
+fn json_quoted(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+fn config_get(body: &str, key: &str) -> Option<String> {
+    let v = saved_value(body, key)?;
+    if v.is_empty() || v == "null" { None } else { Some(v.to_string()) }
+}
+fn config_set(body: &str, key: &str, value: Option<&str>) -> String {
+    let encoded = value.map(json_quoted).unwrap_or_else(|| "null".to_string());
+    let needle = format!("\"{key}\":");
+    if let Some(start) = body.find(&needle) {
+        let rest_start = start + needle.len();
+        let rest = &body[rest_start..];
+        let end_rel = rest.find([',', '}']).unwrap_or(rest.len());
+        let end = rest_start + end_rel;
+        return format!("{}{}{}", &body[..rest_start], encoded, &body[end..]);
+    }
+    let trimmed = body.trim_end();
+    let insert_at = trimmed.rfind('}').unwrap_or(trimmed.len());
+    let prefix = &trimmed[..insert_at];
+    let sep = if prefix.trim().trim_end_matches('{').trim().is_empty() { "" } else { "," };
+    format!("{prefix}{sep}\"{key}\":{encoded}}}{}", if trimmed.ends_with('\n') { "\n" } else { "" })
+}
+fn handle_config_op(op: &str, settings_path: Option<&PathBuf>, default_cache: Option<&PathBuf>) -> Result<String, String> {
+    let body = settings_path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| "{}\n".to_string());
+    if op == "show" || op == "resolve-db" || op == "resolve-cache" {
+        let db = config_get(&body, "db_storage_dir");
+        let cache = config_get(&body, "thumbnail_cache_dir");
+        let resolved_cache = cache.clone().or_else(|| default_cache.map(|p| p.to_string_lossy().into_owned()));
+        return Ok(format!(
+            "StorageConfig: db={:?} custom_db={} cache={:?} custom_cache={} resolved_cache={:?}",
+            db, db.is_some(), cache, cache.is_some(), resolved_cache
+        ));
+    }
+    let (key, value) = if let Some(dir) = op.strip_prefix("set-db:") {
+        let path = Path::new(dir);
+        if !path.is_dir() { return Err(format!("db storage dir does not exist: {dir}")); }
+        ("db_storage_dir", Some(dir))
+    } else if let Some(dir) = op.strip_prefix("set-cache:") {
+        let path = Path::new(dir);
+        if !path.is_dir() { return Err(format!("thumbnail cache dir does not exist: {dir}")); }
+        ("thumbnail_cache_dir", Some(dir))
+    } else if op == "clear-db" {
+        ("db_storage_dir", None)
+    } else if op == "clear-cache" {
+        ("thumbnail_cache_dir", None)
+    } else {
+        return Err("expected show|resolve-db|resolve-cache|set-db:<dir>|set-cache:<dir>|clear-db|clear-cache".to_string());
+    };
+    let path = settings_path.ok_or_else(|| "missing settings file: set LAP_RUNE_SETTINGS_FILE".to_string())?;
+    let updated = config_set(&body, key, value);
+    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, &updated).map_err(|e| format!("write config temp: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("install config: {e}"))?;
+    let db = config_get(&updated, "db_storage_dir");
+    let cache = config_get(&updated, "thumbnail_cache_dir");
+    Ok(format!(
+        "StorageConfig: db={:?} custom_db={} cache={:?} custom_cache={}",
+        db, db.is_some(), cache, cache.is_some()
+    ))
 }
 
 fn saved_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
@@ -1293,6 +1362,8 @@ struct AppState {
     meta_title_edit: TextEdit,
     meta_description_edit: TextEdit,
     xmp_auto_writeback: Cell<bool>,
+    db_storage_dir: RefCell<Option<String>>,
+    thumbnail_cache_dir: RefCell<Option<String>>,
     settings_file: Option<Rc<PathBuf>>,
     cache_root: Rc<Option<PathBuf>>,
     thumb_size: Cell<u8>,
@@ -1663,8 +1734,10 @@ fn save_ui_state(state: &AppState) -> bool {
     let Some(path) = state.settings_file.as_ref() else {
         return false;
     };
+    let db_json = state.db_storage_dir.borrow().as_ref().map(|v| json_quoted(v)).unwrap_or_else(|| "null".to_string());
+    let cache_json = state.thumbnail_cache_dir.borrow().as_ref().map(|v| json_quoted(v)).unwrap_or_else(|| "null".to_string());
     let body = format!(
-        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\",\"view\":\"{}\",\"sidebar\":{},\"filter\":{},\"sort\":{},\"selected\":{},\"zoom\":{:.2},\"rotate\":{},\"compare\":{}}}\n",
+        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\",\"view\":\"{}\",\"sidebar\":{},\"filter\":{},\"sort\":{},\"selected\":{},\"zoom\":{:.2},\"rotate\":{},\"compare\":{},\"db_storage_dir\":{},\"thumbnail_cache_dir\":{}}}\n",
         state.xmp_auto_writeback.get(),
         if state.list_view.get() { "list" } else { "grid" },
         state.selected_nav.get(),
@@ -1673,7 +1746,9 @@ fn save_ui_state(state: &AppState) -> bool {
         state.selected_file.get(),
         state.viewer_zoom.get(),
         state.viewer_rotate.get(),
-        state.compare_mode.get()
+        state.compare_mode.get(),
+        db_json,
+        cache_json
     );
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -2750,6 +2825,14 @@ fn main() {
         }
     };
 
+    if let Some(op) = &cli.config_op {
+        let settings_path = std::env::var_os("LAP_RUNE_SETTINGS_FILE").map(PathBuf::from);
+        match handle_config_op(op, settings_path.as_ref(), cli.cache_root.as_ref()) {
+            Ok(line) => println!("{line}"),
+            Err(error) => { eprintln!("StorageConfig unavailable: {error}"); std::process::exit(2); }
+        }
+        return;
+    }
     if let Some(album_id) = cli.index_album {
         let count = std::cell::Cell::new(0u64);
         let cancel_after = cli.index_cancel_after;
@@ -5067,7 +5150,9 @@ fn main() {
         .and_then(|v| v.parse::<i32>().ok())
         .unwrap_or(0);
     let saved_compare = initial_settings_body.contains("\"compare\":true");
-    let state_settings_file = settings_file_path.map(Rc::new);
+    let state_settings_file = settings_file_path.clone().map(Rc::new);
+    let initial_db_dir = config_get(&initial_settings_body, "db_storage_dir");
+    let initial_cache_dir = config_get(&initial_settings_body, "thumbnail_cache_dir");
     fn job_items(specs: &[String]) -> Vec<(i64, PathBuf)> {
         specs
             .iter()
@@ -5282,6 +5367,8 @@ fn main() {
             meta_title_edit: TextEdit::new(cli.meta_title.clone().unwrap_or_default()),
             meta_description_edit: TextEdit::new(cli.meta_description.clone().unwrap_or_default()),
             xmp_auto_writeback: Cell::new(xmp_default),
+            db_storage_dir: RefCell::new(initial_db_dir),
+            thumbnail_cache_dir: RefCell::new(initial_cache_dir),
             settings_file: state_settings_file.clone(),
             cache_root: Rc::new(cli.cache_root.clone()),
             thumb_size: Cell::new(1),
