@@ -6,6 +6,7 @@ unknown Lap Tauri commands are not invented here.
 
 | Bridge flag / UI key | Backend seam | Evidence |
 |---|---|---|
+| UI keys `open-library`, `library-switch`, `open-relink`, `relink-preview`, `relink-confirm`, `open-models`, `model-status`, `model-download`, `open-thumbs`, `thumbs-size`, `thumbs-clean` | AppSpec dialogs wired to LibraryStore list/selection, preview_album_relink/relink_album, ai_model_status/ai_download_model_url (env URL), thumbnail_cache_stats/clean_unused_thumbnail_cache | `relink ok id=1 updated_folders=351`, DB album1 path=/tmp/gui-relink-root; library selected id=1 name=Family path=/tmp/fam; model status present=5 missing=0 + download disabled-in-headless note; thumbs size files=1 bytes=6, clean removed_files=1 removed_bytes=6 (top-placed dialog to stay on-screen) |
 | `--db`, `--thumb`, `--thumb-dir`, `--cache-root`, `--limit` | `SqliteFileQuery`/`FileQueryBackend`, thumbnail cache path | #13 gate/fixtures |
 | `--map-lat/lon/zoom/pan-x/pan-y/marker/events/tile-cache-dir` | `MapViewport`, `tile_cache_path`, `cluster_tiles`, `project_markers` | marker filter proof: 3 markers/1 cluster all; 2/0 with favorites filter; missing tiles `Map offline: 9/9 tiles unavailable` |
 | `--image-soak`, `--image-soak-frames`, `--workspace-media` edit/montage flags | image decode soak, `BasicEditor`, ffmpeg montage/freeform | 50MP/96MP synthetic soak, edit/montage PNG proofs |

@@ -1365,6 +1365,14 @@ struct AppState {
     db_storage_dir: RefCell<Option<String>>,
     thumbnail_cache_dir: RefCell<Option<String>>,
     settings_file: Option<Rc<PathBuf>>,
+    library_file: Rc<Option<PathBuf>>,
+    library_entries: RefCell<Vec<lap_core::LibraryEntry>>,
+    library_index: Cell<usize>,
+    relink_album: Cell<i64>,
+    relink_root: Rc<String>,
+    model_dir: Rc<PathBuf>,
+    model_status: RefCell<String>,
+    thumb_status: RefCell<String>,
     cache_root: Rc<Option<PathBuf>>,
     thumb_size: Cell<u8>,
     histogram: Rc<[u32; 16]>,
@@ -1765,6 +1773,87 @@ fn persist_settings(state: &AppState) {
     );
 }
 
+fn quick_new_dialog(s: &AppState) -> El {
+    let active = s.dialog.get();
+    let title = match active {
+        8 => "Album relink",
+        9 => "Libraries",
+        10 => "AI models",
+        _ => "Thumbnail maintenance",
+    };
+    let detail = match active {
+        8 => format!("album={} root={} db={}", s.relink_album.get(), s.relink_root, s.db_path.display()),
+        9 => format!("index={} entries=[{}]", s.library_index.get(), s.library_entries.borrow().iter().map(|e| format!("{}:{}:{}", e.id, e.name, e.path)).collect::<Vec<_>>().join(", ")),
+        10 => format!("dir={} status={}", s.model_dir.display(), s.model_status.borrow()),
+        _ => format!("root={} status={}", s.cache_root.as_ref().as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()), s.thumb_status.borrow()),
+    };
+    let mut d = col().key("new-dialog").role("dialog").gap(4.0).w(600.0)
+        .child(rune::el().key("new-dialog-title").role("dialog-title").child(text(title)))
+        .child(rune::el().key("new-dialog-detail").role("dialog-detail").child(text(detail)));
+    if active == 8 {
+        d = d.child(rune::el().key("relink-preview").role("dialog-action").on_press(|state: &mut AppState| {
+            *state.dialog_result.borrow_mut() = match lap_core::preview_album_relink(&state.db_path, state.relink_album.get(), Path::new(&*state.relink_root)) {
+                Ok(p) => format!("relink preview id={} old={} new={} folders={} root_exists={}", p.album_id, p.old_path, p.new_path, p.folder_count, p.root_exists),
+                Err(e) => format!("relink preview error: {e}"),
+            };
+        }).child(text("Preview"))).child(rune::el().key("relink-confirm").role("dialog-action").on_press(|state: &mut AppState| {
+            *state.dialog_result.borrow_mut() = match lap_core::relink_album(&state.db_path, state.relink_album.get(), Path::new(&*state.relink_root)) {
+                Ok(n) => format!("relink ok id={} updated_folders={n}", state.relink_album.get()),
+                Err(e) => format!("relink error: {e}"),
+            };
+            state.dialog.set(0);
+        }).child(text("Relink")));
+    } else if active == 9 {
+        d = d.child(rune::el().key("library-switch").role("dialog-action").on_press(|state: &mut AppState| {
+            let entries = state.library_entries.borrow().clone();
+            if entries.is_empty() { *state.dialog_result.borrow_mut() = "library switch: no libraries".to_string(); }
+            else {
+                let idx = state.library_index.get() % entries.len();
+                let e = &entries[idx];
+                *state.dialog_result.borrow_mut() = format!("library selected id={} name={} path={}", e.id, e.name, e.path);
+                state.library_index.set((idx + 1) % entries.len());
+            }
+        }).child(text("Switch library")));
+    } else if active == 10 {
+        d = d.child(rune::el().key("model-status").role("dialog-action").on_press(|state: &mut AppState| {
+            let status = lap_core::ai_model_status(&state.model_dir);
+            let present = status.iter().filter(|(_, size)| size.is_some()).count();
+            *state.model_status.borrow_mut() = format!("present={} missing={}", present, status.len().saturating_sub(present));
+            *state.dialog_result.borrow_mut() = state.model_status.borrow().clone();
+        }).child(text("Refresh status"))).child(rune::el().key("model-download").role("dialog-action").on_press(|state: &mut AppState| {
+            match std::env::var("LAP_RUNE_AI_DOWNLOAD_URL").ok().and_then(|v| v.split_once(':').map(|(n, u)| (n.to_string(), u.to_string()))) {
+                Some((name, url)) => {
+                    *state.dialog_result.borrow_mut() = match lap_core::ai_download_model_url(&url, &state.model_dir, &name, None, |_| false) {
+                        Ok(bytes) => format!("model download ok name={name} bytes={bytes}"),
+                        Err(e) => format!("model download error: {e}"),
+                    };
+                }
+                None => *state.dialog_result.borrow_mut() = "model download disabled in headless: set LAP_RUNE_AI_DOWNLOAD_URL <name>:<url>".to_string(),
+            }
+        }).child(text("Download model")));
+    } else {
+        d = d.child(rune::el().key("thumbs-size").role("dialog-action").on_press(|state: &mut AppState| {
+            *state.thumb_status.borrow_mut() = match state.cache_root.as_ref().as_ref() {
+                Some(root) => { let st = lap_core::thumbnail_cache_stats(root, "default"); format!("files={} bytes={}", st.files, st.bytes) }
+                None => "no --cache-root".to_string(),
+            };
+            *state.dialog_result.borrow_mut() = state.thumb_status.borrow().clone();
+        }).child(text("Cache size"))).child(rune::el().key("thumbs-clean").role("dialog-action").on_press(|state: &mut AppState| {
+            *state.dialog_result.borrow_mut() = match state.cache_root.as_ref().as_ref() {
+                Some(root) => match lap_core::clean_unused_thumbnail_cache(&state.db_path, root, "default") {
+                    Ok(o) => format!("thumbs clean removed_files={} removed_bytes={} orphan_rows={} kept={}", o.removed_cache_files, o.removed_cache_bytes, o.removed_orphan_rows, o.kept_files),
+                    Err(e) => format!("thumbs clean error: {e}"),
+                },
+                None => "thumbs clean skipped: no --cache-root".to_string(),
+            };
+        }).child(text("Clean unused")));
+    }
+    d.child(rune::el().key("dialog-cancel").role("dialog-action").on_press(|state: &mut AppState| {
+        state.dialog_permanent_armed.set(false);
+        state.dialog.set(0);
+    }).child(text("Cancel")))
+}
+
 fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let selected_nav = s.selected_nav.get();
     let visible_count = s.records.borrow().len();
@@ -1909,6 +1998,55 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     state.dialog.set(7)
                 })
                 .child(text("Move…")),
+        )
+        .child(
+            rune::el()
+                .key("open-library")
+                .role("dialog-trigger")
+                .on_press(|state: &mut AppState| {
+                    if let Some(path) = state.library_file.as_ref().as_ref()
+                        && let Ok(entries) = lap_core::LibraryStore::list(path)
+                    {
+                        *state.library_entries.borrow_mut() = entries;
+                    }
+                    state.dialog.set(9);
+                })
+                .child(text("Libraries")),
+        )
+        .child(
+            rune::el()
+                .key("open-relink")
+                .role("dialog-trigger")
+                .on_press(|state: &mut AppState| state.dialog.set(8))
+                .child(text("Relink album")),
+        )
+        .child(
+            rune::el()
+                .key("open-models")
+                .role("dialog-trigger")
+                .on_press(|state: &mut AppState| {
+                    let status = lap_core::ai_model_status(&state.model_dir);
+                    let present = status.iter().filter(|(_, size)| size.is_some()).count();
+                    *state.model_status.borrow_mut() = format!("present={} missing={}", present, status.len().saturating_sub(present));
+                    state.dialog.set(10);
+                })
+                .child(text("AI models")),
+        )
+        .child(
+            rune::el()
+                .key("open-thumbs")
+                .role("dialog-trigger")
+                .on_press(|state: &mut AppState| {
+                    *state.thumb_status.borrow_mut() = match state.cache_root.as_ref().as_ref() {
+                        Some(root) => {
+                            let s = lap_core::thumbnail_cache_stats(root, "default");
+                            format!("files={} bytes={}", s.files, s.bytes)
+                        }
+                        None => "no --cache-root".to_string(),
+                    };
+                    state.dialog.set(11);
+                })
+                .child(text("Thumbnails")),
         )
         .child(
             rune::el()
@@ -2113,6 +2251,9 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .child(text("Fullscreen")),
         );
     let mut column = col().px(24.0).py(24.0).gap(8.0);
+    if s.dialog.get() >= 8 {
+        column = column.child(quick_new_dialog(s));
+    }
     column = column
         .child(toolbar)
         .child(text(format!("Results: {visible_count}")))
@@ -2239,7 +2380,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         "DialogState: active={active_dialog} result={}",
         s.dialog_result.borrow()
     )));
-    if active_dialog != 0 {
+    if active_dialog != 0 && active_dialog < 8 {
         let record_id = selected_dialog_record(s)
             .map(|(id, name)| format!("file={id} ({name})"))
             .unwrap_or_else(|| "no selection".to_string());
@@ -2291,6 +2432,30 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     s.move_folder_id.get(),
                     s.move_folder_path.display()
                 ),
+            ),
+            8 => (
+                "Album relink".to_string(),
+                format!(
+                    "album={} new_root={} db={} (preview → confirm updates albums/afolders paths)",
+                    s.relink_album.get(), s.relink_root, s.db_path.display()
+                ),
+            ),
+            9 => (
+                "Libraries".to_string(),
+                format!(
+                    "index={} entries=[{}] file={}",
+                    s.library_index.get(),
+                    s.library_entries.borrow().iter().map(|e| format!("{}:{}:{}", e.id, e.name, e.path)).collect::<Vec<_>>().join(", "),
+                    s.library_file.as_ref().as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string())
+                ),
+            ),
+            10 => (
+                "AI models".to_string(),
+                format!("dir={} status={} (headless: real URL via LAP_RUNE_AI_DOWNLOAD_URL or --ai-download/--ai-manifest)", s.model_dir.display(), s.model_status.borrow()),
+            ),
+            11 => (
+                "Thumbnail maintenance".to_string(),
+                format!("cache_root={} status={} (size/clean actions; migration config via --config-op set-cache)", s.cache_root.as_ref().as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()), s.thumb_status.borrow()),
             ),
             4 => (
                 "Settings".to_string(),
@@ -2448,6 +2613,98 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .on_press(|state: &mut AppState| run_move_dialog(state))
                     .child(text("Move file")),
             );
+        } else if active_dialog == 8 {
+            dialog = dialog
+                .child(
+                    rune::el().key("relink-preview").role("dialog-action")
+                        .on_press(|state: &mut AppState| {
+                            *state.dialog_result.borrow_mut() = match lap_core::preview_album_relink(&state.db_path, state.relink_album.get(), Path::new(&*state.relink_root)) {
+                                Ok(p) => format!("relink preview id={} old={} new={} folders={} root_exists={}", p.album_id, p.old_path, p.new_path, p.folder_count, p.root_exists),
+                                Err(e) => format!("relink preview error: {e}"),
+                            };
+                        })
+                        .child(text("Preview")),
+                )
+                .child(
+                    rune::el().key("relink-confirm").role("dialog-action")
+                        .on_press(|state: &mut AppState| {
+                            *state.dialog_result.borrow_mut() = match lap_core::relink_album(&state.db_path, state.relink_album.get(), Path::new(&*state.relink_root)) {
+                                Ok(n) => format!("relink ok id={} updated_folders={n}", state.relink_album.get()),
+                                Err(e) => format!("relink error: {e}"),
+                            };
+                            state.dialog.set(0);
+                        })
+                        .child(text("Relink")),
+                );
+        } else if active_dialog == 9 {
+            dialog = dialog.child(
+                rune::el().key("library-switch").role("dialog-action")
+                    .on_press(|state: &mut AppState| {
+                        let entries = state.library_entries.borrow().clone();
+                        if entries.is_empty() {
+                            *state.dialog_result.borrow_mut() = "library switch: no libraries".to_string();
+                        } else {
+                            let idx = state.library_index.get() % entries.len();
+                            let e = &entries[idx];
+                            *state.dialog_result.borrow_mut() = format!("library selected id={} name={} path={}", e.id, e.name, e.path);
+                            state.library_index.set((idx + 1) % entries.len());
+                        }
+                    })
+                    .child(text("Switch library")),
+            );
+        } else if active_dialog == 10 {
+            dialog = dialog
+                .child(
+                    rune::el().key("model-status").role("dialog-action")
+                        .on_press(|state: &mut AppState| {
+                            let status = lap_core::ai_model_status(&state.model_dir);
+                            let present = status.iter().filter(|(_, size)| size.is_some()).count();
+                            *state.model_status.borrow_mut() = format!("present={} missing={}", present, status.len().saturating_sub(present));
+                            *state.dialog_result.borrow_mut() = state.model_status.borrow().clone();
+                        })
+                        .child(text("Refresh status")),
+                )
+                .child(
+                    rune::el().key("model-download").role("dialog-action")
+                        .on_press(|state: &mut AppState| {
+                            match std::env::var("LAP_RUNE_AI_DOWNLOAD_URL").ok().and_then(|v| v.split_once(':').map(|(n, u)| (n.to_string(), u.to_string()))) {
+                                Some((name, url)) => {
+                                    *state.dialog_result.borrow_mut() = match lap_core::ai_download_model_url(&url, &state.model_dir, &name, None, |_| false) {
+                                        Ok(bytes) => format!("model download ok name={name} bytes={bytes}"),
+                                        Err(e) => format!("model download error: {e}"),
+                                    };
+                                }
+                                None => *state.dialog_result.borrow_mut() = "model download disabled in headless: set LAP_RUNE_AI_DOWNLOAD_URL <name>:<url> or use --ai-download/--ai-manifest".to_string(),
+                            }
+                        })
+                        .child(text("Download model")),
+                );
+        } else if active_dialog == 11 {
+            dialog = dialog
+                .child(
+                    rune::el().key("thumbs-size").role("dialog-action")
+                        .on_press(|state: &mut AppState| {
+                            *state.thumb_status.borrow_mut() = match state.cache_root.as_ref().as_ref() {
+                                Some(root) => { let s = lap_core::thumbnail_cache_stats(root, "default"); format!("files={} bytes={}", s.files, s.bytes) }
+                                None => "no --cache-root".to_string(),
+                            };
+                            *state.dialog_result.borrow_mut() = state.thumb_status.borrow().clone();
+                        })
+                        .child(text("Cache size")),
+                )
+                .child(
+                    rune::el().key("thumbs-clean").role("dialog-action")
+                        .on_press(|state: &mut AppState| {
+                            *state.dialog_result.borrow_mut() = match state.cache_root.as_ref().as_ref() {
+                                Some(root) => match lap_core::clean_unused_thumbnail_cache(&state.db_path, root, "default") {
+                                    Ok(o) => format!("thumbs clean removed_files={} removed_bytes={} orphan_rows={} kept={}", o.removed_cache_files, o.removed_cache_bytes, o.removed_orphan_rows, o.kept_files),
+                                    Err(e) => format!("thumbs clean error: {e}"),
+                                },
+                                None => "thumbs clean skipped: no --cache-root".to_string(),
+                            };
+                        })
+                        .child(text("Clean unused")),
+                );
         } else if active_dialog == 4 {
             let thumb_sizes = [128u16, 200, 320];
             dialog = dialog
@@ -5153,6 +5410,12 @@ fn main() {
     let state_settings_file = settings_file_path.clone().map(Rc::new);
     let initial_db_dir = config_get(&initial_settings_body, "db_storage_dir");
     let initial_cache_dir = config_get(&initial_settings_body, "thumbnail_cache_dir");
+    let initial_library_entries = cli.library_file.as_ref()
+        .and_then(|p| lap_core::LibraryStore::list(p).ok())
+        .unwrap_or_default();
+    let relink_album_init = std::env::var("LAP_RUNE_RELINK_ALBUM").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let relink_root_init = std::env::var("LAP_RUNE_RELINK_ROOT").unwrap_or_default();
+    let model_dir_init = Rc::new(cli.model_dir.clone().unwrap_or_else(|| PathBuf::from("src-tauri/resources/models")));
     fn job_items(specs: &[String]) -> Vec<(i64, PathBuf)> {
         specs
             .iter()
@@ -5370,6 +5633,14 @@ fn main() {
             db_storage_dir: RefCell::new(initial_db_dir),
             thumbnail_cache_dir: RefCell::new(initial_cache_dir),
             settings_file: state_settings_file.clone(),
+            library_file: Rc::new(cli.library_file.clone()),
+            library_entries: RefCell::new(initial_library_entries),
+            library_index: Cell::new(0),
+            relink_album: Cell::new(relink_album_init),
+            relink_root: Rc::new(relink_root_init),
+            model_dir: model_dir_init,
+            model_status: RefCell::new("not refreshed".to_string()),
+            thumb_status: RefCell::new("not refreshed".to_string()),
             cache_root: Rc::new(cli.cache_root.clone()),
             thumb_size: Cell::new(1),
             histogram: state_histogram.clone(),
