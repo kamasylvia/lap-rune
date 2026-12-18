@@ -904,7 +904,10 @@ struct AppState {
     thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
     image_cache: Rc<ImageCache>,
     sidebar: Rc<str>,
-    records: Rc<Vec<FileRecord>>,
+    records: Rc<RefCell<Vec<FileRecord>>>,
+    all_records: Rc<Vec<FileRecord>>,
+    search_query: RefCell<String>,
+    search_cycle: Rc<Vec<String>>,
     scroll_y: f32,
     scrolled: Cell<bool>,
     bench_scroll: bool,
@@ -923,7 +926,7 @@ fn status_payload(s: &AppState) -> String {
             .lines()
             .filter(|line| line.starts_with("Album "))
             .count(),
-        s.records.len(),
+        s.records.borrow().len(),
         s.thumb_cache
             .borrow()
             .values()
@@ -1005,19 +1008,44 @@ fn on_bench_presented(s: &mut AppState, _outcome: PresentedOutcome, tx: &mut Tx)
         times.len(),
         max_ms,
         p50_ms,
-        s.records.len(),
+        s.records.borrow().len(),
         thumbs
     );
     let _ = std::io::stdout().flush();
     tx.quit();
 }
 
+fn album_id_from_sidebar_line(line: &str) -> Option<i64> {
+    let rest = line.strip_prefix("Album [")?;
+    rest.split(']').next()?.trim().parse().ok()
+}
+
+fn apply_filters(s: &AppState) {
+    let records = s.all_records.as_ref();
+    let nav = s.selected_nav.get();
+    let album = s
+        .sidebar
+        .lines()
+        .nth(nav)
+        .and_then(album_id_from_sidebar_line);
+    let query = s.search_query.borrow().to_lowercase();
+    let visible: Vec<FileRecord> = records
+        .iter()
+        .filter(|record| album.is_none_or(|id| record.album_id == Some(id)))
+        .filter(|record| query.is_empty() || record.name.to_lowercase().contains(&query))
+        .cloned()
+        .collect();
+    *s.records.borrow_mut() = visible;
+    s.selected_file.set(0);
+}
+
 fn selected_dialog_record(s: &AppState) -> Option<(i64, String)> {
-    if s.records.is_empty() {
+    let records = s.records.borrow();
+    if records.is_empty() {
         return None;
     }
-    let index = s.selected_file.get() % s.records.len();
-    let record = &s.records[index];
+    let index = s.selected_file.get() % records.len();
+    let record = &records[index];
     Some((record.id, record.name.clone()))
 }
 
@@ -1139,13 +1167,17 @@ fn persist_settings(state: &AppState) {
 
 fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let selected_nav = s.selected_nav.get();
+    let visible_count = s.records.borrow().len();
     let mut sidebar = col().px(12.0).py(24.0).gap(8.0).w(220.0).role("sidebar");
     for (index, line) in s.sidebar.lines().enumerate() {
         let row = rune::el()
             .key(format!("nav-{index}"))
             .role("nav-row")
             .checked(index == selected_nav)
-            .on_press(move |state: &mut AppState| state.selected_nav.set(index))
+            .on_press(move |state: &mut AppState| {
+                state.selected_nav.set(index);
+                apply_filters(state);
+            })
             .child(text(line.to_string()));
         sidebar = sidebar.child(row);
     }
@@ -1162,12 +1194,28 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .role("search-field")
                 .checked(s.search_focus.get())
                 .on_press(|state: &mut AppState| {
-                    state.search_focus.set(!state.search_focus.get())
+                    state.search_focus.set(!state.search_focus.get());
+                    let cycle = state.search_cycle.as_ref().clone();
+                    let current = state.search_query.borrow().clone();
+                    let next_index = cycle
+                        .iter()
+                        .position(|item| item == &current)
+                        .map(|i| (i + 1) % cycle.len())
+                        .unwrap_or(0);
+                    *state.search_query.borrow_mut() = cycle[next_index].clone();
+                    apply_filters(state);
                 })
-                .child(text(format!(
-                    "Search: {}",
-                    if s.search_focus.get() { "[active]" } else { "(empty)" }
-                ))),
+                .child(text({
+                    let q = s.search_query.borrow();
+                    if q.is_empty() {
+                        format!(
+                            "Search: {}",
+                            if s.search_focus.get() { "[active]" } else { "(empty)" }
+                        )
+                    } else {
+                        format!("Search: {}", *q)
+                    }
+                })),
         )
         .child(
             rune::el()
@@ -1252,7 +1300,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .key("viewer-prev")
                 .role("viewer-button")
                 .on_press(|state: &mut AppState| {
-                    let count = state.records.len();
+                    let count = state.records.borrow().len();
                     if count > 0 {
                         let cur = state.selected_file.get();
                         state.selected_file.set(if cur == 0 { count - 1 } else { cur - 1 });
@@ -1265,7 +1313,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .key("viewer-next")
                 .role("viewer-button")
                 .on_press(|state: &mut AppState| {
-                    let count = state.records.len();
+                    let count = state.records.borrow().len();
                     if count > 0 {
                         state.selected_file.set((state.selected_file.get() + 1) % count);
                     }
@@ -1333,6 +1381,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let mut column = col().px(24.0).py(24.0).gap(8.0);
     column = column
         .child(toolbar)
+        .child(text(format!("Results: {visible_count}")))
         .child(viewer)
         .child(text(format!(
             "ViewerState: index={} fit={} zoom={:.2} rotate={} rating={} favorite={} view={}",
@@ -1542,7 +1591,8 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         column = column.child(text(line.to_string()));
     }
     let mut info_panel = col().key("info-panel").role("info-panel").gap(2.0);
-    if let Some(record) = s.records.get(selected_file % s.records.len().max(1)) {
+    let records_borrow = s.records.borrow();
+    if let Some(record) = records_borrow.get(selected_file % records_borrow.len().max(1)) {
         info_panel = info_panel
             .child(
                 rune::el()
@@ -1569,6 +1619,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .child(text(format!("Folder: {:?}", record.folder_id))),
             );
     }
+    drop(records_borrow);
     column = column.child(info_panel);
     if !s.map_images.is_empty() {
         let mut tile_grid = col().gap(2.0);
@@ -1662,11 +1713,12 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .w_full()
         .gap(8.0)
         .virtual_grid(
-            s.records.len(),
+            s.records.borrow().len(),
             (160.0, 140.0),
-            |s: &AppState, i| std::borrow::Cow::Owned(format!("file-{}", s.records[i].id)),
+            |s: &AppState, i| std::borrow::Cow::Owned(format!("file-{}", s.records.borrow()[i].id)),
             |s: &AppState, i| {
-                let record = &s.records[i];
+                let records = s.records.borrow();
+                let record = &records[i];
                 let mut cell_el = col()
                     .size(160.0, 140.0)
                     .padding(4.0)
@@ -3250,7 +3302,13 @@ fn main() {
     let state_thumb_paths: Rc<Vec<Option<PathBuf>>> = Rc::new(thumb_paths);
     let state_thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>> =
         Rc::new(RefCell::new(std::collections::HashMap::new()));
-    let state_records: Rc<Vec<FileRecord>> = Rc::new(records);
+    let all_records: Rc<Vec<FileRecord>> = Rc::new(records.clone());
+    let search_cycle: Rc<Vec<String>> = Rc::new(vec![
+        String::new(),
+        records.first().map(|r| r.name.clone()).unwrap_or_default(),
+    ]);
+    let initial_search = cli.search.clone().unwrap_or_default();
+    let state_records: Rc<RefCell<Vec<FileRecord>>> = Rc::new(RefCell::new(records));
     let bench_scroll = cli.bench_scroll;
     let bench_ms: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
     let scroll_y = cli.scroll_y;
@@ -3327,6 +3385,9 @@ fn main() {
             image_cache: image_cache.clone(),
             sidebar: sidebar_lines_init.clone(),
             records: state_records.clone(),
+            all_records: all_records.clone(),
+            search_query: RefCell::new(initial_search),
+            search_cycle: search_cycle.clone(),
             scroll_y,
             scrolled: Cell::new(false),
             bench_scroll,

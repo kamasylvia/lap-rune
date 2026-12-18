@@ -44,6 +44,13 @@ jobs:
             "${CARGO_TARGET_DIR:-crates/lap-rune-bridge/target}/release/lap-rune-bridge" \
             /tmp/lap-bench-lib/library.db /tmp/lap-bench-lib/thumbs dist-assets
           ls -lh dist-assets/LapRune-macOS-arm64-bridge.zip dist-assets/SHA256SUMS
+      - name: Bundle .app dry-run artifact
+        shell: bash
+        run: |
+          scripts/rune_bundle_app.sh \
+            "${CARGO_TARGET_DIR:-crates/lap-rune-bridge/target}/release/lap-rune-bridge" \
+            dist-bundle "${GITHUB_REF_NAME:-0.0.0-r0}"
+          ls -lh dist-bundle/LapRune-macOS-arm64-app.zip
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
@@ -51,9 +58,10 @@ jobs:
           path: |
             dist-assets/LapRune-macOS-arm64-bridge.zip
             dist-assets/SHA256SUMS
+            dist-bundle/LapRune-macOS-arm64-app.zip
       - name: Create draft GitHub Release with asset (manual publish only)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
-          gh release create "$TAG" dist-assets/LapRune-macOS-arm64-bridge.zip dist-assets/SHA256SUMS --draft --title "Lap Rune $TAG (bridge draft)" --notes "Draft Rune bridge asset for pipeline validation. Not a user release; Tauri/Vue remains the shipping shell until R6 parity sign-off. Owner publishes manually."
+          gh release create "$TAG" dist-assets/LapRune-macOS-arm64-bridge.zip dist-assets/SHA256SUMS dist-bundle/LapRune-macOS-arm64-app.zip --draft --title "Lap Rune $TAG (bridge draft)" --notes "Draft Rune bridge/app bundle assets for pipeline validation. Not a user release; Tauri/Vue remains the shipping shell until R6 parity sign-off. Owner publishes manually."
