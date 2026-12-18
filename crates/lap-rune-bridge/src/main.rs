@@ -114,6 +114,7 @@ struct Cli {
     album_admin: Option<String>,
     collection_admin: Option<String>,
     db_helper: Option<String>,
+    smart_helper: Option<String>,
     thumb_maint: Option<String>,
     import_files: Vec<PathBuf>,
     import_dest: Option<PathBuf>,
@@ -255,6 +256,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut album_admin: Option<String> = None;
     let mut collection_admin: Option<String> = None;
     let mut db_helper: Option<String> = None;
+    let mut smart_helper: Option<String> = None;
     let mut thumb_maint: Option<String> = None;
     let mut import_files: Vec<PathBuf> = Vec::new();
     let mut import_dest: Option<PathBuf> = None;
@@ -906,6 +908,9 @@ fn parse_args() -> Result<Cli, String> {
             "--db-helper" => {
                 if let Some(value) = args.get(i + 1) { db_helper = Some(value.clone()); i += 1; }
             }
+            "--smart-helper" => {
+                if let Some(value) = args.get(i + 1) { smart_helper = Some(value.clone()); i += 1; }
+            }
             "--index-album" => {
                 if let Some(value) = args.get(i + 1) {
                     index_album = value.parse().ok();
@@ -1092,6 +1097,7 @@ fn parse_args() -> Result<Cli, String> {
         album_admin,
         collection_admin,
         db_helper,
+        smart_helper,
         thumb_maint,
         import_files,
         import_dest,
@@ -5386,6 +5392,92 @@ fn main() {
     } else {
         "DbHelper: not requested".to_string()
     };
+    let smart_helper_line = if let Some(spec) = &cli.smart_helper {
+        let mut op = "";
+        let mut filter = lap_core::FileFilter::default();
+        let mut group_by = "rating";
+        let mut prefix = "";
+        let mut sort: Option<&str> = None;
+        let mut file_id: Option<i64> = None;
+        let mut limit: usize = 5;
+        let mut name_contains: Option<String> = None;
+        for (idx, token) in spec.split(',').enumerate() {
+            let (key, val) = token.split_once('=').unwrap_or(("op", token));
+            if idx == 0 && !token.contains('=') { op = token; continue; }
+            match key {
+                "op" => op = val,
+                "rating" => filter.min_rating = val.parse().ok(),
+                "favorite" => filter.favorites_only = val == "1" || val == "true",
+                "flag" => filter.culling_flag = val.parse().ok(),
+                "tag" => filter.tag = Some(val.to_string()),
+                "collection" => filter.collection_id = val.parse().ok(),
+                "album" => filter.album_id = val.parse().ok(),
+                "sort" => sort = Some(if val == "date" { "date" } else if val == "rating" { "rating" } else if val == "id" { "id" } else { "name" }),
+                "group" => group_by = val,
+                "prefix" => prefix = val,
+                "file" => file_id = val.parse().ok(),
+                "limit" => limit = val.parse().unwrap_or(5),
+                "name" => name_contains = Some(val.to_string()),
+                _ => {}
+            }
+        }
+        let mut q_filter = filter.clone();
+        q_filter.file_ids = q_filter.file_ids.take();
+        let selected = name_contains.as_ref().and_then(|name| {
+            if op == "grouped-position" { return None; }
+            lap_core::query_file_ids(&cli.db_path, Some(name.as_str()), 0, 50).ok().map(|ids| ids.into_iter().collect::<Vec<i64>>())
+        });
+        if let Some(ids) = selected {
+            q_filter.file_ids = Some(ids);
+        }
+        if name_contains.is_some() && q_filter.file_ids.is_none() {
+            format!("SmartHelper: op={op} count=0")
+        } else if op.is_empty() {
+            "SmartHelper unavailable: require op".to_string()
+        } else {
+            match op {
+                "count-sum" => match lap_core::smart_query_count_and_sum(&cli.db_path, &q_filter) {
+                    Ok((count, bytes)) => format!("SmartHelper: op=count-sum count={count} bytes={bytes}"),
+                    Err(e) => format!("SmartHelper unavailable: {e}"),
+                },
+                "files" => match lap_core::smart_query_records(&cli.db_path, &q_filter, sort.or(Some("name"))) {
+                    Ok(rows) => format!("SmartHelper: op=files count={} first_ids={:?}", rows.len(), rows.iter().take(limit).map(|r| r.id).collect::<Vec<_>>()),
+                    Err(e) => format!("SmartHelper unavailable: {e}"),
+                },
+                "ids" => match lap_core::smart_query_records(&cli.db_path, &q_filter, sort.or(Some("id"))) {
+                    Ok(rows) => format!("SmartHelper: op=ids count={} ids={:?}", rows.len(), rows.iter().take(limit).map(|r| r.id).collect::<Vec<_>>()),
+                    Err(e) => format!("SmartHelper unavailable: {e}"),
+                },
+                "position" => {
+                    let target = file_id.unwrap_or(0);
+                    match lap_core::smart_query_file_position(&cli.db_path, &q_filter, sort.or(Some("name")), target) {
+                        Ok(p) => format!("SmartHelper: op=position file={target} position={p:?}"),
+                        Err(e) => format!("SmartHelper unavailable: {e}"),
+                    }
+                }
+                "grouped" | "timeline" | "collection-grouped" => {
+                    let gb = if op == "timeline" { "date" } else { group_by };
+                    match lap_core::smart_grouped_query_rows(&cli.db_path, &q_filter, gb, prefix) {
+                        Ok(groups) => {
+                            let brief: Vec<String> = groups.iter().take(limit).map(|g| format!("{}:{}:{}", g.group, g.count, g.size)).collect();
+                            format!("SmartHelper: op={op} group_by={gb} groups={} first={brief:?}", groups.len())
+                        }
+                        Err(e) => format!("SmartHelper unavailable: {e}"),
+                    }
+                }
+                "grouped-position" => {
+                    let target = file_id.unwrap_or(0);
+                    match lap_core::smart_grouped_file_position(&cli.db_path, &q_filter, group_by, prefix, target) {
+                        Ok(p) => format!("SmartHelper: op=grouped-position file={target} group_by={group_by} position={p:?}"),
+                        Err(e) => format!("SmartHelper unavailable: {e}"),
+                    }
+                }
+                other => format!("SmartHelper unavailable: unknown op {other}"),
+            }
+        }
+    } else {
+        "SmartHelper: not requested".to_string()
+    };
     let collection_admin_line = if let Some(spec) = &cli.collection_admin {
         let parts: Vec<&str> = spec.splitn(3, ':').collect();
         match parts.as_slice() {
@@ -5759,7 +5851,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{video_prepare_line}\n{video_extra_line}\n{diagnostics_line}\n{access_line}\n{native_line}\n{thumb_maint_line}\n{db_helper_line}\n{collection_admin_line}\n{query_ext_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{video_prepare_line}\n{video_extra_line}\n{diagnostics_line}\n{access_line}\n{native_line}\n{thumb_maint_line}\n{db_helper_line}\n{smart_helper_line}\n{collection_admin_line}\n{query_ext_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(

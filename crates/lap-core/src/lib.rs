@@ -3684,6 +3684,125 @@ pub fn collection_selection_counts(db_path: &std::path::Path, file_ids: &[i64]) 
     Ok(out)
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GroupedQueryRow {
+    pub group: String,
+    pub count: u64,
+    pub size: i64,
+    pub ids: Vec<i64>,
+}
+
+fn query_smart_records(
+    db_path: &std::path::Path,
+    filter: &FileFilter,
+    sort: Option<&str>,
+) -> Result<Vec<FileRecord>, String> {
+    let query = FilesQuery {
+        offset: 0,
+        limit: -1,
+        name_contains: None,
+        filter: filter.clone(),
+        sort: sort.map(str::to_string),
+    };
+    SqliteFileQuery::new(db_path).query_files(&query)
+}
+
+fn sizes_for_ids(db_path: &std::path::Path, ids: &[i64]) -> Result<i64, String> {
+    if ids.is_empty() { return Ok(0); }
+    let conn = read_only_conn(db_path)?;
+    let mut total = 0i64;
+    for chunk in ids.chunks(500) {
+        let ph = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT COALESCE(SUM(size),0) FROM afiles WHERE id IN ({ph})");
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let sum: i64 = stmt.query_row(rusqlite::params_from_iter(chunk.iter()), |r| r.get(0)).map_err(|e| e.to_string())?;
+        total += sum.max(0);
+    }
+    Ok(total)
+}
+
+fn grouped_key(r: &FileRecord, prefix: &str, group_by: &str) -> String {
+    match group_by {
+        "rating" => r.rating.unwrap_or(0).to_string(),
+        "date" => r.taken_date.map(date_string_from_unix).unwrap_or_else(|| "unlabeled".to_string()),
+        "month" => r.taken_date.map(|s| date_string_from_unix(s)[..7].to_string()).unwrap_or_else(|| "unlabeled".to_string()),
+        "year" => r.taken_date.map(|s| date_string_from_unix(s)[..4].to_string()).unwrap_or_else(|| "unlabeled".to_string()),
+        "folder" => format!("{prefix}{}", r.folder_id),
+        "album" => r.album_id.map(|v| v.to_string()).unwrap_or_else(|| "none".to_string()),
+        "file_type" => r.file_type.map(|v| v.to_string()).unwrap_or_else(|| "none".to_string()),
+        _ => "all".to_string(),
+    }
+}
+
+fn grouped_rows_from_records(
+    db_path: &std::path::Path,
+    records: &[FileRecord],
+    prefix: &str,
+    group_by: &str,
+) -> Result<Vec<GroupedQueryRow>, String> {
+    let mut buckets: std::collections::BTreeMap<String, Vec<i64>> = std::collections::BTreeMap::new();
+    for r in records {
+        buckets.entry(grouped_key(r, prefix, group_by)).or_default().push(r.id);
+    }
+    let mut out = Vec::with_capacity(buckets.len());
+    for (group, ids) in buckets {
+        let size = sizes_for_ids(db_path, &ids)?;
+        out.push(GroupedQueryRow { group, count: ids.len() as u64, size, ids });
+    }
+    Ok(out)
+}
+
+pub fn smart_query_records(
+    db_path: &std::path::Path,
+    filter: &FileFilter,
+    sort: Option<&str>,
+) -> Result<Vec<FileRecord>, String> {
+    query_smart_records(db_path, filter, sort)
+}
+
+pub fn smart_query_count_and_sum(db_path: &std::path::Path, filter: &FileFilter) -> Result<(u64, i64), String> {
+    let records = query_smart_records(db_path, filter, None)?;
+    let ids: Vec<i64> = records.iter().map(|r| r.id).collect();
+    let size = sizes_for_ids(db_path, &ids)?;
+    Ok((records.len() as u64, size))
+}
+
+pub fn smart_query_file_position(
+    db_path: &std::path::Path,
+    filter: &FileFilter,
+    sort: Option<&str>,
+    file_id: i64,
+) -> Result<Option<(u64, u64)>, String> {
+    let records = query_smart_records(db_path, filter, sort)?;
+    let pos = records.iter().position(|r| r.id == file_id);
+    Ok(pos.map(|i| (i as u64, records.len() as u64)))
+}
+
+pub fn smart_grouped_query_rows(
+    db_path: &std::path::Path,
+    filter: &FileFilter,
+    group_by: &str,
+    prefix: &str,
+) -> Result<Vec<GroupedQueryRow>, String> {
+    let records = query_smart_records(db_path, filter, None)?;
+    grouped_rows_from_records(db_path, &records, prefix, group_by)
+}
+
+pub fn smart_grouped_file_position(
+    db_path: &std::path::Path,
+    filter: &FileFilter,
+    group_by: &str,
+    prefix: &str,
+    file_id: i64,
+) -> Result<Option<(u64, u64)>, String> {
+    let records = query_smart_records(db_path, filter, None)?;
+    let groups = grouped_rows_from_records(db_path, &records, prefix, group_by)?;
+    let mut flat = Vec::new();
+    for g in &groups { flat.extend_from_slice(&g.ids); }
+    let pos = flat.iter().position(|id| *id == file_id);
+    Ok(pos.map(|i| (i as u64, flat.len() as u64)))
+}
+
 /// Sidebar snapshot for switching the active library at runtime:
 /// album lines and supplemental filter lists rebuilt from a newly selected DB.
 pub fn sqlite_sidebar_snapshot(db_path: &std::path::Path) -> (String, Vec<Option<Vec<i64>>>) {

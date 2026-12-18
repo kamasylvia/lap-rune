@@ -52,6 +52,14 @@ COVERED = {
     "add_files_to_collection": "collection_add_files id=1 [1,2,999999] changed=2 missing skipped; count files=2 bytes=154128384",
     "remove_files_from_collection": "collection_remove_files id=1 [2] changed=1; count files=1 bytes=77193216",
     "get_collection_file_ids": "collection_file_ids id=1 [1,2], after remove [1]",
+    "get_smart_query_count_and_sum": "SmartHelper count-sum fixture: rating>=5 count=29 bytes=1094769109; collection=1 count=2 bytes=154128384 (full Lap SmartRule DSL not implemented; FileFilter subset)",
+    "get_smart_query_files": "SmartHelper files fixture rating=5 sort=rating count=29 first_ids=[6244,6245,6246]; collection=1 sort=id count=2 ids=[1,2]",
+    "get_smart_query_file_ids": "SmartHelper ids fixture same filtered query sorted id (collection=1 count=2 ids=[1,2])",
+    "get_smart_query_file_position": "SmartHelper position file=1 sort=name -> Some((6975,15678)) on official copy",
+    "get_smart_query_time_line": "SmartHelper timeline -> groups=48 date buckets (query_smart_records + grouped date/size)",
+    "get_smart_grouped_query_rows": "SmartHelper grouped group=rating -> groups=6 on 15678 files; collection=1 group=folder -> groups=1 count2",
+    "get_collection_grouped_query_rows": "SmartHelper grouped collection=1 group=folder prefix=folder- -> groups=1; files count=2; grouped-position file1 -> (0,2)",
+    "get_grouped_file_position": "SmartHelper grouped-position file=1 group=rating -> Some((15502,15678)) flattened groups; collection=1 group=folder -> (0,2)",
     "get_collection_counts": "collection_counts DB helper fixture: collection1 Demo count linked id1,2 -> rows=[(1, 'Demo', 2)]",
     "get_collection_selection_counts": "collection_selection_counts helper ids[1,2] -> rows=[(1, 2)]",
     "get_file_collections": "file_collections helper file1 -> rows=[(1, 'Demo')]",
@@ -186,7 +194,7 @@ DROP_REASON = {
 }
 # Some COVERED entries are only partial; list explicit caveats in the output row.
 PARTIAL_NOTES = {
-    "get_query_count_and_sum": "basic count/size covered; smart/collection/sum filters missing",
+    "get_query_count_and_sum": "basic count/size covered; smart count/sum helper added for FileFilter subset; full SmartRule DSL remains missing",
     "get_grouped_query_rows": "basic group counts only; grouped rows/positions missing",
     "get_collection_files": "sidebar filter covered; grouped/smart query APIs not",
     "get_all_tags": "list/counts/subtree/move/name/batch-delete covered; tag selection counts helper fixture rows tag12 count2; collection counts covered separately",
