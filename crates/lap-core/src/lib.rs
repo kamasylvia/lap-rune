@@ -356,6 +356,26 @@ impl AdvancedStatusBackend for SqliteAdvancedStatus {
     }
 }
 
+/// Resolve a cached thumbnail path using Lap's layout:
+/// `<cache_root>/<library_id>/<album_id>/<thumb_key[0..2]>/<thumb_key>.<ext>`.
+/// Pure path logic (no I/O); validates the key length first.
+pub fn thumb_cache_path(
+    cache_root: &std::path::Path,
+    library_id: &str,
+    album_id: i64,
+    thumb_key: &str,
+    extension: &str,
+) -> Result<PathBuf, String> {
+    if thumb_key.len() < 2 {
+        return Err("Invalid thumbnail cache key".to_string());
+    }
+    Ok(cache_root
+        .join(library_id)
+        .join(album_id.to_string())
+        .join(&thumb_key[0..2])
+        .join(format!("{}.{}", thumb_key, extension)))
+}
+
 /// Media inspection result for R3 viewer/video proofs (format sniff only).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -750,6 +770,19 @@ mod tests {
                 ..EditPlan::default()
             })
             .is_err());
+        let thumb_path = thumb_cache_path(
+            std::path::Path::new("/cache"),
+            "default",
+            3,
+            " abcdef",
+            "jpg",
+        )
+        .unwrap();
+        assert_eq!(
+            thumb_path.to_string_lossy(),
+            "/cache/default/3/ a/ abcdef.jpg"
+        );
+        assert!(thumb_cache_path(std::path::Path::new("/cache"), "default", 3, "x", "jpg").is_err());
         let status = SqliteAdvancedStatus::new(&db_path).advanced_status().unwrap();
         assert_eq!(status.face_file_count, 0);
         assert_eq!(status.person_count, 0);
