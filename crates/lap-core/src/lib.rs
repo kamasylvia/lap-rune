@@ -2065,6 +2065,85 @@ where
     })
 }
 
+pub fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(embedding.len() * 4);
+    for value in embedding {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+pub fn embedding_from_blob(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na * nb)
+    }
+}
+
+/// Store a CLIP image embedding in `afiles.embeds` as little-endian f32 bytes
+/// (matches Lap `update_embedding`).
+pub fn store_file_embedding(
+    db_path: &std::path::Path,
+    file_id: i64,
+    embedding: &[f32],
+) -> Result<usize, String> {
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    conn.execute(
+        "UPDATE afiles SET embeds = ?1 WHERE id = ?2",
+        rusqlite::params![embedding_to_blob(embedding), file_id],
+    )
+    .map_err(|e| format!("store embedding {file_id}: {e}"))
+}
+
+/// Nearest existing embeddings by cosine similarity (descending).
+pub fn nearest_embeddings(
+    db_path: &std::path::Path,
+    query: &[f32],
+    limit: usize,
+) -> Result<Vec<(i64, f32)>, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open read-only {}: {}", db_path.display(), e))?;
+    let mut stmt = conn
+        .prepare("SELECT id, embeds FROM afiles WHERE embeds IS NOT NULL")
+        .map_err(|e| format!("prepare nearest: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            let blob: Vec<u8> = row.get(1)?;
+            Ok((id, blob))
+        })
+        .map_err(|e| format!("query nearest: {e}"))?;
+    let mut scores = Vec::new();
+    for row in rows {
+        let (id, blob) = row.map_err(|e| format!("row: {e}"))?;
+        let embed = embedding_from_blob(&blob);
+        scores.push((id, cosine_similarity(query, &embed)));
+    }
+    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scores.truncate(limit);
+    Ok(scores)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DedupScanOutcome {
     pub groups: usize,
@@ -3410,6 +3489,21 @@ mod tests {
         assert!(!scan.cancelled);
         let cancelled = scan_duplicates(&dup_db, || true).unwrap();
         assert!(cancelled.cancelled);
+        let embed_db = dir.join("embeds.db");
+        {
+            let conn = rusqlite::Connection::open(&embed_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE afiles(id INTEGER PRIMARY KEY, embeds BLOB); \
+                 INSERT INTO afiles(id) VALUES(1),(2);",
+            )
+            .unwrap();
+        }
+        assert_eq!(store_file_embedding(&embed_db, 1, &[1.0, 0.0]).unwrap(), 1);
+        assert_eq!(store_file_embedding(&embed_db, 2, &[0.0, 1.0]).unwrap(), 1);
+        assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);
+        let near = nearest_embeddings(&embed_db, &[0.9, 0.1], 2).unwrap();
+        assert_eq!(near[0].0, 1);
+        assert!(near[0].1 > near[1].1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

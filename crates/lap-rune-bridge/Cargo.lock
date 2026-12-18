@@ -3047,9 +3047,13 @@ dependencies = [
 name = "lap-rune-bridge"
 version = "0.1.0"
 dependencies = [
+ "image",
  "lap-core",
  "lap-rune",
+ "ndarray",
+ "ort",
  "rune",
+ "tokenizers",
 ]
 
 [[package]]

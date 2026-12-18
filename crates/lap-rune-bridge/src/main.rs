@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+mod ai;
+
 use std::cell::{Cell, RefCell};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -98,6 +100,10 @@ struct Cli {
     freeform_background: String,
     freeform_border_color: String,
     freeform_items: Vec<String>,
+    ai_embed: Option<String>,
+    ai_nearest: Option<PathBuf>,
+    ai_model: Option<PathBuf>,
+    ai_limit: usize,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -167,6 +173,10 @@ fn parse_args() -> Result<Cli, String> {
     let mut freeform_background = "black".to_string();
     let mut freeform_border_color = "white".to_string();
     let mut freeform_items: Vec<String> = Vec::new();
+    let mut ai_embed: Option<String> = None;
+    let mut ai_nearest: Option<PathBuf> = None;
+    let mut ai_model: Option<PathBuf> = None;
+    let mut ai_limit: usize = 5;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -235,6 +245,30 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--import-move" => {
                 import_move = true;
+            }
+            "--ai-embed" => {
+                if let Some(value) = args.get(i + 1) {
+                    ai_embed = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--ai-nearest" => {
+                if let Some(value) = args.get(i + 1) {
+                    ai_nearest = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--ai-model" => {
+                if let Some(value) = args.get(i + 1) {
+                    ai_model = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--ai-limit" => {
+                if let Some(value) = args.get(i + 1) {
+                    ai_limit = value.parse().unwrap_or(5);
+                    i += 1;
+                }
             }
             "--freeform-montage-output" => {
                 if let Some(value) = args.get(i + 1) {
@@ -613,6 +647,10 @@ fn parse_args() -> Result<Cli, String> {
         freeform_background,
         freeform_border_color,
         freeform_items,
+        ai_embed,
+        ai_nearest,
+        ai_model,
+        ai_limit,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -1067,6 +1105,78 @@ fn main() {
         }
     };
 
+    if cli.ai_embed.is_some() || cli.ai_nearest.is_some() {
+        let model = cli
+            .ai_model
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/vision_model.onnx"));
+        if let Some(spec) = &cli.ai_embed {
+            match spec.split_once(':') {
+                Some((id, path)) => match id.trim().parse::<i64>() {
+                    Ok(id) => match ai::embed_image_clip(&model, Path::new(path)) {
+                        Ok(embedding) => {
+                            let norm = embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
+                            match lap_core::store_file_embedding(&cli.db_path, id, &embedding) {
+                                Ok(updated) => {
+                                    let first: Vec<String> = embedding
+                                        .iter()
+                                        .take(4)
+                                        .map(|v| format!("{v:.4}"))
+                                        .collect();
+                                    println!(
+                                        "AiEmbed: file={id} updated={updated} dims={} norm={norm:.4} first4=[{}]",
+                                        embedding.len(),
+                                        first.join(",")
+                                    );
+                                }
+                                Err(error) => {
+                                    eprintln!("ai embed unavailable: {error}");
+                                    std::process::exit(2);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("ai embed unavailable: {error}");
+                            std::process::exit(2);
+                        }
+                    },
+                    Err(_) => {
+                        eprintln!("ai embed unavailable: bad file id");
+                        std::process::exit(2);
+                    }
+                },
+                None => {
+                    eprintln!("ai embed unavailable: expected <file_id>:<image_path>");
+                    std::process::exit(2);
+                }
+            }
+        } else if let Some(query_path) = &cli.ai_nearest {
+            match ai::embed_image_clip(&model, query_path) {
+                Ok(embedding) => match lap_core::nearest_embeddings(
+                    &cli.db_path,
+                    &embedding,
+                    cli.ai_limit,
+                ) {
+                    Ok(scores) => {
+                        let items: Vec<String> = scores
+                            .iter()
+                            .map(|(id, score)| format!("{id}:{score:.4}"))
+                            .collect();
+                        println!("AiNearest: {}", items.join(" "));
+                    }
+                    Err(error) => {
+                        eprintln!("ai nearest unavailable: {error}");
+                        std::process::exit(2);
+                    }
+                },
+                Err(error) => {
+                    eprintln!("ai nearest unavailable: {error}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        return;
+    }
     if let Some(output) = &cli.freeform_output {
         if output.exists() {
             eprintln!("freeform montage unavailable: destination exists: {}", output.display());
