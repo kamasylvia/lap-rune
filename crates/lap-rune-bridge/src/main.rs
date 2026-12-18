@@ -23,7 +23,8 @@ use std::time::Duration;
 use lap_core::{
     AdvancedStatusBackend, AlbumQueryBackend, BasicEditor, EditPlan, EditPlanBackend,
     FileInfoBackend, FileQueryBackend, FileRecord, FilesQuery, FileOpsBackend, FolderQueryBackend,
-    FormatSniffer, FsFileOps, MediaProbeBackend, MotionPhotoReader, ReleaseManifestBackend,
+    FormatSniffer, FsFileOps, MediaProbeBackend, MotionPhotoBackend, MotionPhotoReader,
+    ReleaseManifestBackend,
     CollectionQueryBackend, SqliteAdvancedStatus, SqliteAlbumQuery, SqliteCollectionQuery,
     SqliteTagQuery, TagQueryBackend,
     CalendarQueryBackend, PersonQueryBackend, SqliteCalendarQuery, SqliteFileInfo,
@@ -340,6 +341,7 @@ struct AppState {
     video: Option<Player>,
     video_poster: Option<Image>,
     playback: RefCell<lap_core::PlaybackState>,
+    live_pairs: Rc<Vec<(i64, i64)>>,
     map_images: Rc<Vec<Image>>,
     map_vp: RefCell<Option<lap_core::MapViewport>>,
     map_markers: Rc<Vec<(f64, f64)>>,
@@ -472,6 +474,17 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             strip = strip.child(preview);
         }
         column = column.child(strip);
+    }
+    if !s.live_pairs.is_empty() {
+        let mut live_row = row().gap(4.0);
+        for (image_id, video_id) in s.live_pairs.iter() {
+            live_row = live_row.child(
+                rune::el()
+                    .role("live-pair")
+                    .child(text(format!("L{image_id}->{video_id}"))),
+            );
+        }
+        column = column.child(live_row);
     }
     {
         let playback = s.playback.borrow();
@@ -825,6 +838,16 @@ fn main() {
         }
         Err(error) => format!("Motion unavailable: {error}"),
     };
+    let motion_info_line = match std::fs::read(&cli.thumb_path) {
+        Ok(bytes) => {
+            let info = MotionPhotoReader.motion_info(&bytes);
+            format!(
+                "MotionInfo: has_motion={} offset={} len={}",
+                info.has_motion, info.video_offset, info.video_len
+            )
+        }
+        Err(error) => format!("MotionInfo unavailable: {error}"),
+    };
     let mut clip_duration_ms: u64 = 1000;
     let playback_line = {
         let clip = PathBuf::from("/tmp/lap-motion-clip.mp4");
@@ -876,20 +899,23 @@ fn main() {
             }
         }
     };
-    let live_line =
+    let (live_pairs, live_line) =
         match lap_core::LivePhotoBackend::live_photo_pairs(&lap_core::SqliteLivePhotoQuery::new(
             &cli.db_path,
         )) {
-            Ok(pairs) => match pairs.first() {
-                Some(pair) => format!(
-                    "LivePair: {} paired (first image {} -> video {})",
-                    pairs.len(),
-                    pair.image_id,
-                    pair.video_id
-                ),
-                None => "LivePair: 0 paired".to_string(),
-            },
-            Err(error) => format!("LivePair unavailable: {error}"),
+            Ok(pairs) => {
+                let line = match pairs.first() {
+                    Some(pair) => format!(
+                        "LivePair: {} paired (first image {} -> video {})",
+                        pairs.len(),
+                        pair.image_id,
+                        pair.video_id
+                    ),
+                    None => "LivePair: 0 paired".to_string(),
+                };
+                (pairs, line)
+            }
+            Err(error) => (Vec::new(), format!("LivePair unavailable: {error}")),
         };
     let map_template = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
     let map_line = match (cli.map_lat, cli.map_lon) {
@@ -1107,7 +1133,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{playback_line}\n{live_line}\n{map_line}\n{rename_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{rename_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
@@ -1206,6 +1232,12 @@ fn main() {
     }
     let state_video_poster = video_poster.clone();
     let state_map_markers: Rc<Vec<(f64, f64)>> = Rc::new(cli.markers.clone());
+    let state_live_pairs: Rc<Vec<(i64, i64)>> = Rc::new(
+        live_pairs
+            .iter()
+            .map(|pair| (pair.image_id, pair.video_id))
+            .collect(),
+    );
     let script_mode = cli
         .passthrough
         .iter()
@@ -1252,6 +1284,7 @@ fn main() {
             video: state_video.clone(),
             video_poster: state_video_poster.clone(),
             playback: RefCell::new(lap_core::PlaybackState::new(clip_duration_ms)),
+            live_pairs: state_live_pairs.clone(),
             map_images: state_map_images.clone(),
             map_vp: RefCell::new(map_viewport.clone()),
             map_markers: state_map_markers.clone(),
