@@ -341,6 +341,7 @@ pub struct AdvancedStatus {
     pub person_count: i64,
     pub duplicate_group_count: i64,
     pub duplicate_file_count: i64,
+    pub similar_group_count: i64,
 }
 
 /// Advanced-backend status read (face/dedup/similar seam proof).
@@ -427,11 +428,20 @@ impl AdvancedStatusBackend for SqliteAdvancedStatus {
                 |row| row.get(0),
             )
             .unwrap_or(0);
+        let similar_group_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT similarity_group_id FROM afiles \
+                 WHERE similarity_group_id IS NOT NULL GROUP BY similarity_group_id HAVING COUNT(*)>1)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
         Ok(AdvancedStatus {
             face_file_count,
             person_count,
             duplicate_group_count,
             duplicate_file_count,
+            similar_group_count,
         })
     }
 }
@@ -1141,6 +1151,7 @@ mod tests {
         assert_eq!(status.person_count, 0);
         assert_eq!(status.duplicate_group_count, 1);
         assert_eq!(status.duplicate_file_count, 2);
+        assert_eq!(status.similar_group_count, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

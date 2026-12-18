@@ -335,11 +335,12 @@ fn main() {
     };
     let advanced_line = match SqliteAdvancedStatus::new(&cli.db_path).advanced_status() {
         Ok(status) => format!(
-            "Advanced: faces in {} file(s), {} person(s), duplicates {} group(s)/{} file(s)",
+            "Advanced: faces in {} file(s), {} person(s), duplicates {} group(s)/{} file(s), similar {} group(s)",
             status.face_file_count,
             status.person_count,
             status.duplicate_group_count,
-            status.duplicate_file_count
+            status.duplicate_file_count,
+            status.similar_group_count
         ),
         Err(error) => format!("Advanced unavailable: {error}"),
     };
