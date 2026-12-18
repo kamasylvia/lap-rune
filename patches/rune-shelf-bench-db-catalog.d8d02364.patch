@@ -1,0 +1,222 @@
+diff --git a/examples/shelf-bench/Cargo.toml b/examples/shelf-bench/Cargo.toml
+index 4c61b92..b181297 100644
+--- a/examples/shelf-bench/Cargo.toml
++++ b/examples/shelf-bench/Cargo.toml
+@@ -6,6 +6,7 @@ license.workspace = true
+ 
+ [dependencies]
+ procwatch = { workspace = true }
++rusqlite = { version = "0.32", features = ["bundled"] }
+ # Lean desktop feature set: native Metal on macOS (without wgpu/naga/media/codecs),
+ # DX12 on Windows, and Vulkan + Wayland/X11 on Linux.
+ rune = { workspace = true, default-features = false, features = ["accessibility", "embedded-fonts", "layer-effects", "metal-backend", "text-edit", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "x11"] }
+diff --git a/examples/shelf-bench/src/layout.rs b/examples/shelf-bench/src/layout.rs
+index 0409b34..7615102 100644
+--- a/examples/shelf-bench/src/layout.rs
++++ b/examples/shelf-bench/src/layout.rs
+@@ -90,7 +90,14 @@ pub struct PrewarmedShelf {
+ 
+ impl PrewarmedShelf {
+     pub fn build(mode: LayoutMode) -> Self {
+-        let catalog = Catalog::build();
++        Self::build_with_db(mode, None).expect("procedural catalog build cannot fail")
++    }
++
++    pub fn build_with_db(mode: LayoutMode, db: Option<&str>) -> Result<Self, String> {
++        let catalog = match db {
++            Some(path) => Catalog::build_from_db(path)?,
++            None => Catalog::build(),
++        };
+         let visible: Vec<usize> = (0..catalog.items.len()).collect();
+         let mut masonry = MasonryPlan::empty();
+         if mode == LayoutMode::Masonry {
+@@ -106,11 +113,11 @@ impl PrewarmedShelf {
+             SHELF_FRAME0_PREWARM_OVERSCAN_VP,
+         );
+         catalog.prewarm_tiles(initial_tiles);
+-        Self {
++        Ok(Self {
+             catalog,
+             visible,
+             masonry,
+-        }
++        })
+     }
+ }
+ 
+diff --git a/examples/shelf-bench/src/main.rs b/examples/shelf-bench/src/main.rs
+index 9ade2d5..1de7f7b 100644
+--- a/examples/shelf-bench/src/main.rs
++++ b/examples/shelf-bench/src/main.rs
+@@ -29,7 +29,7 @@ use crate::probes::{
+     SHELF_SCROLL_KEY, ScrollStep, emit_json_line, first_pixels_elapsed, first_pixels_json,
+     idle_ram_json, parse_args,
+ };
+-use crate::tiles::{Catalog, ITEM_COUNT, TAG_KEYS, TAGS, format_prefixed_usize};
++use crate::tiles::{Catalog, TAG_KEYS, TAGS, format_prefixed_usize};
+ 
+ #[global_allocator]
+ static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
+@@ -417,10 +417,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+ }
+ 
+ fn header_bar(s: &AppState, p: Palette) -> El {
+-    let count: Cow<'static, str> = if s.visible.len() == ITEM_COUNT {
+-        Cow::Borrowed("7300 items")
++    let count: Cow<'static, str> = if s.visible.len() == s.catalog.items.len() {
++        Cow::Owned(format!("{} items", s.catalog.items.len()))
+     } else {
+-        Cow::Owned(format!("{} / {ITEM_COUNT}", s.visible.len()))
++        Cow::Owned(format!("{} / {}", s.visible.len(), s.catalog.items.len()))
+     };
+     let brand = row()
+         .gap(10.0)
+@@ -754,9 +754,15 @@ fn main() {
+     }
+     let handle = app.handle();
+     let (mode, probe) = (cfg.mode, cfg.probe);
++    let db_path = cfg.db.clone();
+     let state_exit = Rc::clone(&exit_code);
+     app.init_send(
+-        move || PrewarmedShelf::build(mode),
++        move || {
++            PrewarmedShelf::build_with_db(mode, db_path.as_deref()).unwrap_or_else(|e| {
++                eprintln!("shelf-bench: {e}");
++                std::process::exit(2);
++            })
++        },
+         move |PrewarmedShelf {
+                   catalog,
+                   visible,
+diff --git a/examples/shelf-bench/src/probes.rs b/examples/shelf-bench/src/probes.rs
+index 5869b3e..a51cf33 100644
+--- a/examples/shelf-bench/src/probes.rs
++++ b/examples/shelf-bench/src/probes.rs
+@@ -53,16 +53,18 @@ impl ProbeKind {
+ pub struct CliConfig {
+     pub mode: LayoutMode,
+     pub probe: ProbeKind,
++    pub db: Option<String>,
+     pub passthrough: Vec<String>,
+ }
+ 
+ /// Parses plain `std::env::args().skip(1)` flags without external CLI crates.
+ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliConfig, String> {
+     let raw: Vec<String> = args.into_iter().collect();
+-    let (mut mode, mut probe, mut passthrough, mut i) = (
++    let (mut mode, mut probe, mut passthrough, mut db, mut i) = (
+         LayoutMode::Masonry,
+         ProbeKind::Interactive,
+         Vec::new(),
++        None::<String>,
+         0usize,
+     );
+ 
+@@ -93,6 +95,14 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliConfig, S
+                 _ => DEFAULT_IDLE_RAM_SECS,
+             };
+             probe = ProbeKind::IdleRam { secs };
++        } else if let Some(val) = arg.strip_prefix("--db=") {
++            db = Some(val.to_owned());
++        } else if arg == "--db" {
++            let val = raw
++                .get(i + 1)
++                .ok_or_else(|| "--db requires a fixture database path".to_owned())?;
++            db = Some(val.clone());
++            i += 1;
+         } else if arg == "--scroll-bench" {
+             probe = ProbeKind::ScrollBench;
+         } else if arg == "--static-repaint" {
+@@ -106,6 +116,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliConfig, S
+     Ok(CliConfig {
+         mode,
+         probe,
++        db,
+         passthrough,
+     })
+ }
+diff --git a/examples/shelf-bench/src/tiles.rs b/examples/shelf-bench/src/tiles.rs
+index 1b7a367..e366646 100644
+--- a/examples/shelf-bench/src/tiles.rs
++++ b/examples/shelf-bench/src/tiles.rs
+@@ -308,6 +308,80 @@ impl Catalog {
+         }
+     }
+ 
++    /// Builds the catalog from a Lap-style fixture DB (`afiles(id,width,height)`):
++    /// row order/count and aspect ratios come from the DB; artwork tiles remain
++    /// the procedural pool (shelf-bench has no image-file decode path).
++    pub fn build_from_db(path: &str) -> Result<Self, String> {
++        let conn = rusqlite::Connection::open_with_flags(
++            path,
++            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
++        )
++        .map_err(|e| format!("open fixture db {path}: {e}"))?;
++        let mut stmt = conn
++            .prepare("SELECT id, width, height FROM afiles ORDER BY id ASC")
++            .map_err(|e| format!("prepare fixture query: {e}"))?;
++        let rows = stmt
++            .query_map([], |row| {
++                Ok((
++                    row.get::<_, i64>(0)?,
++                    row.get::<_, Option<i64>>(1)?,
++                    row.get::<_, Option<i64>>(2)?,
++                ))
++            })
++            .map_err(|e| format!("run fixture query: {e}"))?;
++        let mut aspects: Vec<f32> = Vec::new();
++        for row in rows {
++            let (_, w, h) = row.map_err(|e| format!("read fixture row: {e}"))?;
++            let aspect = match (w, h) {
++                (Some(w), Some(h)) if w > 0 && h > 0 => w as f32 / h as f32,
++                _ => 1.0,
++            };
++            aspects.push(aspect);
++        }
++        drop(stmt);
++        drop(conn);
++        if aspects.is_empty() {
++            return Err(format!("fixture db {path} has no afiles rows"));
++        }
++        let tiles: Box<[OnceCell<Pixels>]> =
++            (0..TILE_POOL_SIZE).map(|_| OnceCell::new()).collect();
++        let mut items = Vec::with_capacity(aspects.len());
++        let mut state = 0x5EED_7300_A1B2_C3D4_u64;
++        for (id, aspect_ratio) in aspects.into_iter().enumerate() {
++            state = splitmix64(state);
++            let h1 = state as usize;
++            let h2 = (state >> 21) as usize;
++            let h3 = (state >> 42) as usize;
++            let bucket = h1 % ASPECT_BUCKETS.len();
++            let variant = h2 % (TILE_POOL_SIZE / ASPECT_BUCKETS.len());
++            let tile_index = variant * ASPECT_BUCKETS.len() + bucket;
++            let tag_index = (h3 % TAGS.len()) as u8;
++            let adj_index = ((id + h1) % ADJECTIVES.len()) as u8;
++            let noun_index = ((id / ADJECTIVES.len() + h2) % NOUNS.len()) as u8;
++            let subtitle = SUBTITLES[(h1 + h3) % SUBTITLES.len()];
++            let palette_seed = (state ^ (state >> 32)) as u32;
++            let hue = ((palette_seed % 360) as f32) * 0.85 + 20.0;
++            items.push(CatalogItem {
++                id,
++                adj_index,
++                noun_index,
++                subtitle,
++                tag: TAGS[usize::from(tag_index)],
++                tag_index,
++                aspect_ratio,
++                palette_seed,
++                tile_index,
++                accent: oklch(0.72, 0.13, hue % 360.0),
++            });
++        }
++        Ok(Self {
++            items,
++            tiles,
++            uniform_keys: OnceCell::new(),
++            masonry_keys: OnceCell::new(),
++        })
++    }
++
+     /// Lazily generates and caches the GPU-only `Pixels` handle for `index` on first draw.
+     #[inline]
+     pub fn tile(&self, index: usize) -> &Pixels {

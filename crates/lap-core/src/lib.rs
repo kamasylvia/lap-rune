@@ -617,19 +617,28 @@ where
 
 /// Inverse slippy projection: tile `(x, y)` at `zoom` -> NW-corner lat/lng.
 pub fn tile_to_latlon(x: u32, y: u32, zoom: u32) -> (f64, f64) {
+    tile_frac_to_latlon(x as f64, y as f64, zoom)
+}
+
+fn tile_frac_to_latlon(x: f64, y: f64, zoom: u32) -> (f64, f64) {
     let n = (1u32 << zoom) as f64;
-    let lng = x as f64 / n * 360.0 - 180.0;
-    let lat = (std::f64::consts::PI * (1.0 - 2.0 * y as f64 / n)).sinh().atan().to_degrees();
+    let lng = x / n * 360.0 - 180.0;
+    let lat = (std::f64::consts::PI * (1.0 - 2.0 * y / n))
+        .sinh()
+        .atan()
+        .to_degrees();
     (lat, lng)
 }
 
 /// Pan a map center by whole tiles (clamped to the valid tile range).
+/// Returns the center of the target tile so repeated pans are reversible
+/// and `latlon_to_tile` round-trips exactly.
 pub fn pan_center(lat: f64, lng: f64, zoom: u32, dx: i32, dy: i32) -> (f64, f64) {
     let (cx, cy) = latlon_to_tile(lat, lng, zoom);
     let max = (1i64 << zoom.min(31)) - 1;
     let x = (cx as i64 + dx as i64).clamp(0, max) as u32;
     let y = (cy as i64 + dy as i64).clamp(0, max) as u32;
-    tile_to_latlon(x, y, zoom)
+    tile_frac_to_latlon(x as f64 + 0.5, y as f64 + 0.5, zoom)
 }
 
 /// Tiles in a `cols`x`rows` viewport centered on a lat/lng (row-major,
@@ -1922,7 +1931,9 @@ mod tests {
         viewport_state.pan_by_tiles(0, 0);
         assert_eq!(viewport_state.center_tile(), (2074, 1409));
         viewport_state.pan_by_tiles(1, 0);
-        assert_eq!(viewport_state.center_tile().0, 2075);
+        assert_eq!(viewport_state.center_tile(), (2075, 1409));
+        viewport_state.pan_by_tiles(-1, 0);
+        assert_eq!(viewport_state.center_tile(), (2074, 1409));
         viewport_state.zoom_in();
         assert_eq!(viewport_state.zoom, 13);
         assert!(viewport_state.tiles(3, 3).unwrap().len() == 9);

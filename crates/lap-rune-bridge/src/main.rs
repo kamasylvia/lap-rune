@@ -164,6 +164,15 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--keys" => {
+                if let Some(value) = args.get(i + 1) {
+                    events = value
+                        .split(',')
+                        .map(normalize_map_key)
+                        .collect();
+                    i += 1;
+                }
+            }
             "--map-zoom" => {
                 if let Some(value) = args.get(i + 1) {
                     map_zoom = value.parse().unwrap_or(12);
@@ -222,6 +231,20 @@ fn parse_args() -> Result<Cli, String> {
 
 /// Apply synthetic headless input events to a map viewport (R3 seam):
 /// right/left/up/down pan one tile; zoomin/zoomout step zoom (clamped).
+fn normalize_map_key(key: &str) -> String {
+    match key.trim() {
+        "ArrowRight" | "Right" | "right" => "right".to_string(),
+        "ArrowLeft" | "Left" | "left" => "left".to_string(),
+        "ArrowUp" | "Up" | "up" => "up".to_string(),
+        "ArrowDown" | "Down" | "down" => "down".to_string(),
+        "Equal" | "Plus" | "=" | "+" | "zoomin" | "zoom-in" => "zoomin".to_string(),
+        "Minus" | "-" | "zoomout" | "zoom-out" => "zoomout".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Shared key/event handler for the map surface (on_key and --keys/--events
+/// both route through here): pan one tile, zoom step, identity no-op.
 fn apply_map_events(vp: &mut lap_core::MapViewport, events: &[String]) {
     for event in events {
         match event.as_str() {
@@ -231,6 +254,7 @@ fn apply_map_events(vp: &mut lap_core::MapViewport, events: &[String]) {
             "down" => vp.pan_by_tiles(0, 1),
             "zoomin" | "zoom-in" => vp.zoom_in(),
             "zoomout" | "zoom-out" => vp.zoom_out(),
+            "identity" | "none" => vp.pan_by_tiles(0, 0),
             _ => {}
         }
     }
@@ -676,16 +700,16 @@ fn main() {
             apply_map_events(&mut vp, &cli.events);
             let (lat, lon) = (vp.center_lat, vp.center_lng);
             let (x, y) = vp.center_tile();
-            match lap_core::tile_url(map_template, cli.map_zoom, x, y) {
+            match lap_core::tile_url(map_template, vp.zoom, x, y) {
                 Ok(url) if cli.tile_cache_dir.is_none() => {
-                    format!("Map: z{} tile {}/{} {}", cli.map_zoom, x, y, url)
+                    format!("Map: z{} tile {}/{} {}", vp.zoom, x, y, url)
                 }
                 Ok(_url) => {
                     let root = cli.tile_cache_dir.clone().unwrap_or_default();
                     let fetched = lap_core::fetch_tile_cached(
                         map_template,
                         &root,
-                        cli.map_zoom,
+                        vp.zoom,
                         x,
                         y,
                         |url| {
@@ -727,7 +751,7 @@ fn main() {
                                 match lap_core::fetch_tile_cached(
                                     map_template,
                                     &root,
-                                    cli.map_zoom,
+                                    vp.zoom,
                                     tx,
                                     ty,
                                     |url| {
@@ -779,11 +803,11 @@ fn main() {
                             } else {
                                 cli.markers.clone()
                             };
-                            let projected = lap_core::project_markers(&marker_inputs, cli.map_zoom);
+                            let projected = lap_core::project_markers(&marker_inputs, vp.zoom);
                             let mclusters = lap_core::cluster_tiles(&projected, 2).len();
                             format!(
                                 "Map: z{} tiles={} hit={} miss={} errors={} bytes={} center={}/{} drawn={} clusters={} markers={} mclusters={} path={} rendered=ok",
-                                cli.map_zoom,
+                                vp.zoom,
                                 viewport.len().max(1),
                                 hits,
                                 misses,
@@ -943,7 +967,7 @@ fn main() {
         && let Ok(viewport) = vp.tiles(3, 3)
     {
         for (tx, ty) in viewport {
-            let Ok(path) = lap_core::tile_cache_path(root, cli.map_zoom, tx, ty) else {
+            let Ok(path) = lap_core::tile_cache_path(root, vp.zoom, tx, ty) else {
                 continue;
             };
             if let Ok(bytes) = std::fs::read(&path) {
@@ -967,7 +991,7 @@ fn main() {
             } else {
                 cli.markers.clone()
             };
-            lap_core::project_markers(&inputs, cli.map_zoom)
+            lap_core::project_markers(&inputs, default_vp.zoom)
                 .iter()
                 .map(|(x, y)| format!("M {x}/{y}"))
                 .collect()
