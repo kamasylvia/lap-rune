@@ -15,7 +15,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,8 +32,8 @@ use lap_core::{
 };
 use lap_rune::service::LapService;
 use rune::{
-    App, AppSpec, ColorScheme, Cx, El, Image, ImageCache, PresentedOutcome, ScrollSpec,
-    SurfaceFit, Tx, col, row, text,
+    App, AppSpec, ColorScheme, Cx, El, Image, ImageCache, Key, KeyEvent, MediaSource,
+    PlayerState, PresentedOutcome, Player, ScrollSpec, SurfaceFit, Tx, Waker, col, row, text,
 };
 
 struct Cli {
@@ -260,13 +260,42 @@ fn apply_map_events(vp: &mut lap_core::MapViewport, events: &[String]) {
     }
 }
 
+fn setup(s: &mut AppState, waker: Waker) {
+    if let Some(video) = &s.video {
+        video.set_waker(waker);
+    }
+}
+
+fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    let token = match &ev.key {
+        Key::Right => "right",
+        Key::Left => "left",
+        Key::Up => "up",
+        Key::Down => "down",
+        Key::Text(t) if t == "+" || t == "=" => "zoomin",
+        Key::Text(t) if t == "-" => "zoomout",
+        Key::Text(t) if t == "0" => "identity",
+        _ => return false,
+    };
+    if let Some(vp) = s.map_vp.borrow_mut().as_mut() {
+        apply_map_events(vp, &[token.to_string()]);
+        true
+    } else {
+        false
+    }
+}
+
 struct AppState {
     lines: Rc<str>,
     job_status: Rc<RefCell<String>>,
     finished: Cell<bool>,
+    script_mode: bool,
     images: Rc<Vec<Image>>,
+    video: Option<Player>,
+    video_poster: Option<Image>,
     map_images: Rc<Vec<Image>>,
-    marker_labels: Rc<Vec<String>>,
+    map_vp: RefCell<Option<lap_core::MapViewport>>,
+    map_markers: Rc<Vec<(f64, f64)>>,
     thumb_paths: Rc<Vec<Option<PathBuf>>>,
     thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
     image_cache: Rc<ImageCache>,
@@ -305,12 +334,20 @@ fn status_payload(s: &AppState) -> String {
 }
 
 fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
-    if s.finished.get() {
+    if s.finished.get() || s.script_mode {
         return;
     }
     if outcome.is_discarded() {
         tx.after_presented(on_presented);
         tx.wake_after(Duration::ZERO);
+        return;
+    }
+    if s.video
+        .as_ref()
+        .is_some_and(|video| matches!(video.state(), PlayerState::Loading))
+    {
+        tx.after_presented(on_presented);
+        tx.wake_after(Duration::from_millis(80));
         return;
     }
     s.finished.set(true);
@@ -389,13 +426,46 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         }
         column = column.child(strip);
     }
-    if !s.marker_labels.is_empty() {
+    if let Some(video) = &s.video {
+        if let Some(poster) = &s.video_poster {
+            let mut p = rune::el().w(320.0).h(180.0).role("video-poster");
+            p = p.pixels_fit(poster.pixels(), SurfaceFit::Fit);
+            column = column.child(p);
+        }
+        let media = rune::el()
+            .key("motion-video")
+            .role("video")
+            .w(320.0)
+            .h(180.0)
+            .video(video, SurfaceFit::Fit);
+        column = column.child(media);
+        column = column.child(text(format!(
+            "Video: {:?} t={:.2}s dur={:.2}s muted={} poster={}",
+            video.state(),
+            video.time(),
+            video.duration().unwrap_or(0.0),
+            video.muted(),
+            s.video_poster.is_some()
+        )));
+    }
+    if let Some(vp) = s.map_vp.borrow().as_ref() {
+        let (cx, cy) = vp.center_tile();
+        column = column.child(text(format!(
+            "MapState: z{} center {}/{}",
+            vp.zoom, cx, cy
+        )));
+        let inputs: Vec<(f64, f64)> = if s.map_markers.is_empty() {
+            vec![(vp.center_lat, vp.center_lng)]
+        } else {
+            s.map_markers.to_vec()
+        };
+        let projected = lap_core::project_markers(&inputs, vp.zoom);
         let mut marker_row = row().gap(4.0);
-        for label in s.marker_labels.iter() {
+        for (x, y) in projected {
             marker_row = marker_row.child(
                 rune::el()
                     .role("marker")
-                    .child(text(label.clone())),
+                    .child(text(format!("M {x}/{y}"))),
             );
         }
         column = column.child(marker_row);
@@ -979,26 +1049,38 @@ fn main() {
         }
     }
     let state_map_images: Rc<Vec<Image>> = Rc::new(map_images);
-    let marker_labels: Vec<String> =
-        if let (Some(lat), Some(lon)) = (cli.map_lat, cli.map_lon) {
-            let mut default_vp =
-                lap_core::MapViewport::new(lat, lon, cli.map_zoom);
-            default_vp.pan_by_tiles(cli.map_pan_x, cli.map_pan_y);
-            apply_map_events(&mut default_vp, &cli.events);
-            let (plat, plon) = (default_vp.center_lat, default_vp.center_lng);
-            let inputs: Vec<(f64, f64)> = if cli.markers.is_empty() {
-                vec![(plat, plon)]
-            } else {
-                cli.markers.clone()
-            };
-            lap_core::project_markers(&inputs, default_vp.zoom)
-                .iter()
-                .map(|(x, y)| format!("M {x}/{y}"))
-                .collect()
-        } else {
-            Vec::new()
-        };
-    let state_marker_labels: Rc<Vec<String>> = Rc::new(marker_labels);
+    let clip_path = "/tmp/lap-motion-clip.mp4";
+    let video = if Path::new(clip_path).exists() {
+        let player = Player::new(MediaSource::from(clip_path));
+        player.set_muted(true);
+        Some(player)
+    } else {
+        None
+    };
+    let state_video = video.clone();
+    let mut video_poster: Option<Image> = None;
+    if video.is_some() {
+        let ffmpeg = "src-tauri/resources/ffmpeg/ffmpeg-aarch64-apple-darwin";
+        let poster_path = "/tmp/lap-motion-poster.png";
+        let poster_ok = std::process::Command::new(ffmpeg)
+            .args(["-y", "-i", clip_path, "-frames:v", "1", poster_path])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if poster_ok
+            && let Ok(bytes) = std::fs::read(poster_path)
+        {
+            let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+            let poster = image_cache.load_scaled(bytes, 320.0, 2.0);
+            let _ = poster.wait();
+            video_poster = Some(poster);
+        }
+    }
+    let state_video_poster = video_poster.clone();
+    let state_map_markers: Rc<Vec<(f64, f64)>> = Rc::new(cli.markers.clone());
+    let script_mode = cli
+        .passthrough
+        .iter()
+        .any(|arg| arg == "--script" || arg.starts_with("--script="));
     let thumb_paths: Vec<Option<PathBuf>> = records
         .iter()
         .map(|record| {
@@ -1019,7 +1101,9 @@ fn main() {
     let scroll_y = cli.scroll_y;
 
     let spec = AppSpec {
+        setup: Some(setup),
         poll: Some(poll),
+        on_key: Some(on_key),
         ..AppSpec::without_init("Lap Rune Bridge POC", (960.0, 640.0), view)
     };
     let mut app = App::new(spec).color_scheme(ColorScheme::Dark);
@@ -1034,9 +1118,13 @@ fn main() {
             lines: state_lines.clone(),
             job_status: state_job_status.clone(),
             finished: Cell::new(false),
+            script_mode,
             images: state_images.clone(),
+            video: state_video.clone(),
+            video_poster: state_video_poster.clone(),
             map_images: state_map_images.clone(),
-            marker_labels: state_marker_labels.clone(),
+            map_vp: RefCell::new(map_viewport.clone()),
+            map_markers: state_map_markers.clone(),
             thumb_paths: state_thumb_paths.clone(),
             thumb_cache: state_thumb_cache.clone(),
             image_cache: image_cache.clone(),

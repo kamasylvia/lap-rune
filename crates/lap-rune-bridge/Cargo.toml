@@ -8,7 +8,7 @@ license = "GPL-3.0-or-later"
 [dependencies]
 lap-core = { path = "../lap-core" }
 lap-rune = { path = "../../src-tauri" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "d8d023646447a5d64c9ee0eac125885314c74e19", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "text-edit", "tooling", "uber-shaders", "virtual-list"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "d8d023646447a5d64c9ee0eac125885314c74e19", default-features = false, features = ["accessibility", "embedded-fonts", "macos-media", "media", "metal-backend", "text-edit", "tooling", "uber-shaders", "virtual-list"] }
 
 [profile.release]
 lto = true
