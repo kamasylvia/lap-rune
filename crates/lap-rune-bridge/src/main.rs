@@ -47,6 +47,7 @@ struct Cli {
     map_lat: Option<f64>,
     map_lon: Option<f64>,
     map_zoom: u32,
+    tile_cache_dir: Option<PathBuf>,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -66,6 +67,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut map_lat: Option<f64> = None;
     let mut map_lon: Option<f64> = None;
     let mut map_zoom: u32 = 12;
+    let mut tile_cache_dir: Option<PathBuf> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -120,6 +122,12 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--tile-cache-dir" => {
+                if let Some(value) = args.get(i + 1) {
+                    tile_cache_dir = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
             "--map-zoom" => {
                 if let Some(value) = args.get(i + 1) {
                     map_zoom = value.parse().unwrap_or(12);
@@ -164,6 +172,7 @@ fn parse_args() -> Result<Cli, String> {
         map_lat,
         map_lon,
         map_zoom,
+        tile_cache_dir,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -540,6 +549,9 @@ fn main() {
                             let mut playback = lap_core::PlaybackState::new(duration_ms);
                             playback.play();
                             playback.advance(250);
+                            playback.skip_forward(5_000);
+                            playback.skip_back(400);
+                            playback.restart();
                             playback.seek_fraction(0.5);
                             format!(
                                 "Playback: {}/{}ms playing={} progress={:.2}",
@@ -575,16 +587,65 @@ fn main() {
             },
             Err(error) => format!("LivePair unavailable: {error}"),
         };
+    let map_template = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
     let map_line = match (cli.map_lat, cli.map_lon) {
         (Some(lat), Some(lon)) => {
             let (x, y) = lap_core::latlon_to_tile(lat, lon, cli.map_zoom);
-            match lap_core::tile_url(
-                "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-                cli.map_zoom,
-                x,
-                y,
-            ) {
-                Ok(url) => format!("Map: z{} tile {}/{} {}", cli.map_zoom, x, y, url),
+            match lap_core::tile_url(map_template, cli.map_zoom, x, y) {
+                Ok(url) if cli.tile_cache_dir.is_none() => {
+                    format!("Map: z{} tile {}/{} {}", cli.map_zoom, x, y, url)
+                }
+                Ok(_url) => {
+                    let root = cli.tile_cache_dir.clone().unwrap_or_default();
+                    let fetched = lap_core::fetch_tile_cached(
+                        map_template,
+                        &root,
+                        cli.map_zoom,
+                        x,
+                        y,
+                        |url| {
+                            let out = std::process::Command::new("/usr/bin/curl")
+                                .args([
+                                    "-fsSL",
+                                    "--max-time",
+                                    "20",
+                                    "-A",
+                                    "LapRune/0.5 (bridge POC)",
+                                    url,
+                                ])
+                                .output()
+                                .map_err(|e| format!("curl tile: {e}"))?;
+                            if out.status.success() {
+                                Ok(out.stdout)
+                            } else {
+                                Err(format!(
+                                    "curl tile failed: {}",
+                                    String::from_utf8_lossy(&out.stderr).trim()
+                                ))
+                            }
+                        },
+                    );
+                    match fetched {
+                        Ok(fetch) => {
+                            let cache = ImageCache::new(Arc::new(|| {}));
+                            let tile_bytes: Arc<[u8]> =
+                                Arc::from(fetch.bytes.clone().into_boxed_slice());
+                            let img = cache.load_scaled(tile_bytes, 256.0, 2.0);
+                            let _ = img.wait();
+                            format!(
+                                "Map: z{} tile {}/{} {} cache={} bytes={} path={} rendered=ok",
+                                cli.map_zoom,
+                                x,
+                                y,
+                                fetch.url,
+                                if fetch.cache_hit { "hit" } else { "miss" },
+                                fetch.bytes.len(),
+                                fetch.path.display()
+                            )
+                        }
+                        Err(error) => format!("Map unavailable: {error}"),
+                    }
+                }
                 Err(error) => format!("Map unavailable: {error}"),
             }
         }

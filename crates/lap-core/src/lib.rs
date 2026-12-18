@@ -539,6 +539,82 @@ pub fn tile_url(template: &str, zoom: u32, x: u32, y: u32) -> Result<String, Str
         .replace("{y}", &y.to_string()))
 }
 
+/// Cached tile path: `<root>/<zoom>/<x>/<y>.png` (validated like `tile_url`).
+pub fn tile_cache_path(
+    cache_root: &std::path::Path,
+    zoom: u32,
+    x: u32,
+    y: u32,
+) -> Result<PathBuf, String> {
+    if zoom > 22 {
+        return Err(format!("invalid zoom: {zoom}"));
+    }
+    let n = 1u32 << zoom;
+    if x >= n || y >= n {
+        return Err(format!("tile {x},{y} out of range for zoom {zoom}"));
+    }
+    Ok(cache_root
+        .join(zoom.to_string())
+        .join(x.to_string())
+        .join(format!("{y}.png")))
+}
+
+#[derive(Debug)]
+pub struct TileFetch {
+    pub url: String,
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+    pub cache_hit: bool,
+}
+
+/// Fetch a tile through the on-disk cache; `fetcher` runs only on a miss.
+/// Writes via same-directory temp file + rename; empty responses are errors.
+pub fn fetch_tile_cached<F>(
+    template: &str,
+    cache_root: &std::path::Path,
+    zoom: u32,
+    x: u32,
+    y: u32,
+    fetcher: F,
+) -> Result<TileFetch, String>
+where
+    F: FnOnce(&str) -> Result<Vec<u8>, String>,
+{
+    let url = tile_url(template, zoom, x, y)?;
+    let path = tile_cache_path(cache_root, zoom, x, y)?;
+    if let Ok(bytes) = std::fs::read(&path)
+        && !bytes.is_empty()
+    {
+        return Ok(TileFetch {
+            url,
+            path,
+            bytes,
+            cache_hit: true,
+        });
+    }
+    let bytes = fetcher(&url)?;
+    if bytes.is_empty() {
+        return Err(format!("empty tile response from {url}"));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {}", parent.display(), e))?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tile.png".to_string());
+    let tmp = path.with_file_name(format!(".{}.tmp-{}", file_name, std::process::id()));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("install {}: {}", path.display(), e))?;
+    Ok(TileFetch {
+        url,
+        path,
+        bytes,
+        cache_hit: false,
+    })
+}
+
 /// Grid-cell clustering of slippy tiles for map markers (R3).
 /// Groups tiles by `(x/cell, y/cell)` and returns `(cell, count)` sorted by cell.
 pub fn cluster_tiles(tiles: &[(u32, u32)], cell_size: u32) -> Vec<((u32, u32), usize)> {
@@ -1252,6 +1328,18 @@ impl PlaybackState {
         }
     }
 
+    pub fn skip_forward(&mut self, delta_ms: u64) {
+        self.seek_ms(self.position_ms.saturating_add(delta_ms));
+    }
+
+    pub fn skip_back(&mut self, delta_ms: u64) {
+        self.seek_ms(self.position_ms.saturating_sub(delta_ms));
+    }
+
+    pub fn restart(&mut self) {
+        self.position_ms = 0;
+    }
+
     pub fn progress(&self) -> f64 {
         if self.duration_ms == 0 {
             0.0
@@ -1516,6 +1604,46 @@ mod tests {
         playback.toggle();
         playback.pause();
         assert!(!playback.playing);
+        playback.play();
+        playback.skip_forward(2_500);
+        assert_eq!(playback.position_ms, 10_000);
+        playback.skip_back(4_000);
+        assert_eq!(playback.position_ms, 6_000);
+        playback.restart();
+        assert_eq!(playback.position_ms, 0);
+        let tile_root = dir.join("tiles");
+        let fetch_calls = std::cell::Cell::new(0usize);
+        let fetched = fetch_tile_cached(
+            "https://tile.example/{z}/{x}/{y}.png",
+            &tile_root,
+            12,
+            2074,
+            1409,
+            |url| {
+                fetch_calls.set(fetch_calls.get() + 1);
+                assert!(url.contains("/12/2074/1409.png"));
+                Ok(b"png-bytes".to_vec())
+            },
+        )
+        .unwrap();
+        assert!(!fetched.cache_hit);
+        assert_eq!(fetched.bytes.len(), 9);
+        assert_eq!(fetch_calls.get(), 1);
+        let cached = fetch_tile_cached(
+            "https://tile.example/{z}/{x}/{y}.png",
+            &tile_root,
+            12,
+            2074,
+            1409,
+            |_| {
+                fetch_calls.set(fetch_calls.get() + 1);
+                Ok(Vec::new())
+            },
+        )
+        .unwrap();
+        assert!(cached.cache_hit);
+        assert_eq!(fetch_calls.get(), 1);
+        assert!(tile_cache_path(&tile_root, 23, 0, 0).is_err());
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             let _ = conn.execute("ALTER TABLE afiles ADD COLUMN content_identifier TEXT", []);
