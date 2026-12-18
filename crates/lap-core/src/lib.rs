@@ -339,6 +339,8 @@ impl FileInfoBackend for SqliteFileInfo {
 pub struct AdvancedStatus {
     pub face_file_count: i64,
     pub person_count: i64,
+    pub duplicate_group_count: i64,
+    pub duplicate_file_count: i64,
 }
 
 /// Advanced-backend status read (face/dedup/similar seam proof).
@@ -376,9 +378,27 @@ impl AdvancedStatusBackend for SqliteAdvancedStatus {
         let person_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM persons", [], |row| row.get(0))
             .unwrap_or(0);
+        let duplicate_group_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT hash FROM afiles \
+                 WHERE hash IS NOT NULL AND hash<>'' GROUP BY hash HAVING COUNT(*)>1)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let duplicate_file_count: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(n),0) FROM (SELECT COUNT(*) AS n FROM afiles \
+                 WHERE hash IS NOT NULL AND hash<>'' GROUP BY hash HAVING COUNT(*)>1)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
         Ok(AdvancedStatus {
             face_file_count,
             person_count,
+            duplicate_group_count,
+            duplicate_file_count,
         })
     }
 }
@@ -860,14 +880,14 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE afiles(id INTEGER PRIMARY KEY, name TEXT, folder_id INTEGER, \
-             file_type INTEGER, width INTEGER, height INTEGER, taken_date INTEGER); \
+            conn.execute_batch(
+                "CREATE TABLE afiles(id INTEGER PRIMARY KEY, name TEXT, folder_id INTEGER, \
+                 file_type INTEGER, width INTEGER, height INTEGER, taken_date INTEGER, hash TEXT); \
              CREATE TABLE afolders(id INTEGER PRIMARY KEY, album_id INTEGER, name TEXT, path TEXT); \
              CREATE TABLE athumbs(file_id INTEGER, thumb_key TEXT); \
              INSERT INTO afolders VALUES(10,3,'Photos','/photos'); \
              INSERT INTO athumbs VALUES(1,'aabbcc'),(2,'ddeeff'); \
-             INSERT INTO afiles VALUES(1,'a.jpg',10,1,800,600,111),(2,'b.jpg',10,1,1024,768,222);",
+                INSERT INTO afiles VALUES(1,'a.jpg',10,1,800,600,111,'h1'),(2,'b.jpg',10,1,1024,768,222,'h1');",
         )
             .unwrap();
         }
@@ -994,6 +1014,8 @@ mod tests {
         let status = SqliteAdvancedStatus::new(&db_path).advanced_status().unwrap();
         assert_eq!(status.face_file_count, 0);
         assert_eq!(status.person_count, 0);
+        assert_eq!(status.duplicate_group_count, 1);
+        assert_eq!(status.duplicate_file_count, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
