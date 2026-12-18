@@ -90,6 +90,8 @@ impl LapService {
                 id: file.id.unwrap_or(0),
                 name: file.name,
                 folder_id: file.folder_id,
+                album_id: file.album_id,
+                thumb_key: None,
                 file_type: file.file_type,
                 width: file.width,
                 height: file.height,

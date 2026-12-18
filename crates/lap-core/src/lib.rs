@@ -106,6 +106,10 @@ pub struct FileRecord {
     pub id: i64,
     pub name: String,
     pub folder_id: i64,
+    #[serde(default)]
+    pub album_id: Option<i64>,
+    #[serde(default)]
+    pub thumb_key: Option<String>,
     pub file_type: Option<i64>,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -138,11 +142,22 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
         id: row.get(0)?,
         name: row.get(1)?,
         folder_id: row.get(2)?,
-        file_type: row.get(3)?,
-        width: row.get(4)?,
-        height: row.get(5)?,
-        taken_date: row.get(6)?,
+        album_id: row.get(3)?,
+        thumb_key: row.get(4)?,
+        file_type: row.get(5)?,
+        width: row.get(6)?,
+        height: row.get(7)?,
+        taken_date: row.get(8)?,
     })
+}
+
+fn table_exists(conn: &rusqlite::Connection, name: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(|e| format!("inspect schema: {}", e))
 }
 
 impl FileQueryBackend for SqliteFileQuery {
@@ -156,10 +171,25 @@ impl FileQueryBackend for SqliteFileQuery {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let (sql, params): (&str, Vec<Box<dyn rusqlite::ToSql>>) = match search {
+        let has_folders = table_exists(&conn, "afolders")?;
+        let has_thumbs = table_exists(&conn, "athumbs")?;
+        let album_join = if has_folders {
+            "LEFT JOIN afolders f ON f.id = a.folder_id".to_string()
+        } else {
+            "LEFT JOIN (SELECT NULL AS album_id, NULL AS id WHERE 0) f ON f.id = a.folder_id"
+                .to_string()
+        };
+        let thumb_join = if has_thumbs {
+            "LEFT JOIN athumbs t ON t.file_id = a.id".to_string()
+        } else {
+            "LEFT JOIN (SELECT NULL AS thumb_key, NULL AS file_id WHERE 0) t ON t.file_id = a.id"
+                .to_string()
+        };
+        let columns = "SELECT a.id, a.name, a.folder_id, f.album_id, t.thumb_key, \
+                       a.file_type, a.width, a.height, a.taken_date";
+        let (where_clause, params): (String, Vec<Box<dyn rusqlite::ToSql>>) = match search {
             Some(pattern) => (
-                "SELECT a.id, a.name, a.folder_id, a.file_type, a.width, a.height, a.taken_date \
-                 FROM afiles a WHERE a.name LIKE ?3 ORDER BY a.id LIMIT ?1 OFFSET ?2",
+                "WHERE a.name LIKE ?3".to_string(),
                 vec![
                     Box::new(query.limit),
                     Box::new(query.offset),
@@ -167,13 +197,16 @@ impl FileQueryBackend for SqliteFileQuery {
                 ],
             ),
             None => (
-                "SELECT a.id, a.name, a.folder_id, a.file_type, a.width, a.height, a.taken_date \
-                 FROM afiles a ORDER BY a.id LIMIT ?1 OFFSET ?2",
+                String::new(),
                 vec![Box::new(query.limit), Box::new(query.offset)],
             ),
         };
+        let sql = format!(
+            "{columns} FROM afiles a {album_join} {thumb_join} {where_clause} \
+             ORDER BY a.id LIMIT ?1 OFFSET ?2"
+        );
         let mut stmt = conn
-            .prepare(sql)
+            .prepare(&sql)
             .map_err(|e| format!("prepare query: {}", e))?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())), map_file_row)
@@ -282,22 +315,16 @@ impl FileInfoBackend for SqliteFileInfo {
             .map_err(|e| format!("open read-only {}: {}", self.db_path.display(), e))?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, folder_id, file_type, width, height, taken_date \
-                 FROM afiles WHERE id = ?1",
+                "SELECT a.id, a.name, a.folder_id, f.album_id, t.thumb_key, \
+                        a.file_type, a.width, a.height, a.taken_date \
+                 FROM afiles a \
+                 LEFT JOIN afolders f ON f.id = a.folder_id \
+                 LEFT JOIN athumbs t ON t.file_id = a.id \
+                 WHERE a.id = ?1",
             )
             .map_err(|e| format!("prepare file-info query: {}", e))?;
         let mut rows = stmt
-            .query_map(rusqlite::params![file_id], |row| {
-                Ok(FileRecord {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    folder_id: row.get(2)?,
-                    file_type: row.get(3)?,
-                    width: row.get(4)?,
-                    height: row.get(5)?,
-                    taken_date: row.get(6)?,
-                })
-            })
+            .query_map(rusqlite::params![file_id], map_file_row)
             .map_err(|e| format!("run file-info query: {}", e))?;
         match rows.next() {
             Some(record) => record.map(Some).map_err(|e| format!("read file-info row: {}", e)),
@@ -660,6 +687,8 @@ mod tests {
                     id: 7,
                     name: "a.jpg".to_string(),
                     folder_id: 1,
+                    album_id: Some(3),
+                    thumb_key: Some("abcdef".to_string()),
                     file_type: Some(1),
                     width: Some(800),
                     height: Some(600),
@@ -691,6 +720,10 @@ mod tests {
             conn.execute_batch(
                 "CREATE TABLE afiles(id INTEGER PRIMARY KEY, name TEXT, folder_id INTEGER, \
                  file_type INTEGER, width INTEGER, height INTEGER, taken_date INTEGER); \
+                 CREATE TABLE afolders(id INTEGER PRIMARY KEY, album_id INTEGER); \
+                 CREATE TABLE athumbs(file_id INTEGER, thumb_key TEXT); \
+                 INSERT INTO afolders VALUES(10,3); \
+                 INSERT INTO athumbs VALUES(1,'aabbcc'),(2,'ddeeff'); \
                  INSERT INTO afiles VALUES(1,'a.jpg',10,1,800,600,111),(2,'b.jpg',10,1,1024,768,222);",
             )
             .unwrap();
@@ -725,9 +758,12 @@ mod tests {
             .unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "a.jpg");
+        assert_eq!(filtered[0].album_id, Some(3));
+        assert_eq!(filtered[0].thumb_key.as_deref(), Some("aabbcc"));
         assert_eq!(page[0].width, Some(1024));
         let info = SqliteFileInfo::new(&db_path).file_info(1).unwrap().unwrap();
         assert_eq!(info.name, "a.jpg");
+        assert_eq!(info.thumb_key.as_deref(), Some("aabbcc"));
         assert!(SqliteFileInfo::new(&db_path)
             .file_info(999)
             .unwrap()
