@@ -40,7 +40,7 @@ unknown Lap Tauri commands are not invented here.
 Generated table of all 243 commands from `src-tauri/src/lib.rs`
 `generate_handler!`: `docs/legacy-command-inventory.md`
 (`uv run python3 scripts/legacy_command_inventory.py`). Current totals:
-COVERED=113, DROP=13, GAP=117. Remaining GAP classification: config/library state 14, albums/folders/collections/tags 39, query/search/group/position 23, file ops/import/external 19, people/AI/dedup/similar 11, video/thumbs/diagnostics 5, misc 11. No GAP claimed done.
+COVERED=119, DROP=13, GAP=111. Remaining GAP classification: config/library state 14, albums/folders/collections/tags 39, query/search/group/position 23, file ops/import/external 19, people/AI/dedup/similar 11, video/thumbs/diagnostics 5, misc 11. No GAP claimed done.
 
 ## Headless safety (2026-12-19)
 
@@ -64,3 +64,5 @@ COVERED=113, DROP=13, GAP=117. Remaining GAP classification: config/library stat
   DB writes).
 
 - Real library switch (`bd502fbe` follow-up): GUI library-switch resolves LibraryStore path/library.db, reloads records + sidebar snapshot (`lap_core::sqlite_sidebar_snapshot`), persists `library_path` in settings; fixture official->bench 10000 files, restart auto-applies saved DB.
+
+- Album admin / query ext: `--album-admin add:<name>:<path>|rename:<id>:<name>|delete:<id>|reorder:<id,id>` (add id2, rename album1, delete empty id2; nonempty rejected 351 folders; reorder 2,1 changed=2 display_order swapped); `--query-file-ids <search>` (IMG_00001 -> count1 ids=[1]); `--query-position <id>` (file1 pos0 total1); `--query-group-ids rating:4` (94 ids); `--ignore-saved-library` bypasses saved library_path (verified official reports Workspace vs saved bench Trip).

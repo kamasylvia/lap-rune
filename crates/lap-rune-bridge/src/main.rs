@@ -107,6 +107,11 @@ struct Cli {
     index_album: Option<i64>,
     index_cancel_after: Option<u64>,
     config_op: Option<String>,
+    ignore_saved_library: bool,
+    query_file_ids: Option<String>,
+    query_position: Option<i64>,
+    query_group_ids: Option<String>,
+    album_admin: Option<String>,
     thumb_maint: Option<String>,
     import_files: Vec<PathBuf>,
     import_dest: Option<PathBuf>,
@@ -241,6 +246,11 @@ fn parse_args() -> Result<Cli, String> {
     let mut index_album: Option<i64> = None;
     let mut index_cancel_after: Option<u64> = None;
     let mut config_op: Option<String> = None;
+    let mut ignore_saved_library = false;
+    let mut query_file_ids: Option<String> = None;
+    let mut query_position: Option<i64> = None;
+    let mut query_group_ids: Option<String> = None;
+    let mut album_admin: Option<String> = None;
     let mut thumb_maint: Option<String> = None;
     let mut import_files: Vec<PathBuf> = Vec::new();
     let mut import_dest: Option<PathBuf> = None;
@@ -873,6 +883,19 @@ fn parse_args() -> Result<Cli, String> {
             "--config-op" => {
                 if let Some(value) = args.get(i + 1) { config_op = Some(value.clone()); i += 1; }
             }
+            "--ignore-saved-library" => ignore_saved_library = true,
+            "--query-file-ids" => {
+                if let Some(value) = args.get(i + 1) { query_file_ids = Some(value.clone()); i += 1; }
+            }
+            "--query-position" => {
+                if let Some(value) = args.get(i + 1) { query_position = value.parse().ok(); i += 1; }
+            }
+            "--query-group-ids" => {
+                if let Some(value) = args.get(i + 1) { query_group_ids = Some(value.clone()); i += 1; }
+            }
+            "--album-admin" => {
+                if let Some(value) = args.get(i + 1) { album_admin = Some(value.clone()); i += 1; }
+            }
             "--index-album" => {
                 if let Some(value) = args.get(i + 1) {
                     index_album = value.parse().ok();
@@ -1052,6 +1075,11 @@ fn parse_args() -> Result<Cli, String> {
         index_album,
         index_cancel_after,
         config_op,
+        ignore_saved_library,
+        query_file_ids,
+        query_position,
+        query_group_ids,
+        album_admin,
         thumb_maint,
         import_files,
         import_dest,
@@ -3001,7 +3029,8 @@ fn main() {
         }
     };
 
-    if let Some(settings_path) = std::env::var_os("LAP_RUNE_SETTINGS_FILE").map(PathBuf::from)
+    if !cli.ignore_saved_library
+        && let Some(settings_path) = std::env::var_os("LAP_RUNE_SETTINGS_FILE").map(PathBuf::from)
         && let Ok(body) = std::fs::read_to_string(&settings_path)
         && let Some(saved) = config_get(&body, "library_path")
         && Path::new(&saved).is_file()
@@ -4893,6 +4922,57 @@ fn main() {
     } else {
         "ThumbMaint: not requested".to_string()
     };
+    let query_ext_line = if let Some(search) = &cli.query_file_ids {
+        match lap_core::query_file_ids(&cli.db_path, Some(search.as_str()), 100, 0) {
+            Ok(ids) => format!("QueryFileIds: count={} ids=[{}]", ids.len(), ids.iter().take(20).map(|i| i.to_string()).collect::<Vec<_>>().join(",")),
+            Err(e) => format!("QueryFileIds unavailable: {e}"),
+        }
+    } else if let Some(file_id) = cli.query_position {
+        match lap_core::query_file_position(&cli.db_path, file_id, cli.search.as_deref()) {
+            Ok(Some((pos, total))) => format!("QueryPosition: file={file_id} pos={pos} total={total} search={:?}", cli.search),
+            Ok(None) => format!("QueryPosition: file={file_id} missing"),
+            Err(e) => format!("QueryPosition unavailable: {e}"),
+        }
+    } else if let Some(spec) = &cli.query_group_ids {
+        match spec.split_once(':') {
+            Some((column, value)) => match lap_core::query_group_file_ids(&cli.db_path, column, value) {
+                Ok(ids) => format!("QueryGroupIds: {column}={value} count={} ids=[{}]", ids.len(), ids.iter().take(30).map(|i| i.to_string()).collect::<Vec<_>>().join(",")),
+                Err(e) => format!("QueryGroupIds unavailable: {e}"),
+            },
+            None => "QueryGroupIds unavailable: expected <column>:<value>".to_string(),
+        }
+    } else if let Some(spec) = &cli.album_admin {
+        match spec.splitn(3, ':').collect::<Vec<_>>().as_slice() {
+            ["add", name, path] => match lap_core::album_create(&cli.db_path, name, path) {
+                Ok(id) => format!("AlbumAdmin: add id={id} name={name} path={path}"),
+                Err(e) => format!("AlbumAdmin unavailable: {e}"),
+            },
+            ["rename", id, name] => match id.parse::<i64>() {
+                Ok(album_id) => match lap_core::album_rename(&cli.db_path, album_id, name) {
+                    Ok(changed) => format!("AlbumAdmin: rename id={album_id} name={name} changed={changed}"),
+                    Err(e) => format!("AlbumAdmin unavailable: {e}"),
+                },
+                Err(_) => "AlbumAdmin unavailable: bad id".to_string(),
+            },
+            ["delete", id] => match id.parse::<i64>() {
+                Ok(album_id) => match lap_core::album_delete(&cli.db_path, album_id) {
+                    Ok(changed) => format!("AlbumAdmin: delete id={album_id} changed={changed}"),
+                    Err(e) => format!("AlbumAdmin unavailable: {e}"),
+                },
+                Err(_) => "AlbumAdmin unavailable: bad id".to_string(),
+            },
+            ["reorder", list] => {
+                let ids: Vec<i64> = list.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                match lap_core::album_reorder(&cli.db_path, &ids) {
+                    Ok(changed) => format!("AlbumAdmin: reorder ids={ids:?} changed={changed}"),
+                    Err(e) => format!("AlbumAdmin unavailable: {e}"),
+                }
+            }
+            _ => "AlbumAdmin unavailable: expected add:<name>:<path>|rename:<id>:<name>|delete:<id>|reorder:<id,id>".to_string(),
+        }
+    } else {
+        "QueryExt: not requested".to_string()
+    };
     let query_stats_line = if cli.query_stats {
         match lap_core::query_count_and_sum(&cli.db_path, cli.search.as_deref()) {
             Ok(stats) => format!(
@@ -5140,7 +5220,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{video_prepare_line}\n{video_extra_line}\n{diagnostics_line}\n{access_line}\n{native_line}\n{thumb_maint_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{video_prepare_line}\n{video_extra_line}\n{diagnostics_line}\n{access_line}\n{native_line}\n{thumb_maint_line}\n{query_ext_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(

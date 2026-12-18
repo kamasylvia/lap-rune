@@ -3051,6 +3051,136 @@ pub fn spawn_external_open(program: &str, path: &std::path::Path) -> Result<(), 
 
 /// Supplemental sidebar entries (R4/R5 GUI shell): collections, people, calendar
 /// months as (label, file_ids), tolerating absent optional tables.
+fn read_only_conn(db_path: &std::path::Path) -> Result<rusqlite::Connection, String> {
+    rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ).map_err(|e| format!("open db: {e}"))
+}
+
+pub fn query_file_ids(
+    db_path: &std::path::Path,
+    search: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<i64>, String> {
+    let conn = read_only_conn(db_path)?;
+    let pattern = search.filter(|s| !s.is_empty()).map(|s| format!("%{s}%"));
+    let mut stmt = conn.prepare(
+        "SELECT id FROM afiles WHERE (?1 IS NULL OR name LIKE ?1) ORDER BY name COLLATE NOCASE, id LIMIT ?2 OFFSET ?3",
+    ).map_err(|e| e.to_string())?;
+    let ids = stmt.query_map(rusqlite::params![pattern, limit, offset], |r| r.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    Ok(ids)
+}
+
+/// (0-based position, total matching) for a file in the name-sorted query.
+pub fn query_file_position(
+    db_path: &std::path::Path,
+    file_id: i64,
+    search: Option<&str>,
+) -> Result<Option<(u64, u64)>, String> {
+    let conn = read_only_conn(db_path)?;
+    let pattern = search.filter(|s| !s.is_empty()).map(|s| format!("%{s}%"));
+    let name: Option<String> = match conn.query_row("SELECT name FROM afiles WHERE id=?1", [file_id], |r| r.get(0)) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let Some(name) = name else { return Ok(None) };
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM afiles WHERE (?1 IS NULL OR name LIKE ?1)",
+        [&pattern], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    let before: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM afiles WHERE (?1 IS NULL OR name LIKE ?1) AND (name < ?2 COLLATE NOCASE OR (name = ?2 COLLATE NOCASE AND id < ?3))",
+        rusqlite::params![pattern, name, file_id], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    Ok(Some((before.max(0) as u64, total.max(0) as u64)))
+}
+
+pub fn query_group_file_ids(db_path: &std::path::Path, column: &str, value: &str) -> Result<Vec<i64>, String> {
+    if !matches!(column, "rating" | "file_type" | "folder_id" | "is_favorite") {
+        return Err(format!("unsupported group column: {column}"));
+    }
+    let val: i64 = value.parse().map_err(|_| format!("bad group value: {value}"))?;
+    let conn = read_only_conn(db_path)?;
+    let sql = format!("SELECT id FROM afiles WHERE {column}=?1 ORDER BY id");
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let ids = stmt.query_map([val], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    Ok(ids)
+}
+
+fn albums_has_display_order(conn: &rusqlite::Connection) -> bool {
+    conn.prepare("PRAGMA table_info(albums)")
+        .ok()
+        .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(1)).ok()
+            .map(|rows| rows.flatten().any(|c| c == "display_order_id")))
+        .unwrap_or(false)
+}
+
+fn album_columns(conn: &rusqlite::Connection) -> Vec<String> {
+    conn.prepare("PRAGMA table_info(albums)").ok()
+        .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(1)).ok()
+            .map(|rows| rows.flatten().collect()))
+        .unwrap_or_default()
+}
+
+pub fn album_create(db_path: &std::path::Path, name: &str, path: &str) -> Result<i64, String> {
+    if name.trim().is_empty() || path.trim().is_empty() {
+        return Err("album name and path are required".to_string());
+    }
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
+    let cols = album_columns(&conn);
+    let order: i64 = if cols.iter().any(|c| c == "display_order_id") {
+        conn.query_row("SELECT COALESCE(MAX(display_order_id),0)+1 FROM albums", [], |r| r.get(0)).unwrap_or(1)
+    } else { 0 };
+    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM albums WHERE name=?1)", [name], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if exists { return Err(format!("album already exists: {name}")); }
+    let mut names = vec!["name", "path"];
+    let mut vals: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(name.to_string()), Box::new(path.to_string())];
+    if cols.iter().any(|c| c == "total") { names.push("total"); vals.push(Box::new(0i64)); }
+    if cols.iter().any(|c| c == "display_order_id") { names.push("display_order_id"); vals.push(Box::new(order)); }
+    let placeholders = (1..=names.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+    let sql = format!("INSERT INTO albums({}) VALUES({placeholders})", names.join(","));
+    let refs: Vec<&dyn rusqlite::ToSql> = vals.iter().map(|b| b.as_ref()).collect();
+    conn.execute(&sql, refs.as_slice()).map_err(|e| format!("create album: {e}"))?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn album_rename(db_path: &std::path::Path, album_id: i64, name: &str) -> Result<bool, String> {
+    if name.trim().is_empty() { return Err("album name is required".to_string()); }
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
+    let changed = conn.execute("UPDATE albums SET name=?1 WHERE id=?2", rusqlite::params![name, album_id])
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+pub fn album_delete(db_path: &std::path::Path, album_id: i64) -> Result<bool, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
+    let folders: i64 = conn.query_row("SELECT COUNT(*) FROM afolders WHERE album_id=?1", [album_id], |r| r.get(0))
+        .map_err(|e| format!("count folders: {e}"))?;
+    if folders > 0 { return Err(format!("album not empty: {folders} folder(s)")); }
+    let changed = conn.execute("DELETE FROM albums WHERE id=?1", [album_id]).map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+pub fn album_reorder(db_path: &std::path::Path, ids: &[i64]) -> Result<usize, String> {
+    let mut conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open db: {e}"))?;
+    if !albums_has_display_order(&conn) { return Err("albums.display_order_id missing".to_string()); }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut changed = 0usize;
+    for (i, id) in ids.iter().enumerate() {
+        changed += tx.execute("UPDATE albums SET display_order_id=?1 WHERE id=?2", rusqlite::params![(i as i64) + 1, id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(changed)
+}
+
 /// Sidebar snapshot for switching the active library at runtime:
 /// album lines and supplemental filter lists rebuilt from a newly selected DB.
 pub fn sqlite_sidebar_snapshot(db_path: &std::path::Path) -> (String, Vec<Option<Vec<i64>>>) {
