@@ -44,3 +44,15 @@ Side-by-side record of measured numbers vs Lap baseline. Cells marked
 Lap baseline runs on this machine are not recorded in the repo; every such
 cell is `MISSING`. R6 parity sign-off requires measuring official Lap with the
 same fixtures, then replacing `MISSING` with observed numbers.
+
+## R0 / per-phase budget comparison (verified values)
+
+| Budget item | Target / baseline | Measured Rune | Status |
+|---|---|---|---|
+| 10k library browse frame gate | interactive 60fps target (R0 budget) | debug gate 14 frames max 122-138ms, RSS ~135-152MB; release recorded 100.6MB | PASS local provisional; cold real window not measured |
+| R2 shelf-bench | Lap baseline MISSING | release hot p50 3.725ms, quiet 0.552ms, p99 9.865ms, RSS 192.9MB; default 3.333/0.508, RSS 184.7MB | local only; Lap baseline missing |
+| Release artifact size | no formal cap; budget script MAX_BINARY_BYTES 256MiB | before strip 92631088 bytes (61.4MB prior to AF parser); strip release measured in #8/#13 | monitor exiftool_rs link cost |
+| Official DB backup/restore | preserve DB size/rows/version | 76816384 bytes, 15678 rows, user_version 24; cache empty smoke | PASS copy-only |
+| Synthetic 50MP / 96MP soak | decode within 2s memory budget | p50 8.72ms / 16.64ms; RSS ~17MB | synthetic only; real RAW/50MP viewer OWNER ONLY |
+| AI/face latency/RSS | not yet budgeted | dims/norm/top recorded; latency/RSS MISSING | LOCAL GAP |
+| Lap Tauri baseline | 0.8GB RSS / 1.3GB physical / 2.6GB peak (investigation narrative) | not re-measured on this machine | MISSING; needs legacy app run |

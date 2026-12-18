@@ -16,3 +16,6 @@ tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
 
 [profile.release]
 lto = true
+strip = true
+opt-level = "z"
+codegen-units = 1

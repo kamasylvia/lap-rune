@@ -53,7 +53,7 @@ struct Cli {
     map_zoom: u32,
     map_pan_x: i32,
     map_pan_y: i32,
-    markers: Vec<(f64, f64)>,
+    markers: Vec<(f64, f64, Option<i64>)>,
     events: Vec<String>,
     tile_cache_dir: Option<PathBuf>,
     image_soak: Option<PathBuf>,
@@ -137,7 +137,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut map_zoom: u32 = 12;
     let mut map_pan_x: i32 = 0;
     let mut map_pan_y: i32 = 0;
-    let mut markers: Vec<(f64, f64)> = Vec::new();
+    let mut markers: Vec<(f64, f64, Option<i64>)> = Vec::new();
     let mut events: Vec<String> = Vec::new();
     let mut tile_cache_dir: Option<PathBuf> = None;
     let mut image_soak: Option<PathBuf> = None;
@@ -616,10 +616,11 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--marker" => {
                 if let Some(value) = args.get(i + 1) {
-                    if let Some((a, b)) = value.split_once(',')
+                    let mut parts = value.split(',');
+                    if let (Some(a), Some(b)) = (parts.next(), parts.next())
                         && let (Ok(lat), Ok(lon)) = (a.parse::<f64>(), b.parse::<f64>())
                     {
-                        markers.push((lat, lon));
+                        markers.push((lat, lon, parts.next().and_then(|v| v.parse().ok())));
                     }
                     i += 1;
                 }
@@ -911,7 +912,8 @@ struct AppState {
     live_pairs: Rc<Vec<(i64, i64)>>,
     map_images: Rc<Vec<Image>>,
     map_vp: RefCell<Option<lap_core::MapViewport>>,
-    map_markers: Rc<Vec<(f64, f64)>>,
+    map_markers: Rc<Vec<(f64, f64, Option<i64>)>>,
+    map_offline_msg: Rc<str>,
     selected_nav: Cell<usize>,
     selected_file: Cell<usize>,
     filter_index: Cell<u8>,
@@ -2188,10 +2190,25 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             "MapState: z{} center {}/{}",
             vp.zoom, cx, cy
         )));
+        if !s.map_offline_msg.is_empty() {
+            column = column
+                .child(
+                    rune::el()
+                        .key("map-offline")
+                        .role("map-offline")
+                        .child(text(s.map_offline_msg.clone())),
+                );
+        }
+        let visible_ids: std::collections::HashSet<i64> =
+            s.records.borrow().iter().map(|record| record.id).collect();
         let inputs: Vec<(f64, f64)> = if s.map_markers.is_empty() {
             vec![(vp.center_lat, vp.center_lng)]
         } else {
-            s.map_markers.to_vec()
+            s.map_markers
+                .iter()
+                .filter(|(_, _, file_id)| file_id.is_none_or(|id| visible_ids.contains(&id)))
+                .map(|(lat, lon, _)| (*lat, *lon))
+                .collect()
         };
         let projected = lap_core::project_markers(&inputs, vp.zoom);
         let mut marker_row = row().gap(4.0);
@@ -3270,7 +3287,7 @@ fn main() {
                             let marker_inputs: Vec<(f64, f64)> = if cli.markers.is_empty() {
                                 vec![(lat, lon)]
                             } else {
-                                cli.markers.clone()
+                                cli.markers.iter().map(|(a, b, _)| (*a, *b)).collect()
                             };
                             let projected = lap_core::project_markers(&marker_inputs, vp.zoom);
                             let mclusters = lap_core::cluster_tiles(&projected, 2).len();
@@ -3832,7 +3849,18 @@ fn main() {
         .unwrap_or(1000);
     let video_muted_init = state_video.as_ref().is_none_or(|v| v.muted());
     let video_volume_init = state_video.as_ref().map_or(1.0, |v| v.volume());
-    let state_map_markers: Rc<Vec<(f64, f64)>> = Rc::new(cli.markers.clone());
+    let state_map_markers: Rc<Vec<(f64, f64, Option<i64>)>> = Rc::new(cli.markers.clone());
+    let map_offline_msg: Rc<str> = Rc::from(if map_viewport.is_some()
+        && cli.tile_cache_dir.is_some()
+        && state_map_images.len() < 9
+    {
+        format!(
+            "Map offline: {}/9 tiles unavailable",
+            9usize.saturating_sub(state_map_images.len())
+        )
+    } else {
+        String::new()
+    });
     let state_live_pairs: Rc<Vec<(i64, i64)>> = Rc::new(
         live_pairs
             .iter()
@@ -3910,6 +3938,7 @@ fn main() {
             map_images: state_map_images.clone(),
             map_vp: RefCell::new(map_viewport.clone()),
             map_markers: state_map_markers.clone(),
+            map_offline_msg: map_offline_msg.clone(),
             selected_nav: Cell::new(saved_nav),
             selected_file: Cell::new(saved_selected),
             filter_index: Cell::new(saved_filter as u8),

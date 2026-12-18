@@ -1,0 +1,32 @@
+# Rune bridge command inventory (verified from source, no fabricated rows)
+
+Source: `crates/lap-rune-bridge/src/main.rs` CLI parser + wired calls.
+Rows below are flags/seams actually present and exercised in this repo;
+unknown Lap Tauri commands are not invented here.
+
+| Bridge flag / UI key | Backend seam | Evidence |
+|---|---|---|
+| `--db`, `--thumb`, `--thumb-dir`, `--cache-root`, `--limit` | `SqliteFileQuery`/`FileQueryBackend`, thumbnail cache path | #13 gate/fixtures |
+| `--map-lat/lon/zoom/pan-x/pan-y/marker/events/tile-cache-dir` | `MapViewport`, `tile_cache_path`, `cluster_tiles`, `project_markers` | marker filter proof: 3 markers/1 cluster all; 2/0 with favorites filter; missing tiles `Map offline: 9/9 tiles unavailable` |
+| `--image-soak`, `--image-soak-frames`, `--workspace-media` edit/montage flags | image decode soak, `BasicEditor`, ffmpeg montage/freeform | 50MP/96MP synthetic soak, edit/montage PNG proofs |
+| `--ai-embed`, `--ai-nearest`, `--ai-text`, `--ai-model`, `--ai-text-model`, `--ai-tokenizer` | `embed_image_clip`, `embed_text_clip`, `nearest_embeddings` | CLIP image/text nearest outputs (#7) |
+| `--face-index`, `--face-match`, `--det-model`, `--emb-model` | `detect_faces_retinaface`, `embed_face_mobilefacenet`, `store_face`, `nearest_faces`; host `t_af_area::read_af_areas` | face fixture proofs; AF repo fixtures absent → fallback |
+| `--dedup-scan`, `--dedup-cancel-after`, `--similar-scan`, `--similar-cancel-after`, `--similar-threshold` | `scan_duplicates`, `scan_similar_images` | cancel/scan proofs (#7) |
+| `--xmp-rating`, `--meta-file/rating/title/description`, `--attach-tag`, `--detach-tag` | `XmpSidecar`, `update_metadata_batch`, `TagStore` | XMP/DB/tag fixtures; typed input save proof |
+| `--import-file/dest/move`, `--apply-rename`, `--db-rename`, `--rename-policy` | `import_and_organize`, `apply_batch_rename`, `FileOpsBackend` | copy/move/duplicate skip, typed rename proof |
+| `--backup-to/cache-root`, `--restore-from/db-dest/thumb-dest` | `backup_library`, `restore_library` | official DB copy 76816384 bytes/15678 rows |
+| `--folder-create/rename/move/delete`, `--folder-trash-dir`, `--folder-permanent` | `FolderOps`, `relocate_folder_thumbs`, `move_file_to_folder` | folder tree/DB/thumbs proofs |
+| `--edit-output/rotate/hflip`, `--montage-output`, `--freeform-montage-output` | `BasicEditor.normalize_edit`, ffmpeg filters/overlays | PNG dims/pixel proofs |
+| `--script`, `--tree`, `--snap`, `--bench-scroll`, `--events` | Rune headless tooling | every UI fixture script/tree/snapshot proof |
+| UI keys: `nav-*`, `search-field`, `filter-control`, `sort-control`, `view-*`, `compare-toggle`, `slideshow-toggle`, `auto-advance-toggle`, `external-open`, `viewer-*`, `video-mute/volume/fullscreen`, `open-import/metadata/delete/rename/tag/move/settings`, `info-*`, `dialog-*`, `settings-xmp/updater/thumb-size` | `apply_filters`, `sqlite_sidebar_filters`, `save_ui_state`, `spawn_external_open`, dialogs wired to lap-core | tree/script proofs in #4/#5/#6/#7 |
+
+## Known unmapped / gaps (not fabricated)
+
+- Full legacy Tauri command list (`src-tauri/src/lib.rs` `generate_handler!`) has
+  not been converted into a complete one-to-one command→service table yet.
+- Legacy `t_af_area::get_af_areas` is wrapped synchronously for bridge; real
+  non-empty EXIF AF fixture absent in repo.
+- Real external-open on macOS uses injected `LAP_RUNE_OPEN_PROGRAM`; default
+  headless remains plan-only.
+- AI/face background job progress/cancel and off-main-thread scheduling remain
+  open (`face_index`/`ai_embed` are synchronous before Rune start).
