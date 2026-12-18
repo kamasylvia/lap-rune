@@ -20,7 +20,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lap_core::{AlbumQueryBackend, FileQueryBackend, FilesQuery, SqliteAlbumQuery, SqliteFileQuery};
+use lap_core::{
+    AlbumQueryBackend, FileInfoBackend, FileQueryBackend, FilesQuery, SqliteAlbumQuery,
+    SqliteFileInfo, SqliteFileQuery,
+};
 use lap_rune::service::LapService;
 use rune::{
     App, AppSpec, ColorScheme, Cx, El, Image, ImageCache, PresentedOutcome, SurfaceFit, Tx, col,
@@ -213,6 +216,18 @@ fn main() {
         }
     };
 
+    let info_line = match SqliteFileInfo::new(&cli.db_path).file_info(1) {
+        Ok(Some(record)) => format!(
+            "Info #{} {} {}x{:?} taken={:?}",
+            record.id,
+            record.name,
+            record.width.map(|w| w.to_string()).unwrap_or_default(),
+            record.height.map(|h| h.to_string()).unwrap_or_default(),
+            record.taken_date
+        ),
+        Ok(None) => "Info: none".to_string(),
+        Err(error) => format!("Info unavailable: {error}"),
+    };
     let mut lines = format!(
         "Lap Rune bridge POC — {} ({} record(s), offset {}, limit {})",
         cli.db_path.display(),
@@ -220,7 +235,7 @@ fn main() {
         query.offset,
         query.limit
     );
-    lines.push_str(&format!("\n{album_lines}"));
+    lines.push_str(&format!("\n{album_lines}\n{info_line}"));
     for record in &records {
         lines.push_str(&format!(
             "\n#{} {} {}x{:?}",

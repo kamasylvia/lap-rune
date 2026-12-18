@@ -233,6 +233,57 @@ impl AlbumQueryBackend for SqliteAlbumQuery {
     }
 }
 
+/// Read-only file-info detail (R4 metadata panel POC).
+pub trait FileInfoBackend {
+    fn file_info(&self, file_id: i64) -> Result<Option<FileRecord>, String>;
+}
+
+/// Read-only file-info over rusqlite; mirrors `AFile::get_file_info` with a
+/// plain `WHERE id = ?` on the POC column set.
+pub struct SqliteFileInfo {
+    db_path: PathBuf,
+}
+
+impl SqliteFileInfo {
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+        }
+    }
+}
+
+impl FileInfoBackend for SqliteFileInfo {
+    fn file_info(&self, file_id: i64) -> Result<Option<FileRecord>, String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite::Connection::open_with_flags(&self.db_path, flags)
+            .map_err(|e| format!("open read-only {}: {}", self.db_path.display(), e))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, folder_id, file_type, width, height, taken_date \
+                 FROM afiles WHERE id = ?1",
+            )
+            .map_err(|e| format!("prepare file-info query: {}", e))?;
+        let mut rows = stmt
+            .query_map(rusqlite::params![file_id], |row| {
+                Ok(FileRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    folder_id: row.get(2)?,
+                    file_type: row.get(3)?,
+                    width: row.get(4)?,
+                    height: row.get(5)?,
+                    taken_date: row.get(6)?,
+                })
+            })
+            .map_err(|e| format!("run file-info query: {}", e))?;
+        match rows.next() {
+            Some(record) => record.map(Some).map_err(|e| format!("read file-info row: {}", e)),
+            None => Ok(None),
+        }
+    }
+}
+
 /// Long-running thumbnail-cache migration backend (cancellable by operation id).
 pub trait ThumbnailMigrationBackend {
     fn thumbnail_cache_migration_count(&self) -> Result<u64, String>;
@@ -339,6 +390,12 @@ mod tests {
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].name, "b.jpg");
         assert_eq!(page[0].width, Some(1024));
+        let info = SqliteFileInfo::new(&db_path).file_info(1).unwrap().unwrap();
+        assert_eq!(info.name, "a.jpg");
+        assert!(SqliteFileInfo::new(&db_path)
+            .file_info(999)
+            .unwrap()
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
