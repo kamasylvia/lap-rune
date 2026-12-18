@@ -1880,7 +1880,20 @@
       "restore_conflict": "Already exists → will be renamed",
       "restore_restoring": "Restoring...",
       "restore_success": "Restore completed. {count} libraries restored: {names}",
-      "restore_note": "Libraries with conflicting names will be renamed, and existing data will not be overwritten."
+      "restore_note": "Libraries with conflicting names will be renamed, and existing data will not be overwritten.",
+      "import_official_title": "Import from official Lap",
+      "import_official_hint": "Copy libraries from the official Lap app (official Lap must be closed)",
+      "import_official_running": "Official Lap is running; quit it to enable import",
+      "import_official_button": "Import...",
+      "import_official_dialog_title": "Import from official Lap",
+      "import_official_select_hint": "Select the official Lap libraries to copy into Lap Rune",
+      "import_official_select_all": "Select all",
+      "import_official_cache_note": "Thumbnails and previews are copied when available; a copy failure is non-fatal",
+      "import_official_source": "Source: {path}",
+      "import_official_not_found": "No official Lap library was found on this device",
+      "import_official_retry": "Retry",
+      "import_official_importing": "Importing...",
+      "import_official_success": "Imported {count} libraries: {names}"
     },
     "face_recognition": {
       "title": "People search",

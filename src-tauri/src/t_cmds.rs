@@ -5741,6 +5741,23 @@ pub fn restore_databases(
     t_storage::restore_databases(&backup_path, &selections)
 }
 
+#[tauri::command]
+pub fn is_official_lap_running() -> Result<bool, String> {
+    t_storage::is_official_lap_running()
+}
+
+#[tauri::command]
+pub fn get_official_lap_import_info() -> Result<t_storage::OfficialLapImportInfo, String> {
+    t_storage::get_official_lap_import_info()
+}
+
+#[tauri::command]
+pub fn import_official_lap_libraries(
+    library_ids: Vec<String>,
+) -> Result<t_storage::OfficialLapImportResult, String> {
+    t_storage::import_official_lap_libraries(&library_ids)
+}
+
 #[cfg(test)]
 mod system_locale_tests {
     use super::*;

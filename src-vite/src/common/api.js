@@ -157,6 +157,28 @@ export async function restoreDatabases(backupPath, selections) {
   }
 }
 
+export function isOfficialLapRunning() {
+  return invoke('is_official_lap_running');
+}
+
+export async function getOfficialLapImportInfo() {
+  try {
+    return await invoke('get_official_lap_import_info');
+  } catch (error) {
+    console.error('Failed to inspect official Lap library:', error);
+    throw error;
+  }
+}
+
+export async function importOfficialLapLibraries(libraryIds) {
+  try {
+    return await invoke('import_official_lap_libraries', { libraryIds });
+  } catch (error) {
+    console.error('Failed to import official Lap library:', error);
+    throw error;
+  }
+}
+
 // add a new library
 export async function addLibrary(name) {
   try {

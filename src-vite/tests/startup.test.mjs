@@ -126,31 +126,29 @@ test('first-content readiness waits for a paint and emits only once', async () =
   }
 });
 
-test('Home starts warmup and update checking once, including the corrupt-library view', async () => {
+test('Home starts warmup once, including the corrupt-library view', async () => {
   const home = await readFile(new URL('../src/views/Home.vue', import.meta.url), 'utf8');
   const start = home.indexOf('let startupFinished = false;');
   const code = ts.transpile(home.slice(start, home.indexOf('onMounted(async () => {', start)), {
     target: ts.ScriptTarget.ES2022,
   });
-  for (const autoCheckUpdates of [false, true]) {
-    const calls = [];
-    const frames = [];
-    const databaseCorrupted = ref(false);
-    const finish = new Function('watch', 'nextTick', 'databaseCorrupted', 'requestAnimationFrame', 'performance', 'invoke', 'config', 'checkForUpdates', 'uiStore', 'showLeftPane', 'SIDEBAR',
-      code + ';return finishStartup;')(
-      watch, nextTick, databaseCorrupted, callback => frames.push(callback), { mark() {} },
-      async (...args) => calls.push(args), { main: { sidebarIndex: 0 }, settings: { imageSearch: { model: 1 }, autoCheckUpdates } },
-      () => calls.push(['update']), { startupReady: false }, ref(false), { LIBRARY: 0, SEARCH: 1 },
-    );
-    databaseCorrupted.value = true;
-    await nextTick();
-    await nextTick();
-    assert.equal(calls.length, 0);
-    frames.shift()();
-    frames.shift()();
-    finish();
-    assert.deepEqual(calls, autoCheckUpdates ? [['finish_startup', { model: 1 }], ['update']] : [['finish_startup', { model: 1 }]]);
-  }
+  const calls = [];
+  const frames = [];
+  const databaseCorrupted = ref(false);
+  const finish = new Function('watch', 'nextTick', 'databaseCorrupted', 'requestAnimationFrame', 'performance', 'invoke', 'config', 'uiStore', 'showLeftPane', 'SIDEBAR',
+    code + ';return finishStartup;')(
+    watch, nextTick, databaseCorrupted, callback => frames.push(callback), { mark() {} },
+    async (...args) => calls.push(args), { main: { sidebarIndex: 0 }, settings: { imageSearch: { model: 1 } } },
+    { startupReady: false }, ref(false), { LIBRARY: 0, SEARCH: 1 },
+  );
+  databaseCorrupted.value = true;
+  await nextTick();
+  await nextTick();
+  assert.equal(calls.length, 0);
+  frames.shift()();
+  frames.shift()();
+  finish();
+  assert.deepEqual(calls, [['finish_startup', { model: 1 }]]);
 });
 
 test('media startup failure still mounts the app and reports the error', async () => {

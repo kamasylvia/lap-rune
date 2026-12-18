@@ -6,6 +6,7 @@
  * date:    2026-01-15
  */
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use zip::ZipWriter;
 use zip::read::ZipArchive;
 use zip::write::FileOptions;
 
+use crate::t_cache_storage;
 use crate::t_config::{self, AppConfig, Library, LibraryState};
 
 static DB_MIGRATION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -577,6 +579,668 @@ fn resolve_unique_name(name: &str, existing: &std::collections::HashSet<String>)
     format!("{} ({})", name, rand::random::<u16>())
 }
 
+// ============================================================================
+// Official Lap library import
+// ============================================================================
+
+const OFFICIAL_LAP_IDENTIFIER: &str = "com.julyx10.lap";
+const MAX_SUPPORTED_SCHEMA_VERSION: i64 = 28;
+const OFFICIAL_LAP_RUNNING_ERROR: &str =
+    "Official Lap is running. Quit official Lap before importing its library.";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialLapLibraryInfo {
+    pub id: String,
+    pub name: String,
+    pub db_file_size: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialLapImportInfo {
+    pub running: bool,
+    pub source_dir: Option<String>,
+    pub libraries: Vec<OfficialLapLibraryInfo>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialLapImportResult {
+    pub imported_count: usize,
+    pub imported_names: Vec<String>,
+    pub cache_files_copied: u64,
+    pub cache_warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct OfficialAppConfig {
+    #[serde(default)]
+    db_storage_dir: Option<String>,
+    #[serde(default)]
+    thumbnail_cache_dir: Option<String>,
+    #[serde(default)]
+    libraries: Vec<OfficialLibraryEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct OfficialLibraryEntry {
+    id: String,
+    name: String,
+}
+
+struct OfficialLapLibrary {
+    id: String,
+    name: String,
+    db_path: PathBuf,
+    db_file_size: i64,
+}
+
+struct OfficialLapSource {
+    data_dir: PathBuf,
+    cache_dir: PathBuf,
+    config: OfficialAppConfig,
+    libraries: Vec<OfficialLapLibrary>,
+}
+
+fn official_lap_storage_roots() -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let data_root = dirs::data_local_dir()
+        .ok_or_else(|| "Failed to locate the local AppData directory".to_string())?;
+    let cache_root =
+        dirs::cache_dir().ok_or_else(|| "Failed to locate the local cache directory".to_string())?;
+    Ok(vec![
+        (
+            data_root.join(OFFICIAL_LAP_IDENTIFIER),
+            cache_root.join(OFFICIAL_LAP_IDENTIFIER),
+        ),
+        (
+            data_root.join(format!("{}.debug", OFFICIAL_LAP_IDENTIFIER)),
+            cache_root.join(format!("{}.debug", OFFICIAL_LAP_IDENTIFIER)),
+        ),
+    ])
+}
+
+fn valid_official_library_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains('/')
+        && !id.contains('\\')
+        && id != "."
+        && id != ".."
+        && !id.contains("..")
+}
+
+fn resolve_official_libraries(
+    data_dir: &Path,
+    config: &OfficialAppConfig,
+) -> Vec<OfficialLapLibrary> {
+    let mut entries = config.libraries.clone();
+    if entries.is_empty() {
+        let libraries_dir = data_dir.join("libraries");
+        if let Ok(read_dir) = fs::read_dir(&libraries_dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("db") {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|name| name.to_str())
+                    && valid_official_library_id(stem)
+                {
+                    entries.push(OfficialLibraryEntry {
+                        id: stem.to_string(),
+                        name: stem.to_string(),
+                    });
+                }
+            }
+        }
+        entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
+    }
+
+    let db_dir = config
+        .db_storage_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("libraries"));
+
+    entries
+        .into_iter()
+        .filter(|entry| valid_official_library_id(&entry.id))
+        .filter_map(|entry| {
+            let db_path = db_dir.join(format!("{}.db", entry.id));
+            let metadata = fs::metadata(&db_path).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            Some(OfficialLapLibrary {
+                id: entry.id,
+                name: entry.name,
+                db_path,
+                db_file_size: metadata.len() as i64,
+            })
+        })
+        .collect()
+}
+
+fn load_official_lap_source() -> Result<Option<OfficialLapSource>, String> {
+    let Some((data_dir, cache_dir)) = official_lap_storage_roots()?
+        .into_iter()
+        .find(|(data_dir, _)| data_dir.is_dir())
+    else {
+        return Ok(None);
+    };
+
+    let config_path = data_dir.join("app-config.json");
+    let config = if config_path.is_file() {
+        let content = fs::read_to_string(&config_path)
+            .map_err(|e| format!("Failed to read official Lap config: {}", e))?;
+        serde_json::from_str(&content)
+            .map_err(|e| format!("Failed to parse official Lap config: {}", e))?
+    } else {
+        OfficialAppConfig::default()
+    };
+    let libraries = resolve_official_libraries(&data_dir, &config);
+    Ok(Some(OfficialLapSource {
+        data_dir,
+        cache_dir,
+        config,
+        libraries,
+    }))
+}
+
+fn official_lap_process_matches(pid: u32, comm: &str, self_pid: u32) -> bool {
+    if pid == self_pid {
+        return false;
+    }
+    let lower = comm.trim().to_ascii_lowercase();
+    if lower.contains("lap-rune") || lower.contains("lap rune") {
+        return false;
+    }
+    let basename = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    matches!(basename, "lap" | "lap.exe")
+}
+
+#[cfg(unix)]
+fn list_processes() -> Result<Vec<(u32, String)>, String> {
+    let output = std::process::Command::new("ps")
+        .args(["-ax", "-o", "pid=,comm="])
+        .output()
+        .map_err(|e| format!("Failed to inspect running processes: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Failed to inspect running processes: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut processes = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(pid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(comm) = parts.next() else {
+            continue;
+        };
+        processes.push((pid, comm.trim().to_string()));
+    }
+    Ok(processes)
+}
+
+#[cfg(windows)]
+fn list_processes() -> Result<Vec<(u32, String)>, String> {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .output()
+        .map_err(|e| format!("Failed to inspect running processes: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Failed to inspect running processes: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut processes = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split(',');
+        let name = fields.next().unwrap_or("").trim().trim_matches('"');
+        let Some(pid) = fields
+            .next()
+            .and_then(|value| value.trim().trim_matches('"').parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !name.is_empty() {
+            processes.push((pid, name.to_string()));
+        }
+    }
+    Ok(processes)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn list_processes() -> Result<Vec<(u32, String)>, String> {
+    Err("Official Lap process detection is unsupported on this platform.".to_string())
+}
+
+/// Return whether an official Lap process is currently running.
+pub fn is_official_lap_running() -> Result<bool, String> {
+    let self_pid = std::process::id();
+    Ok(list_processes()?
+        .into_iter()
+        .any(|(pid, comm)| official_lap_process_matches(pid, &comm, self_pid)))
+}
+
+pub fn get_official_lap_import_info() -> Result<OfficialLapImportInfo, String> {
+    let running = is_official_lap_running()?;
+    let source = load_official_lap_source()?;
+    let (source_dir, libraries) = match source {
+        Some(source) => (
+            Some(source.data_dir.to_string_lossy().into_owned()),
+            source
+                .libraries
+                .into_iter()
+                .map(|library| OfficialLapLibraryInfo {
+                    id: library.id,
+                    name: library.name,
+                    db_file_size: library.db_file_size,
+                })
+                .collect(),
+        ),
+        None => (None, Vec::new()),
+    };
+    Ok(OfficialLapImportInfo {
+        running,
+        source_dir,
+        libraries,
+    })
+}
+
+fn snapshot_official_library_db(source: &Path, dest: &Path) -> Result<i64, String> {
+    let source_conn = rusqlite::Connection::open_with_flags(
+        source,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
+        format!(
+            "Failed to open official Lap database '{}' read-only: {}",
+            source.display(),
+            e
+        )
+    })?;
+    let version: i64 = source_conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| format!("Failed to read official database schema version: {}", e))?;
+    if version > MAX_SUPPORTED_SCHEMA_VERSION {
+        return Err(format!(
+            "Official Lap database schema {} is newer than this build supports ({})",
+            version, MAX_SUPPORTED_SCHEMA_VERSION
+        ));
+    }
+
+    let mut dest_conn = rusqlite::Connection::open(dest)
+        .map_err(|e| format!("Failed to create staged database '{}': {}", dest.display(), e))?;
+    {
+        let backup = rusqlite::backup::Backup::new(&source_conn, &mut dest_conn)
+            .map_err(|e| format!("Failed to start SQLite snapshot: {}", e))?;
+        backup
+            .run_to_completion(256, Duration::from_millis(0), None)
+            .map_err(|e| format!("Failed to snapshot official Lap database: {}", e))?;
+    }
+    drop(dest_conn);
+
+    let staged_conn = rusqlite::Connection::open_with_flags(
+        dest,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Failed to verify staged database: {}", e))?;
+    let staged_version: i64 = staged_conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| format!("Failed to verify staged database schema: {}", e))?;
+    if staged_version != version {
+        return Err("Staged database schema version changed during snapshot".to_string());
+    }
+    Ok(version)
+}
+
+fn copy_cache_dir_merge(
+    source: &Path,
+    dest: &Path,
+    skip_top_level_motion: bool,
+    copied: &mut u64,
+) -> Result<(), String> {
+    if !source.exists() {
+        return Ok(());
+    }
+    copy_cache_dir_recursive(source, dest, skip_top_level_motion, true, copied)
+}
+
+fn copy_cache_dir_recursive(
+    source: &Path,
+    dest: &Path,
+    skip_top_level_motion: bool,
+    is_top_level: bool,
+    copied: &mut u64,
+) -> Result<(), String> {
+    fs::create_dir_all(dest)
+        .map_err(|e| format!("Failed to create cache directory '{}': {}", dest.display(), e))?;
+    let entries = fs::read_dir(source)
+        .map_err(|e| format!("Failed to read cache directory '{}': {}", source.display(), e))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("Failed to inspect cache directory '{}': {}", source.display(), e))?;
+        let name = entry.file_name();
+        if is_top_level && skip_top_level_motion && name == "motion" {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("Failed to inspect cache entry '{}': {}", entry.path().display(), e))?;
+        let destination = dest.join(&name);
+        if file_type.is_dir() {
+            copy_cache_dir_recursive(&entry.path(), &destination, false, false, copied)?;
+        } else if file_type.is_file() {
+            if destination.exists() {
+                continue;
+            }
+            fs::copy(entry.path(), &destination).map_err(|e| {
+                format!(
+                    "Failed to copy cache file '{}' to '{}': {}",
+                    entry.path().display(),
+                    destination.display(),
+                    e
+                )
+            })?;
+            *copied += 1;
+        }
+    }
+    Ok(())
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+fn official_thumbnail_cache_root(source: &OfficialLapSource) -> PathBuf {
+    source
+        .config
+        .thumbnail_cache_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| source.cache_dir.clone())
+}
+
+fn remove_file_best_effort(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+fn remove_dir_best_effort(path: &Path) {
+    let _ = fs::remove_dir_all(path);
+}
+
+fn remove_library_files_best_effort(
+    dest_db_dir: &Path,
+    dest_thumb_root: Option<&Path>,
+    dest_app_cache_dir: &Path,
+    library_ids: &[String],
+) {
+    for library_id in library_ids {
+        for suffix in [".db", ".db-wal", ".db-shm"] {
+            remove_file_best_effort(&dest_db_dir.join(format!("{}{}", library_id, suffix)));
+        }
+        if let Some(root) = dest_thumb_root {
+            remove_dir_best_effort(&root.join(library_id));
+        }
+        remove_dir_best_effort(&dest_app_cache_dir.join(library_id));
+    }
+}
+
+fn import_official_lap_libraries_impl(
+    source: &OfficialLapSource,
+    library_ids: &[String],
+    dest_db_dir: &Path,
+    dest_thumb_root: Option<&Path>,
+    dest_app_cache_dir: &Path,
+    existing_names: &HashSet<String>,
+    is_running: impl Fn() -> Result<bool, String>,
+) -> Result<(Vec<Library>, OfficialLapImportResult), String> {
+    if library_ids.is_empty() {
+        return Err("No libraries selected for import.".to_string());
+    }
+    if is_running()? {
+        return Err(OFFICIAL_LAP_RUNNING_ERROR.to_string());
+    }
+
+    let mut selected: Vec<&OfficialLapLibrary> = Vec::with_capacity(library_ids.len());
+    for library_id in library_ids {
+        let Some(library) = source.libraries.iter().find(|library| library.id == *library_id) else {
+            return Err(format!(
+                "Official Lap library '{}' is no longer available.",
+                library_id
+            ));
+        };
+        selected.push(library);
+    }
+
+    fs::create_dir_all(dest_db_dir)
+        .map_err(|e| format!("Failed to create database directory: {}", e))?;
+
+    let mut names = existing_names.clone();
+    let mut staged: Vec<(Library, String, PathBuf)> = Vec::with_capacity(selected.len());
+    let mut stage_paths: Vec<PathBuf> = Vec::with_capacity(selected.len());
+
+    for library in &selected {
+        if !valid_official_library_id(&library.id) {
+            return Err(format!("Invalid official Lap library id '{}'.", library.id));
+        }
+        let new_id = Uuid::new_v4().to_string();
+        let name = resolve_unique_name(&library.name, &names);
+        names.insert(name.clone());
+        let staged_path = dest_db_dir.join(format!(".{}.tmp", new_id));
+        stage_paths.push(staged_path.clone());
+        if let Err(error) = snapshot_official_library_db(&library.db_path, &staged_path) {
+            for path in &stage_paths {
+                remove_file_best_effort(path);
+            }
+            return Err(error);
+        }
+        let now = chrono::Utc::now().timestamp();
+        let new_library = Library {
+            id: new_id,
+            name,
+            created_at: now,
+            state: LibraryState::default(),
+            hidden: false,
+        };
+        staged.push((new_library, library.id.clone(), staged_path));
+    }
+
+    let mut cache_files_copied = 0u64;
+    let mut cache_warnings = Vec::new();
+    let source_thumb_root = official_thumbnail_cache_root(source);
+    let source_app_cache = &source.cache_dir;
+
+    for (new_library, old_id, _) in &staged {
+        match dest_thumb_root {
+            Some(root) => {
+                if let Err(error) = copy_cache_dir_merge(
+                    &source_thumb_root.join(old_id),
+                    &root.join(&new_library.id),
+                    true,
+                    &mut cache_files_copied,
+                ) {
+                    cache_warnings.push(error);
+                }
+            }
+            None => {
+                cache_warnings.push(
+                    "Thumbnail cache unavailable; thumbnails will regenerate.".to_string(),
+                );
+            }
+        }
+
+        if let Err(error) = copy_cache_dir_merge(
+            &source_app_cache.join(old_id).join("motion"),
+            &dest_app_cache_dir.join(&new_library.id).join("motion"),
+            false,
+            &mut cache_files_copied,
+        ) {
+            cache_warnings.push(error);
+        }
+    }
+
+    if !paths_refer_to_same_dir(source_app_cache, dest_app_cache_dir) {
+        for relative in ["raw-previews", "video_cache"] {
+            if let Err(error) = copy_cache_dir_merge(
+                &source_app_cache.join(relative),
+                &dest_app_cache_dir.join(relative),
+                false,
+                &mut cache_files_copied,
+            ) {
+                cache_warnings.push(error);
+            }
+        }
+    }
+
+    let still_running = match is_running() {
+        Ok(running) => running,
+        Err(error) => {
+            for path in &stage_paths {
+                remove_file_best_effort(path);
+            }
+            let new_ids: Vec<String> = staged
+                .iter()
+                .map(|(library, _, _)| library.id.clone())
+                .collect();
+            remove_library_files_best_effort(
+                dest_db_dir,
+                dest_thumb_root,
+                dest_app_cache_dir,
+                &new_ids,
+            );
+            return Err(error);
+        }
+    };
+    if still_running {
+        for path in &stage_paths {
+            remove_file_best_effort(path);
+        }
+        let new_ids: Vec<String> = staged
+            .iter()
+            .map(|(library, _, _)| library.id.clone())
+            .collect();
+        remove_library_files_best_effort(
+            dest_db_dir,
+            dest_thumb_root,
+            dest_app_cache_dir,
+            &new_ids,
+        );
+        return Err(OFFICIAL_LAP_RUNNING_ERROR.to_string());
+    }
+
+    let mut new_libraries = Vec::with_capacity(staged.len());
+    for (new_library, _, staged_path) in staged {
+        let final_path = dest_db_dir.join(format!("{}.db", new_library.id));
+        if let Err(error) = fs::rename(&staged_path, &final_path) {
+            remove_file_best_effort(&staged_path);
+            let mut ids: Vec<String> = new_libraries
+                .iter()
+                .map(|library: &Library| library.id.clone())
+                .collect();
+            ids.push(new_library.id.clone());
+            remove_library_files_best_effort(
+                dest_db_dir,
+                dest_thumb_root,
+                dest_app_cache_dir,
+                &ids,
+            );
+            return Err(format!(
+                "Failed to install imported database '{}': {}",
+                final_path.display(),
+                error
+            ));
+        }
+        new_libraries.push(new_library);
+    }
+
+    let result = OfficialLapImportResult {
+        imported_count: new_libraries.len(),
+        imported_names: new_libraries
+            .iter()
+            .map(|library| library.name.clone())
+            .collect(),
+        cache_files_copied,
+        cache_warnings,
+    };
+
+    Ok((new_libraries, result))
+}
+
+pub fn import_official_lap_libraries(
+    library_ids: &[String],
+) -> Result<OfficialLapImportResult, String> {
+    if library_ids.is_empty() {
+        return Err("No libraries selected for import.".to_string());
+    }
+    let _migration_guard = DbMigrationGuard::acquire()?;
+    let Some(source) = load_official_lap_source()? else {
+        return Err("No official Lap library was found.".to_string());
+    };
+    let config = t_config::load_app_config()?;
+    let dest_db_dir = get_db_storage_dir_from_config(&config)?;
+    let dest_app_cache_dir = t_config::get_app_cache_dir()?;
+    let cache_access = t_cache_storage::access();
+    let (dest_thumb_root, mut cache_warnings) = match &cache_access {
+        Ok(_) => match t_cache_storage::root() {
+            Ok(root) => (Some(root), Vec::new()),
+            Err(error) => (
+                None,
+                vec![format!("Thumbnail cache unavailable: {}", error)],
+            ),
+        },
+        Err(error) => (
+            None,
+            vec![format!("Thumbnail cache unavailable: {}", error)],
+        ),
+    };
+
+    let existing_names: HashSet<String> = config.libraries.iter().map(|library| library.name.clone()).collect();
+    let (new_libraries, mut result) = import_official_lap_libraries_impl(
+        &source,
+        library_ids,
+        &dest_db_dir,
+        dest_thumb_root.as_deref(),
+        &dest_app_cache_dir,
+        &existing_names,
+        is_official_lap_running,
+    )?;
+
+    let new_ids: Vec<String> = new_libraries
+        .iter()
+        .map(|library| library.id.clone())
+        .collect();
+    if let Err(error) = t_config::update_app_config(|config| {
+        config.libraries.extend(new_libraries);
+        Ok(())
+    }) {
+        remove_library_files_best_effort(
+            &dest_db_dir,
+            dest_thumb_root.as_deref(),
+            &dest_app_cache_dir,
+            &new_ids,
+        );
+        return Err(error);
+    }
+
+    result.cache_warnings.splice(0..0, cache_warnings.drain(..));
+    Ok(result)
+}
+
 #[cfg(test)]
 mod migration_tests {
     use super::*;
@@ -672,5 +1336,169 @@ mod migration_tests {
         assert!(warnings[0].contains("default.db-wal"));
         assert!(cleanup_old_databases(&source_dir.0, &libraries).is_empty());
         assert!(!source.exists());
+    }
+
+    fn make_official_library(root: &Path) -> (OfficialLapSource, PathBuf) {
+        let db_path = root.join("official.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version=24;
+             CREATE TABLE afiles(id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO afiles VALUES(1, 'original');",
+        )
+        .unwrap();
+        drop(conn);
+        let source = OfficialLapSource {
+            data_dir: root.to_path_buf(),
+            cache_dir: root.join("cache"),
+            config: OfficialAppConfig::default(),
+            libraries: vec![OfficialLapLibrary {
+                id: "default".to_string(),
+                name: "Default Library".to_string(),
+                db_path: db_path.clone(),
+                db_file_size: fs::metadata(&db_path).unwrap().len() as i64,
+            }],
+        };
+        (source, db_path)
+    }
+
+    fn write_test_file(path: &Path, content: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn official_lap_process_matching_ignores_fork_and_self() {
+        assert!(official_lap_process_matches(10, "Lap", 1));
+        assert!(official_lap_process_matches(
+            10,
+            "/Applications/Lap.app/Contents/MacOS/Lap",
+            1
+        ));
+        assert!(official_lap_process_matches(10, "lap.exe", 1));
+        assert!(!official_lap_process_matches(10, "Lap", 10));
+        assert!(!official_lap_process_matches(10, "lap-rune", 1));
+        assert!(!official_lap_process_matches(
+            10,
+            "/Volumes/disk/lap-rune/src-tauri/target/debug/Lap",
+            1
+        ));
+        assert!(!official_lap_process_matches(10, "Lap Rune", 1));
+        assert!(!official_lap_process_matches(10, "LapHelper", 1));
+    }
+
+    #[test]
+    fn official_import_snapshots_database_and_copies_matching_cache() {
+        let source_dir = TestDir::new();
+        let dest_db_dir = TestDir::new();
+        let dest_thumb_dir = TestDir::new();
+        let dest_app_cache_dir = TestDir::new();
+        let (source, source_db) = make_official_library(&source_dir.0);
+
+        write_test_file(
+            &source.cache_dir.join("default/3/ab/abcdef.jpg"),
+            b"thumbnail",
+        );
+        write_test_file(
+            &source.cache_dir.join("default/motion/1-2-3-0.mp4"),
+            b"motion",
+        );
+        write_test_file(&source.cache_dir.join("raw-previews/raw-key"), b"raw");
+        write_test_file(&source.cache_dir.join("video_cache/video-key"), b"video");
+        let source_db_before = fs::read(&source_db).unwrap();
+
+        let existing_names: HashSet<String> =
+            ["Default Library".to_string()].into_iter().collect();
+        let (new_libraries, result) = import_official_lap_libraries_impl(
+            &source,
+            &["default".to_string()],
+            &dest_db_dir.0,
+            Some(&dest_thumb_dir.0),
+            &dest_app_cache_dir.0,
+            &existing_names,
+            || Ok(false),
+        )
+        .unwrap();
+
+        assert_eq!(result.imported_count, 1);
+        assert_eq!(result.imported_names, vec!["Default Library (1)".to_string()]);
+        assert_eq!(result.cache_files_copied, 4);
+        assert!(result.cache_warnings.is_empty());
+        assert_eq!(new_libraries.len(), 1);
+        let new_id = &new_libraries[0].id;
+        assert_ne!(new_id, "default");
+
+        let imported = rusqlite::Connection::open(dest_db_dir.0.join(format!("{}.db", new_id))).unwrap();
+        assert_eq!(
+            imported
+                .query_row("SELECT name FROM afiles WHERE id=1", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "original"
+        );
+        assert_eq!(
+            fs::read(dest_thumb_dir.0.join(new_id).join("3/ab/abcdef.jpg")).unwrap(),
+            b"thumbnail"
+        );
+        assert_eq!(
+            fs::read(dest_app_cache_dir.0.join(new_id).join("motion/1-2-3-0.mp4")).unwrap(),
+            b"motion"
+        );
+        assert_eq!(
+            fs::read(dest_app_cache_dir.0.join("raw-previews/raw-key")).unwrap(),
+            b"raw"
+        );
+        assert_eq!(
+            fs::read(dest_app_cache_dir.0.join("video_cache/video-key")).unwrap(),
+            b"video"
+        );
+        assert_eq!(fs::read(&source_db).unwrap(), source_db_before);
+    }
+
+    #[test]
+    fn official_import_aborts_if_official_lap_starts_during_import() {
+        let source_dir = TestDir::new();
+        let dest_db_dir = TestDir::new();
+        let dest_thumb_dir = TestDir::new();
+        let dest_app_cache_dir = TestDir::new();
+        let (source, _) = make_official_library(&source_dir.0);
+        let checks = std::cell::Cell::new(0);
+        let result = import_official_lap_libraries_impl(
+            &source,
+            &["default".to_string()],
+            &dest_db_dir.0,
+            Some(&dest_thumb_dir.0),
+            &dest_app_cache_dir.0,
+            &HashSet::new(),
+            || {
+                checks.set(checks.get() + 1);
+                Ok(checks.get() > 1)
+            },
+        );
+        assert!(result.unwrap_err().contains("Official Lap is running"));
+        assert_eq!(fs::read_dir(&dest_db_dir.0).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&dest_thumb_dir.0).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&dest_app_cache_dir.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn official_import_rejects_newer_schema() {
+        let source_dir = TestDir::new();
+        let dest_db_dir = TestDir::new();
+        let (source, db_path) = make_official_library(&source_dir.0);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA user_version=29;").unwrap();
+        drop(conn);
+        let error = import_official_lap_libraries_impl(
+            &source,
+            &["default".to_string()],
+            &dest_db_dir.0,
+            None,
+            &dest_db_dir.0.join("cache"),
+            &HashSet::new(),
+            || Ok(false),
+        )
+        .unwrap_err();
+        assert!(error.contains("newer than this build supports"));
+        assert_eq!(fs::read_dir(&dest_db_dir.0).unwrap().count(), 0);
     }
 }

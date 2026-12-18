@@ -1,10 +1,10 @@
 [package]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-name = "Lap"
+name = "lap-rune"
 version = "0.4.1"
 description = "An offline-first photo manager for large local libraries."
 homepage = "https://julyx10.github.io/lap"
-repository = "https://github.com/julyx10/lap"
+repository = "https://github.com/kamasylvia/lap-rune"
 authors = ["julyx10 <tiangle@gmail.com>"]
 edition = "2024"
 license = "GPL-3.0-or-later"
@@ -37,14 +37,12 @@ tauri-plugin-os = "2.3.2"
 tauri-plugin-fs = "2.4.5"
 tauri-plugin-dialog = "2.6.0"
 tauri-plugin-process = "2.3.1"
-tauri-plugin-updater = "2.10.0"
-tauri-plugin-aptabase = "1.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 quick-xml = "0.37.5"
 plist = "1.8.0"
 memmap2 = "0.9"
-rusqlite = { version = "0.32.1", features = ["bundled", "collation", "hooks"] }
+rusqlite = { version = "0.32.1", features = ["bundled", "collation", "hooks", "backup"] }
 chrono = "0.4"
 rstar = "0.12"
 csv = "1"

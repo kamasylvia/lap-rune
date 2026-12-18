@@ -632,6 +632,22 @@
                 {{ $t('settings.database.restore') }}
               </button>
             </div>
+
+            <div class="ui-section-row gap-4">
+              <div class="min-w-0 flex flex-col gap-0.5 ui-section-label">
+                <div>{{ $t('settings.database.import_official_title') }}</div>
+                <div class="ui-section-label-desp">
+                  {{ officialLapRunning ? $t('settings.database.import_official_running') : $t('settings.database.import_official_hint') }}
+                </div>
+              </div>
+              <button
+                class="btn btn-sm btn-ghost rounded-box bg-base-100 border border-base-content/30 text-base-content/70 hover:text-base-content disabled:opacity-50 disabled:cursor-not-allowed"
+                :disabled="officialLapRunning || isChangingDbStorage || isChangingThumbnailCache"
+                @click="showImportOfficialDialog = true"
+              >
+                {{ $t('settings.database.import_official_button') }}
+              </button>
+            </div>
           </div>
 
           <!-- map -->
@@ -845,6 +861,12 @@
       @done="onRestoreDone"
       @cancel="showRestoreDialog = false"
     />
+
+    <ImportOfficialLapDialog
+      v-if="showImportOfficialDialog"
+      @done="onImportOfficialDone"
+      @cancel="showImportOfficialDialog = false"
+    />
   </div>
 </template>
 
@@ -873,6 +895,7 @@ import {
   resetDbStorageDir,
   isFaceIndexing,
   isUsingCustomDbStorage,
+  isOfficialLapRunning,
   getImageSearchModelStatus,
   setImageSearchModel,
   downloadMultilingualImageSearchModel,
@@ -895,6 +918,7 @@ import ModalDialog from '@/components/ModalDialog.vue';
 import ChangeLocationDialog from '@/components/ChangeLocationDialog.vue';
 import BackupDialog from '@/components/BackupDialog.vue';
 import RestoreDialog from '@/components/RestoreDialog.vue';
+import ImportOfficialLapDialog from '@/components/ImportOfficialLapDialog.vue';
 import TButton from '@/components/TButton.vue';
 
 /// i18n
@@ -1057,6 +1081,9 @@ const showResetDbStorageDialog = ref(false);
 const showBackupDialog = ref(false);
 const showStatusBarFieldsDialog = ref(false);
 const showRestoreDialog = ref(false);
+const showImportOfficialDialog = ref(false);
+const officialLapRunning = ref(true);
+let officialLapPoll: ReturnType<typeof setInterval> | null = null;
 const isDownloadingMultilingualModel = ref(false);
 const isCancelingMultilingualModelDownload = ref(false);
 const multilingualModelDownloadProgress = ref(0);
@@ -1071,6 +1098,19 @@ let unlistenGridHoverInfoTooltip: (() => void) | null = null;
 const onRestoreDone = () => {
   showRestoreDialog.value = false;
   emit('libraries-changed');
+};
+
+const onImportOfficialDone = () => {
+  showImportOfficialDialog.value = false;
+  emit('libraries-changed');
+};
+
+const refreshOfficialLapStatus = async () => {
+  try {
+    officialLapRunning.value = await isOfficialLapRunning();
+  } catch {
+    officialLapRunning.value = true;
+  }
 };
 
 const languages = [
@@ -1726,6 +1766,10 @@ onMounted(async () => {
   const appConfig = await getAppConfig();
   cleanupLibraryCount.value = appConfig?.libraries?.length ?? 0;
   autoWriteXmp.value = appConfig ? Boolean(appConfig.auto_write_xmp) : null;
+  await refreshOfficialLapStatus();
+  officialLapPoll = setInterval(() => {
+    void refreshOfficialLapStatus();
+  }, 2000);
 
   // Show window after mount
   await appWindow.show();
@@ -1745,6 +1789,10 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  if (officialLapPoll) {
+    clearInterval(officialLapPoll);
+    officialLapPoll = null;
+  }
   if (unlistenCloseRequested) {
     unlistenCloseRequested();
     unlistenCloseRequested = null;
@@ -1805,9 +1853,6 @@ watch(() => config.settings.showToolTip, (newValue) => {
 });
 watch(() => config.settings.showStatusBar, (newValue) => {
   emit('settings-showStatusBar-changed', newValue);
-});
-watch(() => config.settings.autoCheckUpdates, (newValue) => {
-  emit('settings-autoCheckUpdates-changed', newValue);
 });
 // watch(() => config.settings.showComment, (newValue) => {
 //   emit('settings-showComment-changed', newValue);

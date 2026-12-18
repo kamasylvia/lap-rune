@@ -1880,7 +1880,20 @@
       "restore_conflict": "已存在 → 将自动重命名",
       "restore_restoring": "正在恢复...",
       "restore_success": "恢复完成。已恢复 {count} 个资料库：{names}",
-      "restore_note": "名称冲突的资料库将被重命名，现有数据不会被覆盖。"
+      "restore_note": "名称冲突的资料库将被重命名，现有数据不会被覆盖。",
+      "import_official_title": "从官方 Lap 导入",
+      "import_official_hint": "拷贝官方 Lap 的资料库（需先退出官方 Lap）",
+      "import_official_running": "官方 Lap 正在运行，退出后才能导入",
+      "import_official_button": "导入...",
+      "import_official_dialog_title": "从官方 Lap 导入",
+      "import_official_select_hint": "选择要拷贝到 Lap Rune 的官方 Lap 资料库",
+      "import_official_select_all": "全选",
+      "import_official_cache_note": "可用时一并拷贝缩略图和预览缓存；缓存拷贝失败不影响导入",
+      "import_official_source": "来源：{path}",
+      "import_official_not_found": "本机未找到官方 Lap 资料库",
+      "import_official_retry": "重试",
+      "import_official_importing": "正在导入...",
+      "import_official_success": "已导入 {count} 个资料库：{names}"
     },
     "face_recognition": {
       "title": "人物搜索",
