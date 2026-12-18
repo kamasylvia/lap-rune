@@ -366,6 +366,37 @@ pub trait MotionPhotoBackend {
 
 pub struct MotionPhotoReader;
 
+impl MotionPhotoReader {
+    /// Extract the embedded MP4 to a new file (refuses to overwrite).
+    /// Returns the video byte length written.
+    pub fn extract_to_file(
+        &self,
+        jpeg_bytes: &[u8],
+        out: &std::path::Path,
+    ) -> Result<u64, String> {
+        let video = embedded_mp4(jpeg_bytes).ok_or("no embedded motion video")?;
+        if out.exists() {
+            return Err(format!("destination exists: {}", out.display()));
+        }
+        if let Some(parent) = out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {}", parent.display(), e))?;
+        }
+        let file_name = out
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "video.mp4".to_string());
+        let tmp = out.with_file_name(format!(".{}.tmp-{}", file_name, std::process::id()));
+        std::fs::write(&tmp, video)
+            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        std::fs::rename(&tmp, out)
+            .map_err(|e| format!("install {}: {}", out.display(), e))?;
+        Ok(video.len() as u64)
+    }
+}
+
 impl MotionPhotoBackend for MotionPhotoReader {
     fn motion_info(&self, jpeg_bytes: &[u8]) -> MotionInfo {
         match embedded_mp4(jpeg_bytes) {
@@ -1388,6 +1419,18 @@ mod tests {
         let plain =
             MotionPhotoReader.motion_info(&std::fs::read(dir.join("thumb.png")).unwrap_or_default());
         assert!(!plain.has_motion);
+        let clip_path = dir.join("clip.mp4");
+        let written = MotionPhotoReader
+            .extract_to_file(&motion_bytes, &clip_path)
+            .unwrap();
+        assert_eq!(written, video.len() as u64);
+        assert_eq!(&std::fs::read(&clip_path).unwrap()[4..8], b"ftyp");
+        assert!(MotionPhotoReader
+            .extract_to_file(&motion_bytes, &clip_path)
+            .is_err());
+        assert!(MotionPhotoReader
+            .extract_to_file(&[], &dir.join("none.mp4"))
+            .is_err());
         let rename_dir = dir.join("rename-fixtures");
         std::fs::create_dir_all(&rename_dir).unwrap();
         let from = rename_dir.join("old.jpg");
