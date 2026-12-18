@@ -787,9 +787,22 @@ fn apply_map_events(vp: &mut lap_core::MapViewport, events: &[String]) {
 }
 
 fn setup(s: &mut AppState, waker: Waker) {
+    apply_filters(s);
     if let Some(video) = &s.video {
         video.set_waker(waker);
     }
+}
+
+fn saved_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":");
+    let start = body.find(&needle)? + needle.len();
+    let rest = &body[start..];
+    let end = rest.find([',', '}']).unwrap_or(rest.len());
+    Some(rest[..end].trim().trim_matches('"'))
+}
+
+fn saved_usize(body: &str, key: &str) -> Option<usize> {
+    saved_value(body, key)?.parse().ok()
 }
 
 fn poll_slideshow(s: &mut AppState, clock: f64, tx: &mut Tx) {
@@ -927,6 +940,7 @@ struct AppState {
     histogram: Rc<[u32; 16]>,
     compare_mode: Cell<bool>,
     af_points: Rc<Vec<(f32, f32)>>,
+    af_source: Rc<str>,
     slideshow_playing: Cell<bool>,
     auto_advance: Cell<bool>,
     slideshow_interval_ms: u64,
@@ -1286,18 +1300,30 @@ fn run_move_dialog(state: &mut AppState) {
     state.dialog.set(0);
 }
 
-fn persist_settings(state: &AppState) {
+fn save_ui_state(state: &AppState) -> bool {
     let Some(path) = state.settings_file.as_ref() else {
-        return;
+        return false;
     };
     let body = format!(
-        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\"}}\n",
-        state.xmp_auto_writeback.get()
+        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\",\"view\":\"{}\",\"sidebar\":{},\"filter\":{},\"sort\":{},\"selected\":{},\"zoom\":{:.2},\"rotate\":{},\"compare\":{}}}\n",
+        state.xmp_auto_writeback.get(),
+        if state.list_view.get() { "list" } else { "grid" },
+        state.selected_nav.get(),
+        state.filter_index.get(),
+        state.sort_index.get(),
+        state.selected_file.get(),
+        state.viewer_zoom.get(),
+        state.viewer_rotate.get(),
+        state.compare_mode.get()
     );
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let ok = std::fs::write(path.as_ref(), body).is_ok();
+    std::fs::write(path.as_ref(), body).is_ok()
+}
+
+fn persist_settings(state: &AppState) {
+    let ok = save_ui_state(state);
     *state.dialog_result.borrow_mut() = format!(
         "settings xmp_auto_writeback={} persisted={}",
         if state.xmp_auto_writeback.get() { "on" } else { "off" },
@@ -1317,6 +1343,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .on_press(move |state: &mut AppState| {
                 state.selected_nav.set(index);
                 apply_filters(state);
+                let _ = save_ui_state(state);
             })
             .child(text(line.to_string()));
         sidebar = sidebar.child(row);
@@ -1342,7 +1369,8 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .key("filter-control")
                 .role("filter-control")
                 .on_press(|state: &mut AppState| {
-                    state.filter_index.set((state.filter_index.get() + 1) % 3)
+                    state.filter_index.set((state.filter_index.get() + 1) % 3);
+                    let _ = save_ui_state(state);
                 })
                 .child(text(filter_labels[s.filter_index.get() as usize % 3])),
         )
@@ -1351,7 +1379,8 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .key("sort-control")
                 .role("sort-control")
                 .on_press(|state: &mut AppState| {
-                    state.sort_index.set((state.sort_index.get() + 1) % 3)
+                    state.sort_index.set((state.sort_index.get() + 1) % 3);
+                    let _ = save_ui_state(state);
                 })
                 .child(text(sort_labels[s.sort_index.get() as usize % 3])),
         )
@@ -1360,7 +1389,10 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .key("view-grid")
                 .role("view-switcher")
                 .checked(!s.list_view.get())
-                .on_press(|state: &mut AppState| state.list_view.set(false))
+                .on_press(|state: &mut AppState| {
+                    state.list_view.set(false);
+                    let _ = save_ui_state(state);
+                })
                 .child(text("Grid")),
         )
         .child(
@@ -1368,7 +1400,10 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .key("view-list")
                 .role("view-switcher")
                 .checked(s.list_view.get())
-                .on_press(|state: &mut AppState| state.list_view.set(true))
+                .on_press(|state: &mut AppState| {
+                    state.list_view.set(true);
+                    let _ = save_ui_state(state);
+                })
                 .child(text("List")),
         )
         .child(
@@ -1477,10 +1512,19 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .key("external-open")
                 .role("viewer-button")
                 .on_press(|state: &mut AppState| {
-                    *state.external_open_status.borrow_mut() = format!(
-                        "ExternalOpen: planned program=open path={}",
-                        state.op_path.display()
-                    );
+                    let program = std::env::var("LAP_RUNE_OPEN_PROGRAM").unwrap_or_default();
+                    let result = if program.trim().is_empty() {
+                        format!(
+                            "ExternalOpen: planned program=open path={}",
+                            state.op_path.display()
+                        )
+                    } else {
+                        match lap_core::spawn_external_open(&program, &state.op_path) {
+                            Ok(()) => format!("ExternalOpen: spawned program={program} path={}", state.op_path.display()),
+                            Err(error) => format!("ExternalOpen: error={error}"),
+                        }
+                    };
+                    *state.external_open_status.borrow_mut() = result;
                 })
                 .child(text("Open external")),
         );
@@ -1691,10 +1735,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             s.fullscreen.get(),
             s.video.is_some()
         )))
-        .child(text(format!(
-            "ExternalOpen: {}",
-            s.external_open_status.borrow()
-        )));
+        .child(text(s.external_open_status.borrow().clone()));
     if !s.af_points.is_empty() {
         let mut overlay = row().key("af-overlay").role("af-overlay").gap(4.0);
         for (index, (x, y)) in s.af_points.iter().enumerate() {
@@ -1709,7 +1750,11 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         }
         column = column
             .child(overlay)
-            .child(text(format!("AFOverlay: points={}", s.af_points.len())));
+            .child(text(format!(
+                "AFOverlay: points={} source={}",
+                s.af_points.len(),
+                s.af_source
+            )));
     } else {
         column = column.child(text(
             "AFOverlay: none (Lap fallback: no AF metadata -> no overlay)",
@@ -3757,16 +3802,30 @@ fn main() {
         .map(|img| lap_core::luminance_histogram(img.into_rgb8().as_raw()))
         .unwrap_or([0u32; 16]);
     let state_histogram = Rc::new(histogram);
-    let af_points: Rc<Vec<(f32, f32)>> = Rc::new(
-        std::env::var("LAP_RUNE_AF_POINT")
-            .unwrap_or_default()
-            .split(';')
-            .filter_map(|pair| {
-                let (x, y) = pair.split_once(',')?;
-                Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
-            })
-            .collect(),
-    );
+    let env_af = std::env::var("LAP_RUNE_AF_POINT").ok();
+    let (af_points, af_source): (Vec<(f32, f32)>, &str) = if let Some(spec) = env_af.as_deref() {
+        (
+            spec.split(';')
+                .filter_map(|pair| {
+                    let (x, y) = pair.split_once(',')?;
+                    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+                })
+                .collect(),
+            "env-seam",
+        )
+    } else {
+        let areas = lap_rune::t_af_area::read_af_areas(
+            cli.thumb_path.to_string_lossy().as_ref(),
+        );
+        let points = areas
+            .iter()
+            .map(|area| ((area.x + area.width / 2.0) as f32, (area.y + area.height / 2.0) as f32))
+            .collect::<Vec<_>>();
+        let source = if points.is_empty() { "exif-none/fallback" } else { "exif" };
+        (points, source)
+    };
+    let af_points: Rc<Vec<(f32, f32)>> = Rc::new(af_points);
+    let af_source: Rc<str> = Rc::from(af_source);
     let slideshow_interval_ms = std::env::var("LAP_RUNE_SLIDESHOW_MS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -3805,10 +3864,23 @@ fn main() {
     let bench_ms: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
     let scroll_y = cli.scroll_y;
     let settings_file_path = std::env::var_os("LAP_RUNE_SETTINGS_FILE").map(PathBuf::from);
-    let xmp_default = settings_file_path
+    let initial_settings_body = settings_file_path
         .as_ref()
         .and_then(|path| std::fs::read_to_string(path).ok())
-        .is_some_and(|body| body.contains("\"xmp_auto_writeback\":true"));
+        .unwrap_or_default();
+    let xmp_default = initial_settings_body.contains("\"xmp_auto_writeback\":true");
+    let saved_view_list = initial_settings_body.contains("\"view\":\"list\"");
+    let saved_nav = saved_usize(&initial_settings_body, "sidebar").unwrap_or(0);
+    let saved_filter = saved_usize(&initial_settings_body, "filter").unwrap_or(0);
+    let saved_sort = saved_usize(&initial_settings_body, "sort").unwrap_or(0);
+    let saved_selected = saved_usize(&initial_settings_body, "selected").unwrap_or(0);
+    let saved_zoom = saved_value(&initial_settings_body, "zoom")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(1.0);
+    let saved_rotate = saved_value(&initial_settings_body, "rotate")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let saved_compare = initial_settings_body.contains("\"compare\":true");
     let state_settings_file = settings_file_path.map(Rc::new);
 
     let spec = AppSpec {
@@ -3838,14 +3910,14 @@ fn main() {
             map_images: state_map_images.clone(),
             map_vp: RefCell::new(map_viewport.clone()),
             map_markers: state_map_markers.clone(),
-            selected_nav: Cell::new(0),
-            selected_file: Cell::new(0),
-            filter_index: Cell::new(0),
-            sort_index: Cell::new(0),
-            list_view: Cell::new(false),
+            selected_nav: Cell::new(saved_nav),
+            selected_file: Cell::new(saved_selected),
+            filter_index: Cell::new(saved_filter as u8),
+            sort_index: Cell::new(saved_sort as u8),
+            list_view: Cell::new(saved_view_list),
             viewer_fit: Cell::new(true),
-            viewer_zoom: Cell::new(1.0),
-            viewer_rotate: Cell::new(0),
+            viewer_zoom: Cell::new(saved_zoom),
+            viewer_rotate: Cell::new(saved_rotate),
             viewer_rating: Cell::new(0),
             viewer_favorite: Cell::new(false),
             dialog: Cell::new(0),
@@ -3872,8 +3944,9 @@ fn main() {
             cache_root: Rc::new(cli.cache_root.clone()),
             thumb_size: Cell::new(1),
             histogram: state_histogram.clone(),
-            compare_mode: Cell::new(false),
+            compare_mode: Cell::new(saved_compare),
             af_points: af_points.clone(),
+            af_source: af_source.clone(),
             slideshow_playing: Cell::new(false),
             auto_advance: Cell::new(true),
             slideshow_interval_ms,
@@ -3882,7 +3955,7 @@ fn main() {
             video_muted: Cell::new(video_muted_init),
             video_volume: Cell::new(video_volume_init),
             fullscreen: Cell::new(false),
-            external_open_status: RefCell::new("not requested".to_string()),
+            external_open_status: RefCell::new("ExternalOpen: not requested".to_string()),
             rename_policy_index: Cell::new(0),
             rename_target_edit: TextEdit::new(
                 std::env::var("LAP_RUNE_RENAME_TO").unwrap_or_else(|_| "renamed-dialog.jpg".to_string()),

@@ -2729,11 +2729,27 @@ pub fn update_metadata_batch(
 /// 16-bin luminance histogram from packed RGB8 bytes (R5 viewer histogram).
 pub fn luminance_histogram(rgb: &[u8]) -> [u32; 16] {
     let mut bins = [0u32; 16];
-    for pixel in rgb.chunks_exact(3) {
+    for pixel in rgb.as_chunks::<3>().0 {
         let luma = (77u32 * pixel[0] as u32 + 150u32 * pixel[1] as u32 + 29u32 * pixel[2] as u32) >> 8;
         bins[(luma.min(255) as usize) * 16 / 256] += 1;
     }
     bins
+}
+
+/// Spawn an external opener program for a file path (injected program enables tests).
+pub fn spawn_external_open(program: &str, path: &std::path::Path) -> Result<(), String> {
+    if program.trim().is_empty() {
+        return Err("external open program is empty".to_string());
+    }
+    let status = std::process::Command::new(program)
+        .arg(path)
+        .status()
+        .map_err(|e| format!("spawn external open: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("external open program exited with {status}"))
+    }
 }
 
 /// Supplemental sidebar entries (R4/R5 GUI shell): collections, people, calendar
@@ -2782,6 +2798,37 @@ pub fn sqlite_sidebar_filters(db_path: &std::path::Path) -> Vec<(String, Vec<i64
                     }
                     out.push((format!("Person [{}] {}", row.0, row.1), ids));
                 }
+            }
+        }
+    }
+    let has_col = |table: &str, col: &str| -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            [table, col],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    };
+    if has_table("afiles") && has_col("afiles", "rating") {
+        if let Ok(mut stmt) = conn.prepare("SELECT id FROM afiles WHERE rating >= 4 ORDER BY id") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
+                out.push(("Smart [rated >= 4]".to_string(), rows.flatten().collect()));
+            }
+        }
+    }
+    if has_table("afiles") && has_col("afiles", "is_favorite") {
+        if let Ok(mut stmt) = conn.prepare("SELECT id FROM afiles WHERE is_favorite = 1 ORDER BY id") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
+                out.push(("Smart [favorites]".to_string(), rows.flatten().collect()));
+            }
+        }
+    }
+    if has_table("afiles") && has_col("afiles", "gps_latitude") && has_col("afiles", "gps_longitude") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id FROM afiles WHERE gps_latitude IS NOT NULL AND gps_longitude IS NOT NULL ORDER BY id",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
+                out.push(("Smart [with location]".to_string(), rows.flatten().collect()));
             }
         }
     }
@@ -3932,5 +3979,10 @@ mod tests {
             0
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_open_spawn_harmless_program() {
+        spawn_external_open("/usr/bin/true", std::path::Path::new("/tmp")).unwrap();
     }
 }

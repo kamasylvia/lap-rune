@@ -17,6 +17,11 @@ pub struct AfArea {
     pub focused: Option<bool>,
 }
 
+/// Synchronous bridge seam: same read-only MakerNote parser as the GUI command.
+pub fn read_af_areas(file_path: &str) -> Vec<AfArea> {
+    read(file_path)
+}
+
 #[tauri::command]
 pub async fn get_af_areas(file_path: String) -> Result<Vec<AfArea>, String> {
     tauri::async_runtime::spawn_blocking(move || read(&file_path))
