@@ -615,6 +615,23 @@ where
     })
 }
 
+/// Inverse slippy projection: tile `(x, y)` at `zoom` -> NW-corner lat/lng.
+pub fn tile_to_latlon(x: u32, y: u32, zoom: u32) -> (f64, f64) {
+    let n = (1u32 << zoom) as f64;
+    let lng = x as f64 / n * 360.0 - 180.0;
+    let lat = (std::f64::consts::PI * (1.0 - 2.0 * y as f64 / n)).sinh().atan().to_degrees();
+    (lat, lng)
+}
+
+/// Pan a map center by whole tiles (clamped to the valid tile range).
+pub fn pan_center(lat: f64, lng: f64, zoom: u32, dx: i32, dy: i32) -> (f64, f64) {
+    let (cx, cy) = latlon_to_tile(lat, lng, zoom);
+    let max = (1i64 << zoom.min(31)) - 1;
+    let x = (cx as i64 + dx as i64).clamp(0, max) as u32;
+    let y = (cy as i64 + dy as i64).clamp(0, max) as u32;
+    tile_to_latlon(x, y, zoom)
+}
+
 /// Tiles in a `cols`x`rows` viewport centered on a lat/lng (row-major,
 /// clamped to the valid tile range at the chosen zoom).
 pub fn viewport_tiles(
@@ -641,6 +658,14 @@ pub fn viewport_tiles(
         }
     }
     Ok(tiles)
+}
+
+/// Project marker lat/lngs to slippy tiles at `zoom` (order preserved).
+pub fn project_markers(markers: &[(f64, f64)], zoom: u32) -> Vec<(u32, u32)> {
+    markers
+        .iter()
+        .map(|&(lat, lng)| latlon_to_tile(lat, lng, zoom))
+        .collect()
 }
 
 /// Grid-cell clustering of slippy tiles for map markers (R3).
@@ -1832,6 +1857,10 @@ mod tests {
         assert!(tile_url("https://example.com/{z}/{x}.png", 1, 0, 0).is_err());
         assert!(tile_url("https://example.com/{z}/{x}/{y}.png", 1, 2, 0).is_err());
         assert!(tile_url("https://example.com/{z}/{x}/{y}.png", 23, 0, 0).is_err());
+        let (pan_lat, pan_lng) = pan_center(48.8566, 2.3522, 12, 1, 0);
+        assert_eq!(latlon_to_tile(pan_lat, pan_lng, 12).0, 2075);
+        let (edge_lat, edge_lng) = pan_center(85.05112878, -180.0, 2, -5, -5);
+        assert_eq!(latlon_to_tile(edge_lat, edge_lng, 2), (0, 0));
         let viewport = viewport_tiles(48.8566, 2.3522, 12, 3, 3).unwrap();
         assert_eq!(viewport.len(), 9);
         assert!(viewport.contains(&(2074, 1409)));
@@ -1840,6 +1869,9 @@ mod tests {
         assert!(pole.iter().all(|&(x, y)| x < 4 && y < 4));
         assert!(viewport_tiles(0.0, 0.0, 23, 3, 3).is_err());
         assert!(viewport_tiles(0.0, 0.0, 12, 0, 3).unwrap().is_empty());
+        let projected = project_markers(&[(48.8566, 2.3522), (48.86, 2.35)], 12);
+        assert_eq!(projected[0], (2074, 1409));
+        assert_eq!(cluster_tiles(&projected, 2).len(), 1);
         let clusters = cluster_tiles(&[(0, 0), (1, 1), (9, 9), (10, 10)], 8);
         assert_eq!(clusters, vec![((0, 0), 2), ((1, 1), 2)]);
         assert!(cluster_tiles(&[], 8).is_empty());

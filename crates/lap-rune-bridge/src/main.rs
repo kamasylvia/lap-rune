@@ -47,6 +47,9 @@ struct Cli {
     map_lat: Option<f64>,
     map_lon: Option<f64>,
     map_zoom: u32,
+    map_pan_x: i32,
+    map_pan_y: i32,
+    markers: Vec<(f64, f64)>,
     tile_cache_dir: Option<PathBuf>,
     bench_scroll: bool,
     probe: bool,
@@ -67,6 +70,9 @@ fn parse_args() -> Result<Cli, String> {
     let mut map_lat: Option<f64> = None;
     let mut map_lon: Option<f64> = None;
     let mut map_zoom: u32 = 12;
+    let mut map_pan_x: i32 = 0;
+    let mut map_pan_y: i32 = 0;
+    let mut markers: Vec<(f64, f64)> = Vec::new();
     let mut tile_cache_dir: Option<PathBuf> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
@@ -128,6 +134,28 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--map-pan-x" => {
+                if let Some(value) = args.get(i + 1) {
+                    map_pan_x = value.parse().unwrap_or(0);
+                    i += 1;
+                }
+            }
+            "--map-pan-y" => {
+                if let Some(value) = args.get(i + 1) {
+                    map_pan_y = value.parse().unwrap_or(0);
+                    i += 1;
+                }
+            }
+            "--marker" => {
+                if let Some(value) = args.get(i + 1) {
+                    if let Some((a, b)) = value.split_once(',')
+                        && let (Ok(lat), Ok(lon)) = (a.parse::<f64>(), b.parse::<f64>())
+                    {
+                        markers.push((lat, lon));
+                    }
+                    i += 1;
+                }
+            }
             "--map-zoom" => {
                 if let Some(value) = args.get(i + 1) {
                     map_zoom = value.parse().unwrap_or(12);
@@ -172,6 +200,9 @@ fn parse_args() -> Result<Cli, String> {
         map_lat,
         map_lon,
         map_zoom,
+        map_pan_x,
+        map_pan_y,
+        markers,
         tile_cache_dir,
         bench_scroll,
         probe,
@@ -186,6 +217,7 @@ struct AppState {
     finished: Cell<bool>,
     images: Rc<Vec<Image>>,
     map_images: Rc<Vec<Image>>,
+    marker_labels: Rc<Vec<String>>,
     thumb_paths: Rc<Vec<Option<PathBuf>>>,
     thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
     image_cache: Rc<ImageCache>,
@@ -307,6 +339,17 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             strip = strip.child(preview);
         }
         column = column.child(strip);
+    }
+    if !s.marker_labels.is_empty() {
+        let mut marker_row = row().gap(4.0);
+        for label in s.marker_labels.iter() {
+            marker_row = marker_row.child(
+                rune::el()
+                    .role("marker")
+                    .child(text(label.clone())),
+            );
+        }
+        column = column.child(marker_row);
     }
     let grid = col()
         .key("file-grid")
@@ -603,6 +646,8 @@ fn main() {
     let map_template = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
     let map_line = match (cli.map_lat, cli.map_lon) {
         (Some(lat), Some(lon)) => {
+            let (lat, lon) =
+                lap_core::pan_center(lat, lon, cli.map_zoom, cli.map_pan_x, cli.map_pan_y);
             let (x, y) = lap_core::latlon_to_tile(lat, lon, cli.map_zoom);
             match lap_core::tile_url(map_template, cli.map_zoom, x, y) {
                 Ok(url) if cli.tile_cache_dir.is_none() => {
@@ -703,8 +748,15 @@ fn main() {
                                 misses += 1;
                             }
                             let clusters = lap_core::cluster_tiles(&viewport, 2).len();
+                            let marker_inputs: Vec<(f64, f64)> = if cli.markers.is_empty() {
+                                vec![(lat, lon)]
+                            } else {
+                                cli.markers.clone()
+                            };
+                            let projected = lap_core::project_markers(&marker_inputs, cli.map_zoom);
+                            let mclusters = lap_core::cluster_tiles(&projected, 2).len();
                             format!(
-                                "Map: z{} tiles={} hit={} miss={} errors={} bytes={} center={}/{} drawn={} clusters={} path={} rendered=ok",
+                                "Map: z{} tiles={} hit={} miss={} errors={} bytes={} center={}/{} drawn={} clusters={} markers={} mclusters={} path={} rendered=ok",
                                 cli.map_zoom,
                                 viewport.len().max(1),
                                 hits,
@@ -715,6 +767,8 @@ fn main() {
                                 y,
                                 drawn,
                                 clusters,
+                                projected.len(),
+                                mclusters,
                                 fetch.path.display()
                             )
                         }
@@ -854,7 +908,13 @@ fn main() {
     let state_images: Rc<Vec<Image>> = Rc::new(images);
     let mut map_images: Vec<Image> = Vec::new();
     if let (Some(root), Some(lat), Some(lon)) = (&cli.tile_cache_dir, cli.map_lat, cli.map_lon)
-        && let Ok(viewport) = lap_core::viewport_tiles(lat, lon, cli.map_zoom, 3, 3)
+        && let Ok(viewport) = lap_core::viewport_tiles(
+            lap_core::pan_center(lat, lon, cli.map_zoom, cli.map_pan_x, cli.map_pan_y).0,
+            lap_core::pan_center(lat, lon, cli.map_zoom, cli.map_pan_x, cli.map_pan_y).1,
+            cli.map_zoom,
+            3,
+            3,
+        )
     {
         for (tx, ty) in viewport {
             let Ok(path) = lap_core::tile_cache_path(root, cli.map_zoom, tx, ty) else {
@@ -869,6 +929,23 @@ fn main() {
         }
     }
     let state_map_images: Rc<Vec<Image>> = Rc::new(map_images);
+    let marker_labels: Vec<String> =
+        if let (Some(lat), Some(lon)) = (cli.map_lat, cli.map_lon) {
+            let (plat, plon) =
+                lap_core::pan_center(lat, lon, cli.map_zoom, cli.map_pan_x, cli.map_pan_y);
+            let inputs: Vec<(f64, f64)> = if cli.markers.is_empty() {
+                vec![(plat, plon)]
+            } else {
+                cli.markers.clone()
+            };
+            lap_core::project_markers(&inputs, cli.map_zoom)
+                .iter()
+                .map(|(x, y)| format!("M {x}/{y}"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let state_marker_labels: Rc<Vec<String>> = Rc::new(marker_labels);
     let thumb_paths: Vec<Option<PathBuf>> = records
         .iter()
         .map(|record| {
@@ -906,6 +983,7 @@ fn main() {
             finished: Cell::new(false),
             images: state_images.clone(),
             map_images: state_map_images.clone(),
+            marker_labels: state_marker_labels.clone(),
             thumb_paths: state_thumb_paths.clone(),
             thumb_cache: state_thumb_cache.clone(),
             image_cache: image_cache.clone(),
