@@ -81,6 +81,10 @@ struct Cli {
     library_op: Option<String>,
     xmp_op: Option<String>,
     xmp_settings_file: Option<PathBuf>,
+    person_op: Option<String>,
+    ai_status: bool,
+    model_dir: Option<PathBuf>,
+    ai_install: Option<String>,
     import_files: Vec<PathBuf>,
     import_dest: Option<PathBuf>,
     import_move: bool,
@@ -188,6 +192,10 @@ fn parse_args() -> Result<Cli, String> {
     let mut library_op: Option<String> = None;
     let mut xmp_op: Option<String> = None;
     let mut xmp_settings_file: Option<PathBuf> = None;
+    let mut person_op: Option<String> = None;
+    let mut ai_status = false;
+    let mut model_dir: Option<PathBuf> = None;
+    let mut ai_install: Option<String> = None;
     let mut import_files: Vec<PathBuf> = Vec::new();
     let mut import_dest: Option<PathBuf> = None;
     let mut import_move = false;
@@ -729,6 +737,25 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--person-op" => {
+                if let Some(value) = args.get(i + 1) {
+                    person_op = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--ai-status" => ai_status = true,
+            "--model-dir" => {
+                if let Some(value) = args.get(i + 1) {
+                    model_dir = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--ai-install" => {
+                if let Some(value) = args.get(i + 1) {
+                    ai_install = Some(value.clone());
+                    i += 1;
+                }
+            }
             "--xmp-rating" => {
                 if let Some(value) = args.get(i + 1) {
                     xmp_rating = value.parse().ok();
@@ -870,6 +897,10 @@ fn parse_args() -> Result<Cli, String> {
         library_op,
         xmp_op,
         xmp_settings_file,
+        person_op,
+        ai_status,
+        model_dir,
+        ai_install,
         import_files,
         import_dest,
         import_move,
@@ -3988,6 +4019,109 @@ fn main() {
     } else {
         "XmpOp: not requested".to_string()
     };
+    let person_op_line = if let Some(spec) = &cli.person_op {
+        let parts = spec.splitn(3, ':').collect::<Vec<_>>();
+        let result: Result<String, String> = match parts.as_slice() {
+            ["list"] => lap_core::PersonStore::list(&cli.db_path).map(|rows| {
+                format!(
+                    "PersonOp: list=[{}]",
+                    rows.iter()
+                        .map(|p| format!("{}:{}:faces={}:files={}", p.id, p.name, p.face_count, p.file_count))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }),
+            ["stats"] => lap_core::PersonStore::stats(&cli.db_path)
+                .map(|(p, f, a)| format!("PersonOp: stats persons={p} faces={f} assigned={a}")),
+            ["rename", id, name] => id
+                .parse::<i64>()
+                .map_err(|_| "bad person id".to_string())
+                .and_then(|id| {
+                    lap_core::PersonStore::rename(&cli.db_path, id, name)
+                        .map(|changed| format!("PersonOp: rename id={id} name={name} changed={changed}"))
+                }),
+            ["delete", id] => id
+                .parse::<i64>()
+                .map_err(|_| "bad person id".to_string())
+                .and_then(|id| {
+                    lap_core::PersonStore::delete(&cli.db_path, id)
+                        .map(|changed| format!("PersonOp: delete id={id} changed={changed}"))
+                }),
+            ["merge", source, target] => source
+                .parse::<i64>()
+                .map_err(|_| "bad source id".to_string())
+                .and_then(|source| {
+                    target
+                        .parse::<i64>()
+                        .map_err(|_| "bad target id".to_string())
+                        .and_then(|target| {
+                            lap_core::PersonStore::merge(&cli.db_path, source, target)
+                                .map(|moved| format!("PersonOp: merge {source}->{target} moved={moved}"))
+                        })
+                }),
+            ["faces", id] => id
+                .parse::<i64>()
+                .map_err(|_| "bad person id".to_string())
+                .and_then(|id| {
+                    lap_core::PersonStore::faces_for_person(&cli.db_path, id).map(|rows| {
+                        format!(
+                            "PersonOp: faces person={id} count={} files=[{}]",
+                            rows.len(),
+                            rows.iter()
+                                .map(|f| f.file_id.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        )
+                    })
+                }),
+            ["file-faces", id] => id
+                .parse::<i64>()
+                .map_err(|_| "bad file id".to_string())
+                .and_then(|id| {
+                    lap_core::PersonStore::faces_for_file(&cli.db_path, id).map(|rows| {
+                        format!("PersonOp: file_faces file={id} count={}", rows.len())
+                    })
+                }),
+            _ => Err("expected list|stats|rename:<id>:<name>|delete:<id>|merge:<src>:<dst>|faces:<person_id>|file-faces:<file_id>".to_string()),
+        };
+        result.unwrap_or_else(|error| format!("PersonOp unavailable: {error}"))
+    } else {
+        "PersonOp: not requested".to_string()
+    };
+    let ai_status_line = if cli.ai_status || cli.ai_install.is_some() {
+        let dir = cli
+            .model_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models"));
+        let install = if let Some(spec) = &cli.ai_install {
+            match spec.split_once(':') {
+                Some((name, source)) => match lap_core::ai_install_model(
+                    Path::new(source),
+                    &dir,
+                    name,
+                ) {
+                    Ok(bytes) => format!(" install={name}:{bytes}"),
+                    Err(error) => format!(" install_error={error:?}"),
+                },
+                None => " install_error=expected <name:source>".to_string(),
+            }
+        } else {
+            String::new()
+        };
+        let status = lap_core::ai_model_status(&dir)
+            .iter()
+            .map(|(name, size)| {
+                format!(
+                    "{name}={}",
+                    size.map(|s| s.to_string()).unwrap_or_else(|| "missing".to_string())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("AiStatus: dir={} [{status}]{install}", dir.display())
+    } else {
+        "AiStatus: not requested".to_string()
+    };
     let query_stats_line = if cli.query_stats {
         match lap_core::query_count_and_sum(&cli.db_path, cli.search.as_deref()) {
             Ok(stats) => format!(
@@ -4235,7 +4369,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
@@ -4535,6 +4669,9 @@ fn main() {
         || cli.album_op.is_some()
         || cli.library_op.is_some()
         || cli.xmp_op.is_some()
+        || cli.person_op.is_some()
+        || cli.ai_status
+        || cli.ai_install.is_some()
         || !cli.import_files.is_empty()
         || cli.import_dest.is_some()
         || cli.db_rename.is_some()

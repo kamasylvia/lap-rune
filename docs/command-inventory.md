@@ -25,17 +25,19 @@ unknown Lap Tauri commands are not invented here.
 | `--album-op access:<id>|preview:<id>:<root>|relink:<id>:<root>` | `album_accessibility`, `preview_album_relink`, `relink_album` | official copy: access album 1 exists=true; preview folders=351 root_exists=false; relink updated_folders=351, album+all 351 afolder paths now /tmp/relink-root prefix |
 | `--library-file <tsv> --library-op list|add|edit|remove|hide|reorder` | `LibraryStore::{list,add,edit,remove,set_hidden,reorder}` | fixture: add Family id=1; add Work id=2; edit Family2; hide+reorder id=2; list `[2:Work...order=0, 1:Family2...order=1]`; remove id=1 |
 | `--xmp-op import:<id>:<image>|settings:<0|1>:<0|1>|show [--xmp-settings-file]` | `import_xmp_rating`, `xmp_settings`, `save_xmp_settings` | fixture sidecar rating=4 -> import rating=Some(4), DB rating 4; settings auto_import=true auto_write=false persisted/show |
+| `--person-op list|stats|rename:<id>:<name>|delete:<id>|merge:<src>:<dst>|faces:<person>|file-faces:<file>` | `PersonStore::{list,stats,rename,delete,merge,faces_for_person,faces_for_file}` | fixture persons Alice/Bob faces 2/1: list; stats 2/3/3; rename Alicia; merge 2->1 moved=1 -> faces=3; delete -> persons 0 faces 3 assigned 0 |
+| `--ai-status [--model-dir]`, `--ai-install <name:src>` | `ai_model_status`, `ai_install_model` | default dir five models present with sizes (vision 89117001, text 64504507, tokenizer 2224041, det 2524817, emb 13616099); injected install tokenizer 2224041 to /tmp/model-install; network download/cancel GAP |
 
 ## Full legacy command inventory
 
 Generated table of all 243 commands from `src-tauri/src/lib.rs`
 `generate_handler!`: `docs/legacy-command-inventory.md`
 (`uv run python3 scripts/legacy_command_inventory.py`). Current totals:
-COVERED=79, DROP=13, GAP=151. Top GAP groups: smart/collection query
-groups/positions, index_album/cancel_indexing scan engine, library switch/UI
-wiring, full XMP metadata import, AI model download/status, person management,
-video prepare/cache, thumb maintenance/cloud checks, native
-drag/import/URL/clipboard, diagnostics. No GAP claimed done.
+COVERED=87, DROP=13, GAP=143. Top GAP groups: smart/collection query
+groups/positions, **index_album/cancel_indexing scan engine (next priority)**,
+library switch/UI wiring, full XMP metadata import, HTTP model download/cancel,
+person page/thumbnail, video prepare/cache, thumb maintenance/cloud checks,
+native drag/import/URL/clipboard, diagnostics. No GAP claimed done.
 
 ## Headless safety (2026-12-19)
 

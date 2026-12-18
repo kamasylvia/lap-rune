@@ -77,13 +77,16 @@ headlessly), **OWNER ONLY** (real window / platform / credentials).
 - Advanced query basic stats: **PARTIAL** — official `count=15678 size_bytes=1020784785643`; group buckets basic file_type/rating; query ids; smart/collection query sums/grouped positions still GAP.
 - Album relink/accessibility: **DONE fixture** — official copy album 1 access exists=true; preview folders=351; relink updates album + 351 afolder paths under new root. Album index scan/cancel_indexing engine still GAP.
 - Library management: **PARTIAL** — file-backed `LibraryStore` add/edit/remove/hide/reorder fixture; switch/open library UI + config migration GAP.
-- XMP import/settings: **PARTIAL** — sidecar rating import DB rating=4; import/auto-write settings persisted/shown; full XMP metadata import/writeback GAP. Legacy totals 79 COVERED/13 DROP/151 GAP.
+- XMP import/settings: **PARTIAL** — sidecar rating import DB rating=4; import/auto-write settings persisted/shown; full XMP metadata import/writeback GAP.
+- Person management: **DONE fixture** — PersonStore list/stats/rename/delete/merge/faces_for_person/faces_for_file; fixture Alice/Bob (2/1 faces) list, stats 2/3/3, rename Alicia, merge 2->1 moved=1 -> 3 faces/2 files, delete -> 0 persons/3 faces/0 assigned. Paging/thumbnail GAP.
+- AI model status/install seam: **PARTIAL** — default five models present with observed sizes; injected local-copy install tokenizer 2224041; HTTP download/cancel not wired.
+- Legacy totals 87 COVERED/13 DROP/143 GAP; next priority index_album/cancel_indexing scan engine.
 - Full legacy Tauri command inventory: **DONE table / GAP work remains** - `docs/legacy-command-inventory.md` (generated from live `generate_handler!`,
-  243 commands: 79 COVERED, 13 DROP, 151 GAP; no GAP claimed complete).
-  Top GAP groups: advanced query/grouped stats, library management, album
-  indexing/relink, collection/tag admin, XMP import/settings, AI model download,
-  persons UI, video prepare/cache, thumb maintenance/cloud checks, native
-  drag/URL/clipboard, diagnostics.
+  243 commands: 87 COVERED, 13 DROP, 143 GAP; no GAP claimed complete).
+  Top GAP groups: index_album/cancel_indexing scan engine, smart/collection
+  query groups, library switch/UI, full XMP metadata import, HTTP model
+  download/cancel, video prepare/cache, thumb maintenance/cloud checks,
+  native drag/URL/clipboard, diagnostics.
 - Real AF fixture: **LOCAL GAP** — parser wired and unit tests cover mocked
   MakerNote tags; repo fixtures have no AF tags; no exiftool binary installed
   to synthesize vendor MakerNotes. Need a real camera JPEG/NEF with Nikon/

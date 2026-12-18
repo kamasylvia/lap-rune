@@ -3422,6 +3422,211 @@ pub fn save_xmp_settings(
     std::fs::write(path, body).map_err(|e| format!("write xmp settings: {e}"))
 }
 
+/// Person/face administration seam (R5 person list/rename/delete/faces).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonSummary {
+    pub id: i64,
+    pub name: String,
+    pub face_count: u64,
+    pub file_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaceRecord {
+    pub id: i64,
+    pub file_id: i64,
+    pub bbox: String,
+    pub person_id: Option<i64>,
+}
+
+pub struct PersonStore;
+
+impl PersonStore {
+    fn ensure(conn: &rusqlite::Connection) -> Result<(), String> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS persons (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL); \
+             CREATE TABLE IF NOT EXISTS faces (id INTEGER PRIMARY KEY AUTOINCREMENT, file_id INTEGER NOT NULL, bbox TEXT, embedding BLOB, created_at INTEGER, person_id INTEGER);",
+        )
+        .map_err(|e| format!("ensure person tables: {e}"))
+    }
+
+    pub fn list(db_path: &std::path::Path) -> Result<Vec<PersonSummary>, String> {
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+        Self::ensure(&conn)?;
+        let mut stmt = conn
+            .prepare("SELECT p.id, p.name, COUNT(f.id), COUNT(DISTINCT f.file_id) FROM persons p LEFT JOIN faces f ON f.person_id = p.id GROUP BY p.id ORDER BY p.id")
+            .map_err(|e| format!("person list: {e}"))?;
+        stmt.query_map([], |r| {
+            Ok(PersonSummary {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                face_count: r.get::<_, i64>(2)? as u64,
+                file_count: r.get::<_, i64>(3)? as u64,
+            })
+        })
+        .map_err(|e| format!("person rows: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("person decode: {e}"))
+    }
+
+    pub fn rename(db_path: &std::path::Path, person_id: i64, name: &str) -> Result<bool, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("person name is required".to_string());
+        }
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+        Self::ensure(&conn)?;
+        let changed = conn
+            .execute("UPDATE persons SET name = ?1 WHERE id = ?2", rusqlite::params![name, person_id])
+            .map_err(|e| format!("rename person {person_id}: {e}"))?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete(db_path: &std::path::Path, person_id: i64) -> Result<bool, String> {
+        let mut conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+        Self::ensure(&conn)?;
+        let tx = conn.transaction().map_err(|e| format!("begin person delete: {e}"))?;
+        tx.execute("UPDATE faces SET person_id = NULL WHERE person_id = ?1", [person_id])
+            .map_err(|e| format!("unassign faces: {e}"))?;
+        let changed = tx
+            .execute("DELETE FROM persons WHERE id = ?1", [person_id])
+            .map_err(|e| format!("delete person {person_id}: {e}"))?;
+        tx.commit().map_err(|e| format!("commit person delete: {e}"))?;
+        Ok(changed > 0)
+    }
+
+    pub fn merge(
+        db_path: &std::path::Path,
+        source_id: i64,
+        target_id: i64,
+    ) -> Result<u64, String> {
+        if source_id == target_id {
+            return Err("cannot merge a person into itself".to_string());
+        }
+        let mut conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+        Self::ensure(&conn)?;
+        let tx = conn.transaction().map_err(|e| format!("begin merge: {e}"))?;
+        for id in [source_id, target_id] {
+            let exists: bool = tx
+                .query_row("SELECT EXISTS(SELECT 1 FROM persons WHERE id=?1)", [id], |r| r.get(0))
+                .map_err(|e| format!("check person {id}: {e}"))?;
+            if !exists {
+                return Err(format!("person not found: {id}"));
+            }
+        }
+        let moved = tx
+            .execute(
+                "UPDATE faces SET person_id = ?1 WHERE person_id = ?2",
+                rusqlite::params![target_id, source_id],
+            )
+            .map_err(|e| format!("move faces: {e}"))?;
+        tx.execute("DELETE FROM persons WHERE id = ?1", [source_id])
+            .map_err(|e| format!("delete merged person: {e}"))?;
+        tx.commit().map_err(|e| format!("commit merge: {e}"))?;
+        Ok(moved as u64)
+    }
+
+    pub fn faces_for_person(
+        db_path: &std::path::Path,
+        person_id: i64,
+    ) -> Result<Vec<FaceRecord>, String> {
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+        Self::ensure(&conn)?;
+        let mut stmt = conn
+            .prepare("SELECT id, file_id, COALESCE(bbox,''), person_id FROM faces WHERE person_id = ?1 ORDER BY id")
+            .map_err(|e| format!("person faces query: {e}"))?;
+        stmt.query_map([person_id], |r| {
+            Ok(FaceRecord {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                bbox: r.get(2)?,
+                person_id: r.get(3)?,
+            })
+        })
+        .map_err(|e| format!("person faces rows: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("person faces decode: {e}"))
+    }
+
+    pub fn faces_for_file(
+        db_path: &std::path::Path,
+        file_id: i64,
+    ) -> Result<Vec<FaceRecord>, String> {
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+        Self::ensure(&conn)?;
+        let mut stmt = conn
+            .prepare("SELECT id, file_id, COALESCE(bbox,''), person_id FROM faces WHERE file_id = ?1 ORDER BY id")
+            .map_err(|e| format!("faces query: {e}"))?;
+        stmt.query_map([file_id], |r| {
+            Ok(FaceRecord {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                bbox: r.get(2)?,
+                person_id: r.get(3)?,
+            })
+        })
+        .map_err(|e| format!("faces rows: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("faces decode: {e}"))
+    }
+
+    pub fn stats(db_path: &std::path::Path) -> Result<(u64, u64, u64), String> {
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+        Self::ensure(&conn)?;
+        let persons: i64 = conn
+            .query_row("SELECT COUNT(*) FROM persons", [], |r| r.get(0))
+            .map_err(|e| format!("person count: {e}"))?;
+        let faces: i64 = conn
+            .query_row("SELECT COUNT(*) FROM faces", [], |r| r.get(0))
+            .map_err(|e| format!("face count: {e}"))?;
+        let assigned: i64 = conn
+            .query_row("SELECT COUNT(*) FROM faces WHERE person_id IS NOT NULL", [], |r| r.get(0))
+            .map_err(|e| format!("assigned face count: {e}"))?;
+        Ok((persons as u64, faces as u64, assigned as u64))
+    }
+}
+
+/// AI model status (local files only; downloader remains explicit/not wired).
+pub fn ai_model_status(model_dir: &std::path::Path) -> Vec<(String, Option<u64>)> {
+    ["vision_model.onnx", "text_model.onnx", "tokenizer.json", "det_500m.onnx", "w600k_mbf.onnx"]
+        .into_iter()
+        .map(|name| {
+            let size = std::fs::metadata(model_dir.join(name)).ok().map(|m| m.len());
+            (name.to_string(), size)
+        })
+        .collect()
+}
+
+/// Injected local model installer (test hook for the download seam; copy only).
+pub fn ai_install_model(
+    source: &std::path::Path,
+    model_dir: &std::path::Path,
+    name: &str,
+) -> Result<u64, String> {
+    if !matches!(
+        name,
+        "vision_model.onnx" | "text_model.onnx" | "tokenizer.json" | "det_500m.onnx" | "w600k_mbf.onnx"
+    ) {
+        return Err(format!("unsupported model file: {name}"));
+    }
+    std::fs::create_dir_all(model_dir)
+        .map_err(|e| format!("create model dir {}: {e}", model_dir.display()))?;
+    let bytes = std::fs::read(source)
+        .map_err(|e| format!("read model source {}: {e}", source.display()))?;
+    let dest = model_dir.join(name);
+    let tmp = model_dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("write model temp: {e}"))?;
+    std::fs::rename(&tmp, &dest).map_err(|e| format!("install model: {e}"))?;
+    Ok(bytes.len() as u64)
+}
+
 pub struct TagStore;
 
 impl TagStore {
