@@ -36,7 +36,8 @@ use lap_core::{
 use lap_rune::service::LapService;
 use rune::{
     App, AppSpec, ColorScheme, Cx, El, Image, ImageCache, Key, KeyEvent, MediaSource,
-    PlayerState, PresentedOutcome, Player, ScrollSpec, SurfaceFit, Tx, Waker, col, row, text,
+    PlayerState, PresentedOutcome, Player, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, Waker,
+    col, row, text, text_input,
 };
 
 struct Cli {
@@ -876,7 +877,6 @@ struct AppState {
     map_markers: Rc<Vec<(f64, f64)>>,
     selected_nav: Cell<usize>,
     selected_file: Cell<usize>,
-    search_focus: Cell<bool>,
     filter_index: Cell<u8>,
     sort_index: Cell<u8>,
     list_view: Cell<bool>,
@@ -894,14 +894,14 @@ struct AppState {
     import_move: Cell<bool>,
     trash_dir: Rc<PathBuf>,
     meta_rating: Cell<i64>,
-    meta_title: Rc<String>,
-    meta_description: Rc<String>,
+    meta_title_edit: TextEdit,
+    meta_description_edit: TextEdit,
     xmp_auto_writeback: Cell<bool>,
     settings_file: Option<Rc<PathBuf>>,
     cache_root: Rc<Option<PathBuf>>,
     thumb_size: Cell<u8>,
     rename_policy_index: Cell<u8>,
-    rename_target: Rc<String>,
+    rename_target_edit: TextEdit,
     tag_mode: Cell<u8>,
     tag_name: Rc<String>,
     move_folder_id: Cell<i64>,
@@ -913,8 +913,7 @@ struct AppState {
     sidebar_filter_ids: Rc<Vec<Option<Vec<i64>>>>,
     records: Rc<RefCell<Vec<FileRecord>>>,
     all_records: Rc<RefCell<Vec<FileRecord>>>,
-    search_query: RefCell<String>,
-    search_cycle: Rc<Vec<String>>,
+    search_edit: TextEdit,
     scroll_y: f32,
     scrolled: Cell<bool>,
     bench_scroll: bool,
@@ -1036,7 +1035,7 @@ fn apply_filters(s: &AppState) {
         .lines()
         .nth(nav)
         .and_then(album_id_from_sidebar_line);
-    let query = s.search_query.borrow().to_lowercase();
+    let query = s.search_edit.text.to_lowercase();
     let selected_ids = s.sidebar_filter_ids.get(nav).and_then(|ids| ids.as_ref());
     let visible: Vec<FileRecord> = records
         .iter()
@@ -1092,8 +1091,8 @@ fn run_metadata_dialog(state: &mut AppState) {
     };
     let patch = lap_core::MetadataPatch {
         rating: Some(state.meta_rating.get()),
-        title: Some(state.meta_title.as_ref().clone()),
-        description: Some(state.meta_description.as_ref().clone()),
+        title: Some(state.meta_title_edit.text.clone()),
+        description: Some(state.meta_description_edit.text.clone()),
     };
     match lap_core::update_metadata_batch(
         state.db_path.as_ref(),
@@ -1169,7 +1168,7 @@ fn run_rename_dialog(state: &mut AppState) {
         2 => lap_core::RenameConflictPolicy::Suffix,
         _ => lap_core::RenameConflictPolicy::Skip,
     };
-    let target = state.rename_target.as_ref().clone();
+    let target = state.rename_target_edit.text.clone();
     let items = [(file_id, state.op_path.as_ref().clone(), target.clone())];
     *state.dialog_result.borrow_mut() = match lap_core::apply_batch_rename(
         state.db_path.as_ref(),
@@ -1294,33 +1293,13 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .role("toolbar")
         .gap(8.0)
         .child(
-            rune::el()
+            text_input(&s.search_edit, TextStyle::new(14.0, 400.0))
                 .key("search-field")
                 .role("search-field")
-                .checked(s.search_focus.get())
-                .on_press(|state: &mut AppState| {
-                    state.search_focus.set(!state.search_focus.get());
-                    let cycle = state.search_cycle.as_ref().clone();
-                    let current = state.search_query.borrow().clone();
-                    let next_index = cycle
-                        .iter()
-                        .position(|item| item == &current)
-                        .map(|i| (i + 1) % cycle.len())
-                        .unwrap_or(0);
-                    *state.search_query.borrow_mut() = cycle[next_index].clone();
-                    apply_filters(state);
-                })
-                .child(text({
-                    let q = s.search_query.borrow();
-                    if q.is_empty() {
-                        format!(
-                            "Search: {}",
-                            if s.search_focus.get() { "[active]" } else { "(empty)" }
-                        )
-                    } else {
-                        format!("Search: {}", *q)
-                    }
-                })),
+                .label("Search library")
+                .w(220.0)
+                .on_edit(|state: &mut AppState| &mut state.search_edit)
+                .on_input_change(|state: &mut AppState, _tx| apply_filters(state)),
         )
         .child(
             rune::el()
@@ -1576,8 +1555,8 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 format!(
                     "file={record_id} rating={} title={} description={} (DB rows + XMP sidecar)",
                     s.meta_rating.get(),
-                    s.meta_title.as_ref(),
-                    s.meta_description.as_ref()
+                    s.meta_title_edit.text,
+                    s.meta_description_edit.text
                 ),
             ),
             5 => (
@@ -1585,7 +1564,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 format!(
                     "file={record_id} preview=[{} -> {}] policy={} (DB name + sidecar kept in sync)",
                     s.op_path.display(),
-                    s.rename_target,
+                    s.rename_target_edit.text,
                     ["skip", "reject", "suffix"][s.rename_policy_index.get() as usize % 3]
                 ),
             ),
@@ -1709,6 +1688,13 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         }
         if active_dialog == 5 {
             dialog = dialog
+                .child(
+                    text_input(&s.rename_target_edit, TextStyle::new(14.0, 400.0))
+                        .key("dialog-rename-target")
+                        .role("dialog-field")
+                        .label("Rename target")
+                        .on_edit(|state: &mut AppState| &mut state.rename_target_edit),
+                )
                 .child(
                     rune::el()
                         .key("dialog-rename-policy")
@@ -1851,16 +1837,21 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .child(text(format!("Rating: {}", s.meta_rating.get()))),
             )
             .child(
-                rune::el()
+                text_input(&s.meta_title_edit, TextStyle::new(14.0, 400.0))
                     .key("info-title")
                     .role("info-field")
-                    .child(text(format!("Title: {}", s.meta_title))),
+                    .label("Title")
+                    .on_edit(|state: &mut AppState| &mut state.meta_title_edit),
             )
             .child(
-                rune::el()
-                    .key("info-description")
+                text_input(
+                    &s.meta_description_edit,
+                    TextStyle::new(14.0, 400.0),
+                )
+                .key("info-description")
                     .role("info-field")
-                    .child(text(format!("Description: {}", s.meta_description))),
+                    .label("Description")
+                    .on_edit(|state: &mut AppState| &mut state.meta_description_edit),
             )
             .child(
                 rune::el()
@@ -3572,10 +3563,6 @@ fn main() {
     let state_thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>> =
         Rc::new(RefCell::new(std::collections::HashMap::new()));
     let all_records: Rc<RefCell<Vec<FileRecord>>> = Rc::new(RefCell::new(records.clone()));
-    let search_cycle: Rc<Vec<String>> = Rc::new(vec![
-        String::new(),
-        records.first().map(|r| r.name.clone()).unwrap_or_default(),
-    ]);
     let initial_search = cli.search.clone().unwrap_or_default();
     let state_records: Rc<RefCell<Vec<FileRecord>>> = Rc::new(RefCell::new(records));
     let bench_scroll = cli.bench_scroll;
@@ -3617,7 +3604,6 @@ fn main() {
             map_markers: state_map_markers.clone(),
             selected_nav: Cell::new(0),
             selected_file: Cell::new(0),
-            search_focus: Cell::new(false),
             filter_index: Cell::new(0),
             sort_index: Cell::new(0),
             list_view: Cell::new(false),
@@ -3643,14 +3629,14 @@ fn main() {
                     .unwrap_or_else(|| PathBuf::from("/tmp/lap-rune-trash")),
             ),
             meta_rating: Cell::new(cli.meta_rating.unwrap_or(0)),
-            meta_title: Rc::new(cli.meta_title.clone().unwrap_or_default()),
-            meta_description: Rc::new(cli.meta_description.clone().unwrap_or_default()),
+            meta_title_edit: TextEdit::new(cli.meta_title.clone().unwrap_or_default()),
+            meta_description_edit: TextEdit::new(cli.meta_description.clone().unwrap_or_default()),
             xmp_auto_writeback: Cell::new(xmp_default),
             settings_file: state_settings_file.clone(),
             cache_root: Rc::new(cli.cache_root.clone()),
             thumb_size: Cell::new(1),
             rename_policy_index: Cell::new(0),
-            rename_target: Rc::new(
+            rename_target_edit: TextEdit::new(
                 std::env::var("LAP_RUNE_RENAME_TO").unwrap_or_else(|_| "renamed-dialog.jpg".to_string()),
             ),
             tag_mode: Cell::new(0),
@@ -3673,8 +3659,7 @@ fn main() {
             sidebar_filter_ids: sidebar_filter_ids_init.clone(),
             records: state_records.clone(),
             all_records: all_records.clone(),
-            search_query: RefCell::new(initial_search),
-            search_cycle: search_cycle.clone(),
+            search_edit: TextEdit::new(initial_search),
             scroll_y,
             scrolled: Cell::new(false),
             bench_scroll,
