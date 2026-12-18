@@ -1085,6 +1085,63 @@ impl PersonQueryBackend for SqlitePersonQuery {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarMonth {
+    pub ym: String,
+    pub count: i64,
+}
+
+/// Calendar months read backend (R2 navigation pane).
+pub trait CalendarQueryBackend {
+    fn list_calendar_months(&self) -> Result<Vec<CalendarMonth>, String>;
+}
+
+/// Read-only capture-month histogram over `afiles.taken_date`.
+pub struct SqliteCalendarQuery {
+    db_path: PathBuf,
+}
+
+impl SqliteCalendarQuery {
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+        }
+    }
+}
+
+impl CalendarQueryBackend for SqliteCalendarQuery {
+    fn list_calendar_months(&self) -> Result<Vec<CalendarMonth>, String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite::Connection::open_with_flags(&self.db_path, flags)
+            .map_err(|e| format!("open read-only {}: {}", self.db_path.display(), e))?;
+        if !table_exists(&conn, "afiles")? || !table_has_column(&conn, "afiles", "taken_date")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT strftime('%Y-%m', taken_date, 'unixepoch') AS ym, COUNT(*) \
+                 FROM afiles WHERE taken_date IS NOT NULL AND taken_date>0 \
+                 GROUP BY ym ORDER BY ym ASC",
+            )
+            .map_err(|e| format!("prepare calendar query: {}", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(CalendarMonth {
+                    ym: row.get(0)?,
+                    count: row.get(1)?,
+                })
+            })
+            .map_err(|e| format!("run calendar query: {}", e))?;
+        let mut months = Vec::new();
+        for month in rows {
+            months.push(month.map_err(|e| format!("read calendar row: {}", e))?);
+        }
+        Ok(months)
+    }
+}
+
 /// Long-running thumbnail-cache migration backend (cancellable by operation id).
 pub trait ThumbnailMigrationBackend {
     fn thumbnail_cache_migration_count(&self) -> Result<u64, String>;
@@ -1261,6 +1318,12 @@ mod tests {
             )
             .unwrap();
         }
+        let calendar = SqliteCalendarQuery::new(&db_path)
+            .list_calendar_months()
+            .unwrap();
+        assert_eq!(calendar.len(), 1);
+        assert_eq!(calendar[0].ym, "1970-01");
+        assert_eq!(calendar[0].count, 2);
         let people = SqlitePersonQuery::new(&db_path).list_people().unwrap();
         assert_eq!(people.len(), 2);
         assert_eq!(people[0].name, "Alice");
