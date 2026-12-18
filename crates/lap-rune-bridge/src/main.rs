@@ -249,7 +249,10 @@ fn on_bench_presented(s: &mut AppState, _outcome: PresentedOutcome, tx: &mut Tx)
             .push(now.duration_since(last).as_secs_f64() * 1000.0);
     }
     s.bench_last.set(Some(now));
-    const POSITIONS: &[f32] = &[0.0, 50_000.0, 120_000.0, 200_000.0, 320_000.0, 50_000.0, 0.0];
+    const POSITIONS: &[f32] = &[
+        0.0, 25_000.0, 50_000.0, 90_000.0, 120_000.0, 170_000.0, 200_000.0, 250_000.0, 320_000.0,
+        200_000.0, 120_000.0, 50_000.0, 25_000.0, 0.0,
+    ];
     let step = s.bench_step.get();
     if step < POSITIONS.len() {
         s.bench_step.set(step + 1);
@@ -638,6 +641,7 @@ fn main() {
                             let mut misses = 0usize;
                             let mut bytes_total = fetch.bytes.len();
                             let mut errors = 0usize;
+                            let mut drawn = 1usize;
                             for &(tx, ty) in viewport.iter().filter(|tile| **tile != (x, y)) {
                                 match lap_core::fetch_tile_cached(
                                     map_template,
@@ -674,6 +678,11 @@ fn main() {
                                             misses += 1;
                                         }
                                         bytes_total += other.bytes.len();
+                                        let other_bytes: Arc<[u8]> =
+                                            Arc::from(other.bytes.clone().into_boxed_slice());
+                                        let other_img = cache.load_scaled(other_bytes, 256.0, 2.0);
+                                        let _ = other_img.wait();
+                                        drawn += 1;
                                     }
                                     Err(_) => errors += 1,
                                 }
@@ -683,8 +692,9 @@ fn main() {
                             } else {
                                 misses += 1;
                             }
+                            let clusters = lap_core::cluster_tiles(&viewport, 2).len();
                             format!(
-                                "Map: z{} tiles={} hit={} miss={} errors={} bytes={} center={}/{} path={} rendered=ok",
+                                "Map: z{} tiles={} hit={} miss={} errors={} bytes={} center={}/{} drawn={} clusters={} path={} rendered=ok",
                                 cli.map_zoom,
                                 viewport.len().max(1),
                                 hits,
@@ -693,6 +703,8 @@ fn main() {
                                 bytes_total,
                                 x,
                                 y,
+                                drawn,
+                                clusters,
                                 fetch.path.display()
                             )
                         }
