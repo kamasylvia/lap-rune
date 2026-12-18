@@ -102,7 +102,10 @@ struct Cli {
     freeform_items: Vec<String>,
     ai_embed: Option<String>,
     ai_nearest: Option<PathBuf>,
+    ai_text: Option<String>,
     ai_model: Option<PathBuf>,
+    ai_text_model: Option<PathBuf>,
+    ai_tokenizer: Option<PathBuf>,
     ai_limit: usize,
     bench_scroll: bool,
     probe: bool,
@@ -175,7 +178,10 @@ fn parse_args() -> Result<Cli, String> {
     let mut freeform_items: Vec<String> = Vec::new();
     let mut ai_embed: Option<String> = None;
     let mut ai_nearest: Option<PathBuf> = None;
+    let mut ai_text: Option<String> = None;
     let mut ai_model: Option<PathBuf> = None;
+    let mut ai_text_model: Option<PathBuf> = None;
+    let mut ai_tokenizer: Option<PathBuf> = None;
     let mut ai_limit: usize = 5;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
@@ -249,6 +255,24 @@ fn parse_args() -> Result<Cli, String> {
             "--ai-embed" => {
                 if let Some(value) = args.get(i + 1) {
                     ai_embed = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--ai-text" => {
+                if let Some(value) = args.get(i + 1) {
+                    ai_text = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--ai-text-model" => {
+                if let Some(value) = args.get(i + 1) {
+                    ai_text_model = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--ai-tokenizer" => {
+                if let Some(value) = args.get(i + 1) {
+                    ai_tokenizer = Some(PathBuf::from(value));
                     i += 1;
                 }
             }
@@ -649,7 +673,10 @@ fn parse_args() -> Result<Cli, String> {
         freeform_items,
         ai_embed,
         ai_nearest,
+        ai_text,
         ai_model,
+        ai_text_model,
+        ai_tokenizer,
         ai_limit,
         bench_scroll,
         probe,
@@ -1105,7 +1132,7 @@ fn main() {
         }
     };
 
-    if cli.ai_embed.is_some() || cli.ai_nearest.is_some() {
+    if cli.ai_embed.is_some() || cli.ai_nearest.is_some() || cli.ai_text.is_some() {
         let model = cli
             .ai_model
             .clone()
@@ -1147,6 +1174,41 @@ fn main() {
                 },
                 None => {
                     eprintln!("ai embed unavailable: expected <file_id>:<image_path>");
+                    std::process::exit(2);
+                }
+            }
+        } else if let Some(text) = &cli.ai_text {
+            let text_model = cli
+                .ai_text_model
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/text_model.onnx"));
+            let tokenizer = cli
+                .ai_tokenizer
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/tokenizer.json"));
+            match ai::embed_text_clip(&text_model, &tokenizer, text) {
+                Ok(embedding) => {
+                    let norm = embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
+                    match lap_core::nearest_embeddings(&cli.db_path, &embedding, cli.ai_limit) {
+                        Ok(scores) => {
+                            let items: Vec<String> = scores
+                                .iter()
+                                .map(|(id, score)| format!("{id}:{score:.4}"))
+                                .collect();
+                            println!(
+                                "AiText: dims={} norm={norm:.4} top=[{}]",
+                                embedding.len(),
+                                items.join(" ")
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("ai text unavailable: {error}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("ai text unavailable: {error}");
                     std::process::exit(2);
                 }
             }
