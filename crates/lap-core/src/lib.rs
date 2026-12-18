@@ -1598,6 +1598,130 @@ impl LivePhotoBackend for SqliteLivePhotoQuery {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameConflictPolicy {
+    Skip,
+    Reject,
+    Suffix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchRenameOutcome {
+    pub file_id: i64,
+    pub from: String,
+    pub to: Option<String>,
+    pub skipped: bool,
+}
+
+/// Apply batch rename across filesystem + sidecars + `afiles.name`.
+/// `Reject` validates everything first and returns Err without changes.
+pub fn apply_batch_rename(
+    db_path: &std::path::Path,
+    items: &[(i64, PathBuf, String)],
+    policy: RenameConflictPolicy,
+) -> Result<Vec<BatchRenameOutcome>, String> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ops = FsFileOps;
+    let mut planned: Vec<(i64, PathBuf, PathBuf, bool)> = Vec::with_capacity(items.len());
+    let mut reserved: Vec<PathBuf> = Vec::new();
+    for (file_id, from, new_name) in items {
+        let preview = ops.preview_rename(from, new_name)?;
+        let mut target = PathBuf::from(&preview.to);
+        let mut skipped = false;
+        let conflict = preview.would_overwrite || reserved.contains(&target);
+        match (conflict, policy) {
+            (false, _) => {}
+            (true, RenameConflictPolicy::Reject) => {
+                return Err(format!("rename conflict: {}", target.display()));
+            }
+            (true, RenameConflictPolicy::Skip) => {
+                skipped = true;
+            }
+            (true, RenameConflictPolicy::Suffix) => {
+                let parent = target
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_default();
+                let stem = target
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".to_string());
+                let ext = target
+                    .extension()
+                    .map(|s| s.to_string_lossy().into_owned());
+                let mut index = 1usize;
+                loop {
+                    let candidate_name = match &ext {
+                        Some(ext) => format!("{stem} ({index}).{ext}"),
+                        None => format!("{stem} ({index})"),
+                    };
+                    let candidate = parent.join(candidate_name);
+                    if !candidate.exists() && !reserved.contains(&candidate) {
+                        target = candidate;
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+        }
+        if !skipped {
+            reserved.push(target.clone());
+        }
+        planned.push((*file_id, from.clone(), target, skipped));
+    }
+    let mut conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("begin rename tx: {e}"))?;
+    let mut outcomes = Vec::with_capacity(planned.len());
+    for (file_id, from, target, skipped) in planned {
+        if skipped {
+            outcomes.push(BatchRenameOutcome {
+                file_id,
+                from: from.to_string_lossy().into_owned(),
+                to: None,
+                skipped: true,
+            });
+            continue;
+        }
+        if target.exists() {
+            return Err(format!("rename conflict: {}", target.display()));
+        }
+        std::fs::rename(&from, &target)
+            .map_err(|e| format!("rename {} -> {}: {}", from.display(), target.display(), e))?;
+        let from_sidecar = XmpSidecar::path_for(&from);
+        if from_sidecar.exists() {
+            let to_sidecar = XmpSidecar::path_for(&target);
+            std::fs::rename(&from_sidecar, &to_sidecar).map_err(|e| {
+                let _ = std::fs::rename(&target, &from);
+                format!("rename sidecar {}: {}", from_sidecar.display(), e)
+            })?;
+        }
+        let new_name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Err(error) = tx.execute(
+            "UPDATE afiles SET name = ?1 WHERE id = ?2",
+            rusqlite::params![new_name, file_id],
+        ) {
+            let _ = std::fs::rename(&target, &from);
+            return Err(format!("update file {file_id} name: {error}"));
+        }
+        outcomes.push(BatchRenameOutcome {
+            file_id,
+            from: from.to_string_lossy().into_owned(),
+            to: Some(target.to_string_lossy().into_owned()),
+            skipped: false,
+        });
+    }
+    tx.commit().map_err(|e| format!("commit rename tx: {e}"))?;
+    Ok(outcomes)
+}
+
 /// XMP sidecar writeback (R4 metadata seam): `<image>.xmp`, atomic write.
 pub struct XmpSidecar;
 
@@ -1645,27 +1769,100 @@ impl XmpSidecar {
     }
 }
 
-/// Tag writeback persistence (R4 tags): creates tables when absent, idempotent
-/// attach/detach in a transaction; rejects empty or slash-containing names.
+/// Tag writeback persistence (R4 tags) aligned with Lap schema v24/v28:
+/// `atags(id, name, parent_id, source)` + `afile_tags(file_id, tag_id)` with
+/// Lap's indexes/unique constraints. Hierarchical names use `/` components.
 pub struct TagStore;
 
 impl TagStore {
-    fn validate_tag(tag: &str) -> Result<&str, String> {
+    fn validate_tag(tag: &str) -> Result<Vec<String>, String> {
         let trimmed = tag.trim();
-        if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+        if trimmed.is_empty() || trimmed.contains('\\') {
             return Err(format!("invalid tag: {tag}"));
         }
-        Ok(trimmed)
+        let parts: Vec<String> = trimmed
+            .split('/')
+            .map(|part| part.trim().to_string())
+            .collect();
+        if parts.iter().any(|part| part.is_empty()) {
+            return Err(format!("invalid tag: {tag}"));
+        }
+        Ok(parts)
+    }
+
+    fn find_or_create_tag(
+        tx: &rusqlite::Transaction<'_>,
+        parts: &[String],
+    ) -> Result<i64, String> {
+        let mut parent: Option<i64> = None;
+        for part in parts {
+            let existing: Option<i64> = match tx.query_row(
+                "SELECT id FROM atags WHERE name = ?1 COLLATE NOCASE AND parent_id IS ?2",
+                rusqlite::params![part, parent],
+                |row| row.get(0),
+            ) {
+                Ok(id) => Some(id),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(error) => return Err(format!("find tag {part}: {error}")),
+            };
+            let id = match existing {
+                Some(id) => id,
+                None => {
+                    tx.execute(
+                        "INSERT INTO atags(name, parent_id) VALUES(?1, ?2)",
+                        rusqlite::params![part, parent],
+                    )
+                    .map_err(|e| format!("insert tag {part}: {e}"))?;
+                    tx.last_insert_rowid()
+                }
+            };
+            parent = Some(id);
+        }
+        parent.ok_or_else(|| "invalid tag path".to_string())
+    }
+
+    fn find_tag(
+        conn: &rusqlite::Connection,
+        parts: &[String],
+    ) -> Result<Option<i64>, String> {
+        let mut parent: Option<i64> = None;
+        for part in parts {
+            let found: Option<i64> = match conn.query_row(
+                "SELECT id FROM atags WHERE name = ?1 COLLATE NOCASE AND parent_id IS ?2",
+                rusqlite::params![part, parent],
+                |row| row.get(0),
+            ) {
+                Ok(id) => Some(id),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(error) => return Err(format!("find tag {part}: {error}")),
+            };
+            match found {
+                Some(id) => parent = Some(id),
+                None => return Ok(None),
+            }
+        }
+        Ok(parent)
     }
 
     pub fn attach(db_path: &std::path::Path, file_id: i64, tag: &str) -> Result<bool, String> {
-        let tag = Self::validate_tag(tag)?;
+        let parts = Self::validate_tag(tag)?;
         let mut conn = rusqlite::Connection::open(db_path)
             .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS atags (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE); \
-             CREATE TABLE IF NOT EXISTS afile_tags (file_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, \
-             PRIMARY KEY (file_id, tag_id));",
+            "CREATE TABLE IF NOT EXISTS atags (\
+               id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, \
+               parent_id INTEGER REFERENCES atags(id) ON DELETE CASCADE, source TEXT); \
+             CREATE TABLE IF NOT EXISTS afile_tags (\
+               file_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, \
+               PRIMARY KEY (file_id, tag_id), \
+               FOREIGN KEY (file_id) REFERENCES afiles(id) ON DELETE CASCADE, \
+               FOREIGN KEY (tag_id) REFERENCES atags(id) ON DELETE CASCADE); \
+             CREATE INDEX IF NOT EXISTS idx_afile_tags_file_id ON afile_tags(file_id); \
+             CREATE INDEX IF NOT EXISTS idx_afile_tags_tag_id ON afile_tags(tag_id); \
+             CREATE INDEX IF NOT EXISTS idx_atags_parent ON atags(parent_id); \
+             CREATE UNIQUE INDEX IF NOT EXISTS uidx_atags_roots ON atags(name COLLATE NOCASE) WHERE parent_id IS NULL; \
+             CREATE UNIQUE INDEX IF NOT EXISTS uidx_atags_siblings ON atags(parent_id, name COLLATE NOCASE) WHERE parent_id IS NOT NULL; \
+             CREATE INDEX IF NOT EXISTS idx_atags_name_nocase ON atags(name COLLATE NOCASE);",
         )
         .map_err(|e| format!("ensure tag tables: {e}"))?;
         let tx = conn
@@ -1681,16 +1878,7 @@ impl TagStore {
         if !exists {
             return Err(format!("file not found: {file_id}"));
         }
-        tx.execute(
-            "INSERT OR IGNORE INTO atags(name) VALUES(?1)",
-            [tag],
-        )
-        .map_err(|e| format!("insert tag: {e}"))?;
-        let tag_id: i64 = tx
-            .query_row("SELECT id FROM atags WHERE name = ?1", [tag], |row| {
-                row.get(0)
-            })
-            .map_err(|e| format!("load tag id: {e}"))?;
+        let tag_id = Self::find_or_create_tag(&tx, &parts)?;
         let already: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM afile_tags WHERE file_id = ?1 AND tag_id = ?2)",
@@ -1710,7 +1898,7 @@ impl TagStore {
     }
 
     pub fn detach(db_path: &std::path::Path, file_id: i64, tag: &str) -> Result<bool, String> {
-        let tag = Self::validate_tag(tag)?;
+        let parts = Self::validate_tag(tag)?;
         let conn = rusqlite::Connection::open(db_path)
             .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
         let has_tables: bool = conn
@@ -1723,10 +1911,13 @@ impl TagStore {
         if !has_tables {
             return Ok(false);
         }
+        let Some(tag_id) = Self::find_tag(&conn, &parts)? else {
+            return Ok(false);
+        };
         let changed = conn
             .execute(
-                "DELETE FROM afile_tags WHERE file_id = ?1 AND tag_id IN (SELECT id FROM atags WHERE name = ?2)",
-                rusqlite::params![file_id, tag],
+                "DELETE FROM afile_tags WHERE file_id = ?1 AND tag_id = ?2",
+                rusqlite::params![file_id, tag_id],
             )
             .map_err(|e| format!("detach tag: {e}"))?;
         Ok(changed > 0)
@@ -1878,9 +2069,9 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
-                "CREATE TABLE atags(id INTEGER PRIMARY KEY, name TEXT); \
-                 CREATE TABLE afile_tags(file_id INTEGER, tag_id INTEGER); \
-                 INSERT INTO atags VALUES(1,'sunset'),(2,'family'); \
+                "CREATE TABLE atags(id INTEGER PRIMARY KEY, name TEXT, parent_id INTEGER, source TEXT); \
+                 CREATE TABLE afile_tags(file_id INTEGER, tag_id INTEGER, PRIMARY KEY(file_id, tag_id)); \
+                 INSERT INTO atags VALUES(1,'sunset',NULL,NULL),(2,'family',NULL,NULL); \
                  INSERT INTO afile_tags VALUES(1,1),(2,1),(2,2);",
             )
             .unwrap();
@@ -2195,12 +2386,56 @@ mod tests {
         assert!(xmp.contains("xmp:Rating=\"4\""));
         assert!(XmpSidecar::write_rating(&xmp_image, 6).is_err());
         assert_eq!(std::fs::read(&xmp_image).unwrap(), b"jpeg");
-        assert!(TagStore::attach(&db_path, 1, "family/trip").is_err());
+        assert!(TagStore::attach(&db_path, 1, "family/trip").unwrap());
+        assert!(!TagStore::attach(&db_path, 1, "family/trip").unwrap());
         assert!(TagStore::attach(&db_path, 1, "Fav").unwrap());
         assert!(!TagStore::attach(&db_path, 1, "Fav").unwrap());
         assert!(TagStore::attach(&db_path, 999, "Fav").is_err());
+        assert!(TagStore::detach(&db_path, 1, "family/trip").unwrap());
+        assert!(!TagStore::detach(&db_path, 1, "family/trip").unwrap());
         assert!(TagStore::detach(&db_path, 1, "Fav").unwrap());
         assert!(!TagStore::detach(&db_path, 1, "Fav").unwrap());
+        let batch_dir = dir.join("batch-rename");
+        std::fs::create_dir_all(&batch_dir).unwrap();
+        let src_a = batch_dir.join("a.jpg");
+        let src_b = batch_dir.join("b.jpg");
+        std::fs::write(&src_a, b"a").unwrap();
+        std::fs::write(&src_b, b"b").unwrap();
+        std::fs::write(batch_dir.join("a.xmp"), b"xmp").unwrap();
+        std::fs::write(batch_dir.join("taken.jpg"), b"t").unwrap();
+        let rejected = apply_batch_rename(
+            &db_path,
+            &[(1, src_a.clone(), "taken.jpg".to_string())],
+            RenameConflictPolicy::Reject,
+        );
+        assert!(rejected.is_err());
+        assert!(src_a.exists());
+        let skipped = apply_batch_rename(
+            &db_path,
+            &[
+                (1, src_a.clone(), "taken.jpg".to_string()),
+                (2, src_b.clone(), "b-new.jpg".to_string()),
+            ],
+            RenameConflictPolicy::Skip,
+        )
+        .unwrap();
+        assert!(skipped[0].skipped);
+        assert!(!src_a.exists() || skipped[0].to.is_none());
+        assert!(batch_dir.join("b-new.jpg").exists());
+        let suffixed = apply_batch_rename(
+            &db_path,
+            &[(1, src_a.clone(), "taken.jpg".to_string())],
+            RenameConflictPolicy::Suffix,
+        )
+        .unwrap();
+        assert!(suffixed[0].to.as_deref().unwrap_or("").ends_with("taken (1).jpg"));
+        assert!(batch_dir.join("taken (1).jpg").exists());
+        assert!(batch_dir.join("taken (1).xmp").exists());
+        let renamed_conn = rusqlite::Connection::open(&db_path).unwrap();
+        let name: String = renamed_conn
+            .query_row("SELECT name FROM afiles WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(name, "taken (1).jpg");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
