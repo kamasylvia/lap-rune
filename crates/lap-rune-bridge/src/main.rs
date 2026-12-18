@@ -1846,12 +1846,16 @@ fn save_ui_state(state: &AppState) -> bool {
     let cache_json = state.thumbnail_cache_dir.borrow().as_ref().map(|v| json_quoted(v)).unwrap_or_else(|| "null".to_string());
     let library_json = state.library_path.borrow().as_ref().map(|v| json_quoted(v)).unwrap_or_else(|| "null".to_string());
     let body = format!(
-        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\",\"view\":\"{}\",\"sidebar\":{},\"filter\":{},\"sort\":{},\"selected\":{},\"zoom\":{:.2},\"rotate\":{},\"compare\":{},\"db_storage_dir\":{},\"thumbnail_cache_dir\":{},\"library_path\":{}}}\n",
+        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\",\"view\":\"{}\",\"sidebar\":{},\"filter\":{},\"sort\":{},\"flag\":{},\"date\":{},\"tag_filter\":{},\"collection_filter\":{},\"selected\":{},\"zoom\":{:.2},\"rotate\":{},\"compare\":{},\"db_storage_dir\":{},\"thumbnail_cache_dir\":{},\"library_path\":{}}}\n",
         state.xmp_auto_writeback.get(),
         if state.list_view.get() { "list" } else { "grid" },
         state.selected_nav.get(),
         state.filter_index.get(),
         state.sort_index.get(),
+        state.flag_index.get(),
+        state.date_index.get(),
+        json_quoted(state.tag_filter_edit.text.trim()),
+        json_quoted(state.collection_filter_edit.text.trim()),
         state.selected_file.get(),
         state.viewer_zoom.get(),
         state.viewer_rotate.get(),
@@ -1900,7 +1904,15 @@ fn env_id(name: &str, default: i64) -> i64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+fn selected_file_tag_id(state: &AppState, db: &std::path::Path) -> Option<i64> {
+    let file_id = selected_file_id(state)?;
+    lap_core::TagStore::for_file(db, file_id).ok()?.into_iter().next()?.parse::<i64>().ok()
+}
+
 fn typed_tag_id(state: &AppState, db: &std::path::Path) -> i64 {
+    if let Some(id) = selected_file_tag_id(state, db) {
+        return id;
+    }
     let typed = state.tag_name_edit.text.trim();
     if !typed.is_empty()
         && let Ok(list) = lap_core::TagStore::list(db, false)
@@ -1924,7 +1936,21 @@ fn selected_album_or_env(s: &AppState) -> Option<i64> {
     text.lines().nth(nav).and_then(album_id_from_sidebar_line)
 }
 
-fn typed_collection_id(state: &AppState) -> i64 {
+fn typed_collection_id(state: &AppState, db: &std::path::Path) -> i64 {
+    let nav = state.selected_nav.get();
+    if let Some(id) = state.sidebar.borrow().lines().nth(nav)
+        .and_then(|line| line.strip_prefix("Collection ["))
+        .and_then(|rest| rest.split_once(']'))
+        .and_then(|(id, _)| id.parse::<i64>().ok())
+    {
+        return id;
+    }
+    if let Some(file_id) = selected_file_id(state)
+        && let Ok(rows) = lap_core::file_collections(db, file_id)
+        && let Some((id, _)) = rows.first()
+    {
+        return *id;
+    }
     let typed = state.collection_name_edit.text.trim();
     if !typed.is_empty() {
         for line in state.sidebar.borrow().lines() {
@@ -2138,7 +2164,7 @@ fn quick_new_dialog(s: &AppState) -> El {
             .child(rune::el().key("collection-add-selected").role("dialog-action").on_press(|state: &mut AppState| {
                 let db = state.db_path.borrow().clone();
                 let file_id = selected_file_id(state);
-                let collection_id = typed_collection_id(state);
+                let collection_id = typed_collection_id(state, &db);
                 *state.dialog_result.borrow_mut() = match file_id {
                     Some(file_id) => match lap_core::collection_add_files(&db, collection_id, &[file_id]) {
                         Ok(n) => format!("collection form add id={collection_id} file={file_id} changed={n}"),
@@ -2151,7 +2177,7 @@ fn quick_new_dialog(s: &AppState) -> El {
             .child(rune::el().key("collection-rename-form").role("dialog-action").on_press(|state: &mut AppState| {
                 let name = state.collection_rename_edit.text.trim().to_string();
                 let db = state.db_path.borrow().clone();
-                let collection_id = typed_collection_id(state);
+                let collection_id = typed_collection_id(state, &db);
                 let result = lap_core::collection_rename(&db, collection_id, &name);
                 if result.is_ok() { refresh_ui_sidebar(state); }
                 *state.dialog_result.borrow_mut() = match result {
@@ -2165,11 +2191,16 @@ fn quick_new_dialog(s: &AppState) -> El {
             .child(text_input(&s.folder_parent_edit, TextStyle::new(14.0, 400.0)).key("folder-parent-input").label("Folder parent path").w(300.0).on_edit(|state: &mut AppState| &mut state.folder_parent_edit))
             .child(rune::el().key("folder-create-form").role("dialog-action").on_press(|state: &mut AppState| {
                 let name = state.folder_name_edit.text.trim().to_string();
-                let parent = state.folder_parent_edit.text.trim().to_string();
                 let db = state.db_path.borrow().clone();
+                let selected = selected_record_for_ui(state);
+                let parent = if state.folder_parent_edit.text.trim().is_empty() {
+                    selected.as_ref().and_then(|r| lap_core::folder_path(&db, r.folder_id).ok()).unwrap_or_default()
+                } else {
+                    state.folder_parent_edit.text.trim().to_string()
+                };
                 let album_id = match selected_album_or_env(state) {
                     Some(id) => id,
-                    None => selected_record_for_ui(state).and_then(|r| r.album_id).unwrap_or(1),
+                    None => selected.and_then(|r| r.album_id).unwrap_or(1),
                 };
                 *state.dialog_result.borrow_mut() = match lap_core::FolderOps::create(&db, album_id, &parent, &name) {
                     Ok(id) => format!("folder form create id={id} album={album_id} parent={parent} name={name}"),
@@ -2259,6 +2290,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .on_press(|state: &mut AppState| {
                     state.flag_index.set((state.flag_index.get() + 1) % 3);
                     apply_filters(state);
+                    save_ui_state(state);
                 })
                 .child(text(flag_labels[s.flag_index.get() as usize % 3])),
         )
@@ -2267,6 +2299,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .on_press(|state: &mut AppState| {
                     state.date_index.set((state.date_index.get() + 1) % 3);
                     apply_filters(state);
+                    save_ui_state(state);
                 })
                 .child(text(date_labels[s.date_index.get() as usize % 3])),
         )
@@ -2274,13 +2307,13 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             text_input(&s.tag_filter_edit, TextStyle::new(13.0, 400.0))
                 .key("tag-filter-input").label("Tag filter").w(140.0)
                 .on_edit(|state: &mut AppState| &mut state.tag_filter_edit)
-                .on_input_change(|state: &mut AppState, _tx| apply_filters(state)),
+                .on_input_change(|state: &mut AppState, _tx| { apply_filters(state); save_ui_state(state); }),
         )
         .child(
             text_input(&s.collection_filter_edit, TextStyle::new(13.0, 400.0))
                 .key("collection-filter-input").label("Collection ID filter").w(100.0)
                 .on_edit(|state: &mut AppState| &mut state.collection_filter_edit)
-                .on_input_change(|state: &mut AppState, _tx| apply_filters(state)),
+                .on_input_change(|state: &mut AppState, _tx| { apply_filters(state); save_ui_state(state); }),
         );
     let toolbar = col()
         .key("top-toolbar")
@@ -6036,6 +6069,10 @@ fn main() {
     let saved_nav = saved_usize(&initial_settings_body, "sidebar").unwrap_or(0);
     let saved_filter = saved_usize(&initial_settings_body, "filter").unwrap_or(0);
     let saved_sort = saved_usize(&initial_settings_body, "sort").unwrap_or(0);
+    let saved_flag = saved_usize(&initial_settings_body, "flag").unwrap_or(0);
+    let saved_date = saved_usize(&initial_settings_body, "date").unwrap_or(0);
+    let saved_tag_filter = saved_value(&initial_settings_body, "tag_filter").unwrap_or("").to_string();
+    let saved_collection_filter = saved_value(&initial_settings_body, "collection_filter").unwrap_or("").to_string();
     let saved_selected = saved_usize(&initial_settings_body, "selected").unwrap_or(0);
     let saved_zoom = saved_value(&initial_settings_body, "zoom")
         .and_then(|v| v.parse::<f32>().ok())
@@ -6241,10 +6278,10 @@ fn main() {
             selected_file: Cell::new(saved_selected),
             filter_index: Cell::new(saved_filter as u8),
             sort_index: Cell::new(saved_sort as u8),
-            flag_index: Cell::new(0),
-            date_index: Cell::new(0),
-            tag_filter_edit: TextEdit::new(String::new()),
-            collection_filter_edit: TextEdit::new(String::new()),
+            flag_index: Cell::new(saved_flag as u8),
+            date_index: Cell::new(saved_date as u8),
+            tag_filter_edit: TextEdit::new(saved_tag_filter),
+            collection_filter_edit: TextEdit::new(saved_collection_filter),
             list_view: Cell::new(saved_view_list),
             viewer_fit: Cell::new(true),
             viewer_zoom: Cell::new(saved_zoom),

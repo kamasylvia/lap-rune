@@ -2806,6 +2806,12 @@ pub fn folder_album_id(db_path: &std::path::Path, folder_id: i64) -> Result<i64,
         .map_err(|e| format!("folder album {folder_id}: {e}"))
 }
 
+pub fn folder_path(db_path: &std::path::Path, folder_id: i64) -> Result<String, String> {
+    let conn = read_only_conn(db_path)?;
+    conn.query_row("SELECT path FROM afolders WHERE id = ?1", [folder_id], |r| r.get(0))
+        .map_err(|e| format!("folder path {folder_id}: {e}"))
+}
+
 /// Relocate thumbnail cache files from old album dir to new album dir.
 pub fn relocate_thumb_files(
     cache_root: &std::path::Path,
