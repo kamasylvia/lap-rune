@@ -3121,8 +3121,44 @@ pub struct AlbumIndexOutcome {
     pub folders_added: u64,
     pub sidecars_seen: u64,
     pub raw_jpeg_pairs: u64,
+    pub thumbs_generated: u64,
     pub thumbs_pending: u64,
     pub cancelled: bool,
+}
+
+fn sha256_hex(path: &std::path::Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).map_err(|e| format!("hash read {}: {e}", path.display()))?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn parse_exif_datetime(text: &str) -> Option<i64> {
+    let (date, time) = text.split_once(' ')?;
+    let date = date.replace('-', ":");
+    let mut d = date.split(':');
+    let mut t = time.split(':');
+    let (y, mo, da) = (d.next()?.parse::<i64>().ok()?, d.next()?.parse::<u32>().ok()?, d.next()?.parse::<u32>().ok()?);
+    let (hh, mm, ss) = (t.next()?.parse::<u32>().ok()?, t.next()?.parse::<u32>().ok()?, t.next()?.parse::<u32>().ok()?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&da) {
+        return None;
+    }
+    let y2 = y - if mo <= 2 { 1 } else { 0 };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = y2 - era * 400;
+    let doy = (153 * (if mo > 2 { mo as i64 - 3 } else { mo as i64 + 9 }) + 2) / 5 + da as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hh as i64 * 3600 + mm as i64 * 60 + ss as i64)
+}
+
+fn sidecar_rating(image: &std::path::Path) -> Option<i64> {
+    let body = std::fs::read_to_string(image.with_extension("xmp")).ok()?;
+    let start = body.find("xmp:Rating=\"")? + "xmp:Rating=\"".len();
+    let rest = &body[start..];
+    let end = rest.find('"').unwrap_or(rest.len());
+    let rating = rest[..end].parse::<i64>().ok()?;
+    (0..=5).contains(&rating).then_some(rating)
 }
 
 fn has_column(conn: &rusqlite::Connection, table: &str, col: &str) -> bool {
@@ -3210,6 +3246,22 @@ pub fn index_album<F, G>(
     db_path: &std::path::Path,
     album_id: i64,
     cancel: F,
+    progress: G,
+) -> Result<AlbumIndexOutcome, String>
+where
+    F: Fn() -> bool,
+    G: FnMut(u64, u64),
+{
+    index_album_cached(db_path, album_id, None, "", cancel, progress)
+}
+
+#[allow(clippy::collapsible_if, clippy::collapsible_match)]
+pub fn index_album_cached<F, G>(
+    db_path: &std::path::Path,
+    album_id: i64,
+    cache_root: Option<&std::path::Path>,
+    library_id: &str,
+    cancel: F,
     mut progress: G,
 ) -> Result<AlbumIndexOutcome, String>
 where
@@ -3271,6 +3323,7 @@ where
         folders_added: 0,
         sidecars_seen,
         raw_jpeg_pairs,
+        thumbs_generated: 0,
         thumbs_pending: 0,
         cancelled: false,
     };
@@ -3312,6 +3365,42 @@ where
         let meta = std::fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
         let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
         let is_video = matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "avi" | "mkv" | "mts" | "m2ts");
+        let content_hash = if is_video { String::new() } else { sha256_hex(&path).unwrap_or_default() };
+        let thumb_key = if content_hash.len() >= 2 { content_hash.clone() } else { String::new() };
+        let (width, height) = if is_video {
+            (None, None)
+        } else {
+            match image::image_dimensions(&path) {
+                Ok((w, h)) => (Some(w), Some(h)),
+                Err(_) => (None, None),
+            }
+        };
+        let mut e_make: Option<String> = None;
+        let mut e_model: Option<String> = None;
+        let mut e_date_time: Option<String> = None;
+        let mut taken_date: Option<i64> = None;
+        if !is_video {
+            if let Ok(file) = std::fs::File::open(&path) {
+                let mut reader = std::io::BufReader::new(file);
+                if let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) {
+                    for field in exif_data.fields() {
+                        let value = field.display_value().to_string();
+                        match field.tag {
+                            exif::Tag::Make => e_make = Some(value.trim_matches('"').to_string()),
+                            exif::Tag::Model => e_model = Some(value.trim_matches('"').to_string()),
+                            exif::Tag::DateTimeOriginal | exif::Tag::DateTime => {
+                                if e_date_time.is_none() {
+                                    e_date_time = Some(value.trim_matches('"').to_string());
+                                    taken_date = parse_exif_datetime(e_date_time.as_deref().unwrap_or(""));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let rating = sidecar_rating(&path);
         let mut cols = vec!["folder_id", "name", "size"];
         let mut vals: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(folder_id), Box::new(name.clone()), Box::new(meta.len() as i64)];
         for (col, val) in [
@@ -3319,15 +3408,27 @@ where
             ("modified_at", modified),
             ("created_at", modified),
             ("last_scan_time", Some(now)),
+            ("width", width.map(|v| v as i64)),
+            ("height", height.map(|v| v as i64)),
+            ("taken_date", taken_date),
+            ("rating", Some(rating.unwrap_or(0))),
         ] {
             if has_column(&conn, "afiles", col) {
                 cols.push(col);
                 vals.push(Box::new(val));
             }
         }
-        if has_column(&conn, "afiles", "format_label") {
-            cols.push("format_label");
-            vals.push(Box::new(ext.to_ascii_uppercase()));
+        for (col, val) in [
+            ("format_label", Some(ext.to_ascii_uppercase())),
+            ("content_identifier", (!content_hash.is_empty()).then_some(content_hash.clone())),
+            ("e_make", e_make),
+            ("e_model", e_model),
+            ("e_date_time", e_date_time),
+        ] {
+            if has_column(&conn, "afiles", col) {
+                cols.push(col);
+                vals.push(Box::new(val));
+            }
         }
         // Fill any other NOT NULL columns with declared defaults if they have one.
         let required: Vec<(String, Option<String>)> = {
@@ -3351,7 +3452,71 @@ where
         )
         .map_err(|e| format!("insert file {name}: {e}"))?;
         outcome.files_added += 1;
-        outcome.thumbs_pending += 1;
+        let file_id = conn.last_insert_rowid();
+        let mut thumb_done = false;
+        if let Some(root) = cache_root {
+            if !is_video && thumb_key.len() >= 2 {
+                if let Ok(thumb_path) = thumb_cache_path(root, library_id, album_id, &thumb_key, "jpg") {
+                    let result = (|| -> Result<u64, String> {
+                        if let Some(parent) = thumb_path.parent() {
+                            std::fs::create_dir_all(parent).map_err(|e| format!("thumb dir: {e}"))?;
+                        }
+                        let img = image::open(&path).map_err(|e| format!("decode thumb: {e}"))?;
+                        let scaled = img.thumbnail(256, 256);
+                        let mut bytes = Vec::new();
+                        let mut cursor = std::io::Cursor::new(&mut bytes);
+                        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 80);
+                        scaled.write_with_encoder(encoder).map_err(|e| format!("encode thumb: {e}"))?;
+                        let tmp = thumb_path.with_extension(format!("jpg.tmp-{}", std::process::id()));
+                        std::fs::write(&tmp, &bytes).map_err(|e| format!("write thumb: {e}"))?;
+                        std::fs::rename(&tmp, &thumb_path).map_err(|e| format!("install thumb: {e}"))?;
+                        Ok(bytes.len() as u64)
+                    })();
+                    if let Ok(thumb_size) = result {
+                        if has_column(&conn, "athumbs", "file_id") {
+                            let mut tcols = vec!["file_id"];
+                            let mut tvals: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(file_id)];
+                            if has_column(&conn, "athumbs", "thumb_key") {
+                                tcols.push("thumb_key");
+                                tvals.push(Box::new(thumb_key.clone()));
+                            }
+                            for (col, val) in [
+                                ("error_code", 0i64),
+                                ("thumb_mtime", modified.unwrap_or(0)),
+                                ("thumb_size", thumb_size as i64),
+                                ("updated_at", now),
+                            ] {
+                                if has_column(&conn, "athumbs", col) {
+                                    tcols.push(col);
+                                    tvals.push(Box::new(val));
+                                }
+                            }
+                            let ph = (1..=tcols.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+                            if conn
+                                .execute(
+                                    &format!("INSERT INTO athumbs({}) VALUES({ph})", tcols.join(",")),
+                                    rusqlite::params_from_iter(tvals.iter().map(|v| v.as_ref())),
+                                )
+                                .is_ok()
+                            {
+                                thumb_done = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if thumb_done {
+            outcome.thumbs_generated += 1;
+        } else {
+            outcome.thumbs_pending += 1;
+        }
+    }
+    if has_column(&conn, "albums", "total") {
+        let _ = conn.execute(
+            "UPDATE albums SET total=(SELECT COUNT(*) FROM afiles f JOIN afolders fo ON fo.id=f.folder_id WHERE fo.album_id=?1) WHERE id=?1",
+            [album_id],
+        );
     }
     let folders_now: u64 = conn
         .query_row("SELECT COUNT(*) FROM afolders WHERE album_id=?1", [album_id], |r| r.get::<_, i64>(0))

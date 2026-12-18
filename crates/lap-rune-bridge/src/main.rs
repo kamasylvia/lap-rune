@@ -2626,9 +2626,11 @@ fn main() {
         let count = std::cell::Cell::new(0u64);
         let cancel_after = cli.index_cancel_after;
         let mut last_progress = 0u64;
-        let result = lap_core::index_album(
+        let result = lap_core::index_album_cached(
             &cli.db_path,
             album_id,
+            cli.cache_root.as_deref(),
+            &cli.library_id,
             || cancel_after.is_some_and(|limit| count.get() >= limit),
             |scanned, total| {
                 count.set(scanned);
@@ -2638,7 +2640,7 @@ fn main() {
         match result {
             Ok(outcome) => {
                 println!(
-                    "AlbumIndex: album={} scanned={} total={} added={} skipped={} folders_added={} sidecars={} raw_jpeg_pairs={} thumbs_pending={} cancelled={}",
+                    "AlbumIndex: album={} scanned={} total={} added={} skipped={} folders_added={} sidecars={} raw_jpeg_pairs={} thumbs_generated={} thumbs_pending={} cancelled={}",
                     outcome.album_id,
                     outcome.scanned,
                     last_progress,
@@ -2647,6 +2649,7 @@ fn main() {
                     outcome.folders_added,
                     outcome.sidecars_seen,
                     outcome.raw_jpeg_pairs,
+                    outcome.thumbs_generated,
                     outcome.thumbs_pending,
                     outcome.cancelled
                 );
