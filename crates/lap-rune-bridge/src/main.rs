@@ -86,6 +86,11 @@ struct Cli {
     folder_delete: Option<i64>,
     folder_trash_dir: Option<PathBuf>,
     folder_permanent: bool,
+    montage_output: Option<PathBuf>,
+    montage_files: Vec<PathBuf>,
+    montage_border: u32,
+    montage_spacing: u32,
+    montage_color: String,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -143,6 +148,11 @@ fn parse_args() -> Result<Cli, String> {
     let mut folder_delete: Option<i64> = None;
     let mut folder_trash_dir: Option<PathBuf> = None;
     let mut folder_permanent = false;
+    let mut montage_output: Option<PathBuf> = None;
+    let mut montage_files: Vec<PathBuf> = Vec::new();
+    let mut montage_border: u32 = 0;
+    let mut montage_spacing: u32 = 0;
+    let mut montage_color = "white".to_string();
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -211,6 +221,36 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--import-move" => {
                 import_move = true;
+            }
+            "--montage-output" => {
+                if let Some(value) = args.get(i + 1) {
+                    montage_output = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--montage-file" => {
+                if let Some(value) = args.get(i + 1) {
+                    montage_files.push(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--montage-border" => {
+                if let Some(value) = args.get(i + 1) {
+                    montage_border = value.parse().unwrap_or(0);
+                    i += 1;
+                }
+            }
+            "--montage-spacing" => {
+                if let Some(value) = args.get(i + 1) {
+                    montage_spacing = value.parse().unwrap_or(0);
+                    i += 1;
+                }
+            }
+            "--montage-color" => {
+                if let Some(value) = args.get(i + 1) {
+                    montage_color = value.clone();
+                    i += 1;
+                }
             }
             "--folder-create" => {
                 if let Some(value) = args.get(i + 1) {
@@ -508,6 +548,11 @@ fn parse_args() -> Result<Cli, String> {
         folder_delete,
         folder_trash_dir,
         folder_permanent,
+        montage_output,
+        montage_files,
+        montage_border,
+        montage_spacing,
+        montage_color,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -962,6 +1007,92 @@ fn main() {
         }
     };
 
+    if let Some(output) = &cli.montage_output {
+        if output.exists() {
+            eprintln!("montage unavailable: destination exists: {}", output.display());
+            std::process::exit(2);
+        }
+        if cli.montage_files.len() < 2 {
+            eprintln!("montage unavailable: need at least 2 --montage-file inputs");
+            std::process::exit(2);
+        }
+        let border = cli.montage_border;
+        let spacing = cli.montage_spacing;
+        let color = cli.montage_color.as_str();
+        let mut filters = Vec::new();
+        for i in 0..cli.montage_files.len() {
+            filters.push(format!(
+                "[{i}:v]pad=iw+{}:ih+{}:{border}:{border}:{color}[v{i}]",
+                border.saturating_mul(2).saturating_add(spacing),
+                border.saturating_mul(2)
+            ));
+        }
+        let inputs: String = (0..cli.montage_files.len())
+            .map(|i| format!("[v{i}]"))
+            .collect();
+        filters.push(format!(
+            "{inputs}hstack=inputs={}[out]",
+            cli.montage_files.len()
+        ));
+        let ffmpeg = format!(
+            "src-tauri/resources/ffmpeg/ffmpeg-{}-apple-darwin",
+            if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
+        );
+        let tmp_out = output.with_file_name(format!(
+            ".{}.tmp-montage.png",
+            output
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "montage".to_string())
+        ));
+        let mut cmd = std::process::Command::new(&ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        for file in &cli.montage_files {
+            cmd.arg("-i").arg(file);
+        }
+        cmd.args(["-filter_complex", &filters.join(";"), "-map", "[out]", "-frames:v", "1"])
+            .arg(&tmp_out);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                if let Some(parent) = output.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(error) = std::fs::rename(&tmp_out, output) {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    eprintln!("montage unavailable: install {}: {error}", output.display());
+                    std::process::exit(2);
+                }
+                let dims = std::fs::read(output)
+                    .ok()
+                    .and_then(|bytes| lap_core::png_header(&bytes))
+                    .map(|(w, h, bits, _)| format!("{w}x{h}+bits={bits}"))
+                    .unwrap_or_else(|| "unknown".to_string());
+                println!(
+                    "Montage: files={} cols={} border={} spacing={} color={} out={} dims={}",
+                    cli.montage_files.len(),
+                    cli.montage_files.len(),
+                    border,
+                    spacing,
+                    color,
+                    output.display(),
+                    dims
+                );
+                return;
+            }
+            Ok(out) => {
+                let _ = std::fs::remove_file(&tmp_out);
+                eprintln!(
+                    "montage unavailable: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                std::process::exit(2);
+            }
+            Err(error) => {
+                eprintln!("montage unavailable: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
     if let Some(output) = &cli.edit_output {
         if output.exists() {
             eprintln!("edit apply unavailable: destination exists: {}", output.display());

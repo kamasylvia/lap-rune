@@ -2116,6 +2116,15 @@ impl FolderOps {
         Ok(conn.last_insert_rowid())
     }
 
+    fn recount_albums(conn: &rusqlite::Connection) -> Result<(), String> {
+        conn.execute(
+            "UPDATE albums SET total = (SELECT COUNT(*) FROM afiles f JOIN afolders fo ON fo.id = f.folder_id WHERE fo.album_id = albums.id)",
+            [],
+        )
+        .map_err(|e| format!("recount albums.total: {e}"))?;
+        Ok(())
+    }
+
     fn update_subtree_paths(
         tx: &rusqlite::Transaction<'_>,
         old_prefix: &str,
@@ -2200,10 +2209,11 @@ impl FolderOps {
             return Err(error);
         }
         tx.execute(
-            "UPDATE afolders SET album_id = ?1, modified_at = ?2 WHERE id = ?3",
-            rusqlite::params![new_album_id, Self::now_secs(), folder_id],
+            "UPDATE afolders SET album_id = ?1, modified_at = ?2 WHERE id = ?3 OR path LIKE ?4 || '/%'",
+            rusqlite::params![new_album_id, Self::now_secs(), folder_id, new_path_s],
         )
         .map_err(|e| format!("update folder album: {e}"))?;
+        Self::recount_albums(&tx)?;
         tx.commit().map_err(|e| format!("commit folder tx: {e}"))?;
         Ok(new_path_s)
     }
@@ -2272,6 +2282,7 @@ impl FolderOps {
             conn.execute("DELETE FROM afolders WHERE id = ?1", [id])
                 .map_err(|e| format!("delete folder {id}: {e}"))?;
         }
+        Self::recount_albums(&conn)?;
         Ok(deleted)
     }
 }
@@ -3223,10 +3234,10 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&folder_db).unwrap();
             conn.execute_batch(
-                "CREATE TABLE albums(id INTEGER PRIMARY KEY, name TEXT, path TEXT); \
+                "CREATE TABLE albums(id INTEGER PRIMARY KEY, name TEXT, path TEXT, total INTEGER DEFAULT 0); \
                  CREATE TABLE afolders(id INTEGER PRIMARY KEY AUTOINCREMENT, album_id INTEGER NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL, created_at INTEGER, modified_at INTEGER, is_favorite INTEGER, is_excluded_from_search INTEGER DEFAULT 0, has_subfolders INTEGER); \
                  CREATE TABLE afiles(id INTEGER PRIMARY KEY, folder_id INTEGER, name TEXT); \
-                 INSERT INTO albums VALUES(1,'A','/tmp/a'),(2,'B','/tmp/b');",
+                 INSERT INTO albums VALUES(1,'A','/tmp/a',0),(2,'B','/tmp/b',0);",
             )
             .unwrap();
         }
@@ -3263,6 +3274,13 @@ mod tests {
         let moved = FolderOps::move_to(&folder_db, fid, 2, &moved_parent.to_string_lossy()).unwrap();
         assert!(moved.ends_with("moved/Family"));
         assert!(moved_parent.join("Family/Sub").is_dir());
+        {
+            let conn_t = rusqlite::Connection::open(&folder_db).unwrap();
+            let total2: i64 = conn_t
+                .query_row("SELECT total FROM albums WHERE id=2", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(total2, 1);
+        }
         let trash_dir = dir.join("folder-trash");
         let err = FolderOps::delete(
             &folder_db,
@@ -3299,6 +3317,10 @@ mod tests {
                 .unwrap(),
             0
         );
+        let total_after: i64 = conn_f
+            .query_row("SELECT total FROM albums WHERE id=2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_after, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
