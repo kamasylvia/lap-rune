@@ -284,6 +284,56 @@ impl FileInfoBackend for SqliteFileInfo {
     }
 }
 
+/// Advanced-tool status snapshot (R5 POC seam).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvancedStatus {
+    pub face_file_count: i64,
+    pub person_count: i64,
+}
+
+/// Advanced-backend status read (face/dedup/similar seam proof).
+pub trait AdvancedStatusBackend {
+    fn advanced_status(&self) -> Result<AdvancedStatus, String>;
+}
+
+/// Read-only advanced status over rusqlite. Tolerates missing optional
+/// tables by reporting zeroes (fresh libraries before AI indexing).
+pub struct SqliteAdvancedStatus {
+    db_path: PathBuf,
+}
+
+impl SqliteAdvancedStatus {
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+        }
+    }
+}
+
+impl AdvancedStatusBackend for SqliteAdvancedStatus {
+    fn advanced_status(&self) -> Result<AdvancedStatus, String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite::Connection::open_with_flags(&self.db_path, flags)
+            .map_err(|e| format!("open read-only {}: {}", self.db_path.display(), e))?;
+        let face_file_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT file_id) FROM faces WHERE file_id IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let person_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM persons", [], |row| row.get(0))
+            .unwrap_or(0);
+        Ok(AdvancedStatus {
+            face_file_count,
+            person_count,
+        })
+    }
+}
+
 /// Long-running thumbnail-cache migration backend (cancellable by operation id).
 pub trait ThumbnailMigrationBackend {
     fn thumbnail_cache_migration_count(&self) -> Result<u64, String>;
@@ -396,6 +446,9 @@ mod tests {
             .file_info(999)
             .unwrap()
             .is_none());
+        let status = SqliteAdvancedStatus::new(&db_path).advanced_status().unwrap();
+        assert_eq!(status.face_file_count, 0);
+        assert_eq!(status.person_count, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

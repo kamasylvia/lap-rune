@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lap_core::{
-    AlbumQueryBackend, FileInfoBackend, FileQueryBackend, FilesQuery, SqliteAlbumQuery,
-    SqliteFileInfo, SqliteFileQuery,
+    AdvancedStatusBackend, AlbumQueryBackend, FileInfoBackend, FileQueryBackend, FilesQuery,
+    SqliteAdvancedStatus, SqliteAlbumQuery, SqliteFileInfo, SqliteFileQuery,
 };
 use lap_rune::service::LapService;
 use rune::{
@@ -228,6 +228,13 @@ fn main() {
         Ok(None) => "Info: none".to_string(),
         Err(error) => format!("Info unavailable: {error}"),
     };
+    let advanced_line = match SqliteAdvancedStatus::new(&cli.db_path).advanced_status() {
+        Ok(status) => format!(
+            "Advanced: faces in {} file(s), {} person(s)",
+            status.face_file_count, status.person_count
+        ),
+        Err(error) => format!("Advanced unavailable: {error}"),
+    };
     let mut lines = format!(
         "Lap Rune bridge POC — {} ({} record(s), offset {}, limit {})",
         cli.db_path.display(),
@@ -235,7 +242,7 @@ fn main() {
         query.offset,
         query.limit
     );
-    lines.push_str(&format!("\n{album_lines}\n{info_line}"));
+    lines.push_str(&format!("\n{album_lines}\n{info_line}\n{advanced_line}"));
     for record in &records {
         lines.push_str(&format!(
             "\n#{} {} {}x{:?}",
