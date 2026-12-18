@@ -50,6 +50,20 @@ impl CancellationToken {
     }
 }
 
+/// Package/build identity shown in Settings → About. Field names mirror the
+/// existing Tauri `PackageInfo` JSON exactly (snake_case, no renaming).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PackageInfo {
+    pub name: String,
+    pub version: String,
+    pub commit_hash: Option<String>,
+    pub description: String,
+    pub authors: Vec<String>,
+    pub repository: Option<String>,
+    pub license: Option<String>,
+    pub homepage: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct OfficialLibraryInfo {

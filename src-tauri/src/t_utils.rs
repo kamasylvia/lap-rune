@@ -406,14 +406,14 @@ pub static GEOCODER: Lazy<ReverseGeocoder> = Lazy::new(|| {
 
 #[derive(serde::Serialize)]
 pub struct PackageInfo {
-    name: String,
-    version: String,
-    commit_hash: Option<String>,
-    description: String,
-    authors: Vec<String>,
-    repository: Option<String>,
-    license: Option<String>,
-    homepage: Option<String>,
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) commit_hash: Option<String>,
+    pub(crate) description: String,
+    pub(crate) authors: Vec<String>,
+    pub(crate) repository: Option<String>,
+    pub(crate) license: Option<String>,
+    pub(crate) homepage: Option<String>,
 }
 
 impl PackageInfo {

@@ -5337,7 +5337,7 @@ pub fn get_gps_map_points(
 
 /// get package info
 #[tauri::command]
-pub fn get_package_info() -> t_utils::PackageInfo {
+pub fn get_package_info() -> lap_core::PackageInfo {
     crate::service::LapService.package_info(GIT_COMMIT_HASH)
 }
 

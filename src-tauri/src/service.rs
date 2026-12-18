@@ -13,8 +13,18 @@ pub use lap_core::CancellationToken;
 pub struct LapService;
 
 impl LapService {
-    pub fn package_info(&self, git_commit_hash: &str) -> t_utils::PackageInfo {
-        t_utils::PackageInfo::new(git_commit_hash)
+    pub fn package_info(&self, git_commit_hash: &str) -> lap_core::PackageInfo {
+        let info = t_utils::PackageInfo::new(git_commit_hash);
+        lap_core::PackageInfo {
+            name: info.name,
+            version: info.version,
+            commit_hash: info.commit_hash,
+            description: info.description,
+            authors: info.authors,
+            repository: info.repository,
+            license: info.license,
+            homepage: info.homepage,
+        }
     }
 
     pub fn is_official_lap_running(&self) -> Result<bool, String> {
@@ -134,10 +144,6 @@ impl LapService {
 
     /// Run blocking work cooperatively: fail fast when already cancelled and
     /// re-check after the work returns so late cancellation is reported.
-    #[cfg_attr(not(test), expect(
-        dead_code,
-        reason = "R1 first slice: job callers land in the next slice; covered by unit tests"
-    ))]
     pub fn run_cancellable<T>(
         &self,
         token: &CancellationToken,
