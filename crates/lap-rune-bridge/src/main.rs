@@ -1434,6 +1434,14 @@ struct AppState {
     sidebar: Rc<RefCell<String>>,
     sidebar_filter_ids: Rc<RefCell<Vec<Option<Vec<i64>>>>>,
     library_path: RefCell<Option<String>>,
+    album_name_edit: TextEdit,
+    album_path_edit: TextEdit,
+    album_rename_edit: TextEdit,
+    album_delete_armed: Cell<bool>,
+    tag_name_edit: TextEdit,
+    tag_rename_edit: TextEdit,
+    collection_name_edit: TextEdit,
+    collection_rename_edit: TextEdit,
     records: Rc<RefCell<Vec<FileRecord>>>,
     all_records: Rc<RefCell<Vec<FileRecord>>>,
     search_edit: TextEdit,
@@ -1819,73 +1827,22 @@ fn refresh_ui_sidebar(state: &mut AppState) {
     *state.sidebar_filter_ids.borrow_mut() = snapshot.1;
 }
 
-fn run_album_ui(state: &mut AppState) -> String {
-    let op = std::env::var("LAP_RUNE_ALBUM_OP").unwrap_or_else(|_| "create:New Album:/tmp/new-album".to_string());
-    let parts: Vec<&str> = op.splitn(3, ':').collect();
-    let db = state.db_path.borrow().clone();
-    let result = match parts.as_slice() {
-        ["create", name, path] => lap_core::album_create(&db, name, path).map(|id| format!("album create id={id} name={name}")),
-        ["rename", id, name] => id.parse::<i64>().map_err(|e| e.to_string()).and_then(|id| lap_core::album_rename(&db, id, name).map(|changed| format!("album rename id={id} changed={changed}"))),
-        ["reorder", list] => {
-            let ids: Vec<i64> = list.split(',').filter_map(|v| v.parse().ok()).collect();
-            lap_core::album_reorder(&db, &ids).map(|changed| format!("album reorder ids={ids:?} changed={changed}"))
-        }
-        ["delete", id] => id.parse::<i64>().map_err(|e| e.to_string()).and_then(|id| lap_core::album_delete(&db, id).map(|changed| {
-            let cache = match state.cache_root.as_ref().as_ref() {
-                Some(root) => match lap_core::remove_album_cache(root, "default", id) {
-                    Ok((files, bytes)) => format!(" cache_removed_files={files} cache_removed_bytes={bytes}"),
-                    Err(e) => format!(" cache_error={e}"),
-                },
-                None => String::new(),
-            };
-            format!("album delete id={id} changed={changed}{cache}")
-        })),
-        _ => Err(format!("expected create:<name>:<path>|rename:<id>:<name>|reorder:<ids>|delete:<id>, got {op}")),
-    };
-    if result.is_ok() { refresh_ui_sidebar(state); }
-    match result { Ok(text) => text, Err(e) => format!("album error: {e}") }
+fn selected_album_id(s: &AppState) -> i64 {
+    let nav = s.selected_nav.get();
+    let text = s.sidebar.borrow();
+    let from_nav = text.lines().nth(nav).and_then(album_id_from_sidebar_line);
+    from_nav.or_else(|| std::env::var("LAP_RUNE_ALBUM_ID").ok().and_then(|v| v.parse().ok())).unwrap_or(1)
 }
 
-fn run_tag_ui(state: &mut AppState) -> String {
-    let op = std::env::var("LAP_RUNE_TAG_OP").unwrap_or_else(|_| "create:NewTag".to_string());
-    let parts: Vec<&str> = op.splitn(3, ':').collect();
-    let db = state.db_path.borrow().clone();
-    let result = match parts.as_slice() {
-        ["create", name] | ["create", name, ""] => lap_core::TagStore::create(&db, name).map(|id| format!("tag create id={id} name={name}")),
-        ["rename", id, name] => id.parse::<i64>().map_err(|e| e.to_string()).and_then(|id| lap_core::TagStore::rename(&db, id, name).map(|c| format!("tag rename id={id} changed={c}"))),
-        ["move", id, parent] => {
-            let parent = if *parent == "root" || parent.is_empty() { Ok(None) } else { parent.parse::<i64>().map(Some).map_err(|e| e.to_string()) };
-            id.parse::<i64>().map_err(|e| e.to_string()).and_then(|id| parent.and_then(|p| lap_core::TagStore::move_to(&db, id, p).map(|c| format!("tag move id={id} parent={p:?} changed={c}"))))
-        }
-        ["delete", id] | ["delete", id, ""] => id.parse::<i64>().map_err(|e| e.to_string()).and_then(|id| lap_core::TagStore::delete(&db, id).map(|c| format!("tag delete id={id} changed={c}"))),
-        ["attach", id, tag] => id.parse::<i64>().map_err(|e| e.to_string()).and_then(|id| lap_core::TagStore::attach(&db, id, tag).map(|c| format!("tag attach file={id} tag={tag} changed={c}"))),
-        _ => Err(format!("expected create|rename|move|delete|attach, got {op}")),
-    };
-    match result { Ok(text) => text, Err(e) => format!("tag error: {e}") }
+fn selected_file_id(s: &AppState) -> Option<i64> {
+    let records = s.records.borrow();
+    if !records.is_empty() { return Some(records[s.selected_file.get() % records.len()].id); }
+    let all = s.all_records.borrow();
+    if all.is_empty() { None } else { Some(all[s.selected_file.get() % all.len()].id) }
 }
 
-fn run_collection_ui(state: &mut AppState) -> String {
-    let op = std::env::var("LAP_RUNE_COLLECTION_OP").unwrap_or_else(|_| "create:NewCollection".to_string());
-    let parts: Vec<&str> = op.splitn(3, ':').collect();
-    let db = state.db_path.borrow().clone();
-    let result = match parts.as_slice() {
-        ["create", name] | ["create", name, ""] => lap_core::collection_create(&db, name).map(|id| format!("collection create id={id}")),
-        ["rename", id, name] => id.parse::<i64>().map_err(|e| e.to_string()).and_then(|id| lap_core::collection_rename(&db, id, name).map(|c| format!("collection rename id={id} changed={c}"))),
-        ["delete", id] | ["delete", id, ""] => id.parse::<i64>().map_err(|e| e.to_string()).and_then(|id| lap_core::collection_delete(&db, id).map(|c| format!("collection delete id={id} changed={c}"))),
-        ["clear", id] | ["clear", id, ""] => id.parse::<i64>().map_err(|e| e.to_string()).and_then(|id| lap_core::collection_clear(&db, id).map(|c| format!("collection clear id={id} changed={c}"))),
-        ["reorder", list] | ["reorder", list, ""] => {
-            let ids: Vec<i64> = list.split(',').filter_map(|v| v.parse().ok()).collect();
-            lap_core::collection_reorder(&db, &ids).map(|c| format!("collection reorder ids={ids:?} changed={c}"))
-        }
-        ["add", id, list] | ["remove", id, list] => id.parse::<i64>().map_err(|e| e.to_string()).and_then(|id| {
-            let ids: Vec<i64> = list.split(',').filter_map(|v| v.parse().ok()).collect();
-            let out = if parts[0] == "add" { lap_core::collection_add_files(&db, id, &ids) } else { lap_core::collection_remove_files(&db, id, &ids) };
-            out.map(|n| format!("collection {} id={id} changed={n}", parts[0]))
-        }),
-        _ => Err(format!("expected create|rename|delete|clear|reorder|add|remove, got {op}")),
-    };
-    if result.is_ok() { refresh_ui_sidebar(state); }
-    match result { Ok(text) => text, Err(e) => format!("collection error: {e}") }
+fn env_id(name: &str, default: i64) -> i64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 fn quick_new_dialog(s: &AppState) -> El {
@@ -1904,9 +1861,9 @@ fn quick_new_dialog(s: &AppState) -> El {
         9 => format!("index={} entries=[{}]", s.library_index.get(), s.library_entries.borrow().iter().map(|e| format!("{}:{}:{}", e.id, e.name, e.path)).collect::<Vec<_>>().join(", ")),
         10 => format!("dir={} status={}", s.model_dir.display(), s.model_status.borrow()),
         11 => format!("root={} status={}", s.cache_root.as_ref().as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()), s.thumb_status.borrow()),
-        12 => format!("op={}", std::env::var("LAP_RUNE_ALBUM_OP").unwrap_or_else(|_| "create:New Album:/tmp/new-album".to_string())),
-        13 => format!("op={}", std::env::var("LAP_RUNE_TAG_OP").unwrap_or_else(|_| "create:NewTag".to_string())),
-        _ => format!("op={}", std::env::var("LAP_RUNE_COLLECTION_OP").unwrap_or_else(|_| "create:NewCollection".to_string())),
+        12 => format!("selected_album={} name_input={} path_input={}", selected_album_id(s), s.album_name_edit.text, s.album_path_edit.text),
+        13 => format!("tag_id={} name_input={} rename_input={}", env_id("LAP_RUNE_TAG_ID", 1), s.tag_name_edit.text, s.tag_rename_edit.text),
+        _ => format!("collection_id={} name_input={} rename_input={}", env_id("LAP_RUNE_COLLECTION_ID", 1), s.collection_name_edit.text, s.collection_rename_edit.text),
     };
     let mut d = col().key("new-dialog").role("dialog").gap(4.0).w(600.0)
         .child(rune::el().key("new-dialog-title").role("dialog-title").child(text(title)))
@@ -1982,17 +1939,128 @@ fn quick_new_dialog(s: &AppState) -> El {
             }
         }).child(text("Download model")));
     } else if active == 12 {
-        d = d.child(rune::el().key("album-apply").role("dialog-action").on_press(|state: &mut AppState| {
-            *state.dialog_result.borrow_mut() = run_album_ui(state);
-        }).child(text("Apply album op")));
+        d = d
+            .child(text_input(&s.album_name_edit, TextStyle::new(14.0, 400.0)).key("album-name-input").label("Album name").w(300.0).on_edit(|state: &mut AppState| &mut state.album_name_edit))
+            .child(text_input(&s.album_path_edit, TextStyle::new(14.0, 400.0)).key("album-path-input").label("Album path").w(300.0).on_edit(|state: &mut AppState| &mut state.album_path_edit))
+            .child(rune::el().key("album-create-form").role("dialog-action").on_press(|state: &mut AppState| {
+                state.album_delete_armed.set(false);
+                let name = state.album_name_edit.text.trim().to_string();
+                let path = state.album_path_edit.text.trim().to_string();
+                let db = state.db_path.borrow().clone();
+                let result = lap_core::album_create(&db, &name, &path);
+                if result.is_ok() { refresh_ui_sidebar(state); }
+                *state.dialog_result.borrow_mut() = match result {
+                    Ok(id) => format!("album form create id={id} name={name} path={path}"),
+                    Err(e) => format!("album form create error: {e}"),
+                };
+            }).child(text("Create album")))
+            .child(text_input(&s.album_rename_edit, TextStyle::new(14.0, 400.0)).key("album-rename-input").label("Album new name").w(300.0).on_edit(|state: &mut AppState| &mut state.album_rename_edit))
+            .child(rune::el().key("album-rename-form").role("dialog-action").on_press(|state: &mut AppState| {
+                state.album_delete_armed.set(false);
+                let name = state.album_rename_edit.text.trim().to_string();
+                let id = selected_album_id(state);
+                let db = state.db_path.borrow().clone();
+                let result = lap_core::album_rename(&db, id, &name);
+                if result.is_ok() { refresh_ui_sidebar(state); }
+                *state.dialog_result.borrow_mut() = match result {
+                    Ok(changed) => format!("album form rename id={id} name={name} changed={changed}"),
+                    Err(e) => format!("album form rename error: {e}"),
+                };
+            }).child(text("Rename album")))
+            .child(rune::el().key("album-delete-selected").role("dialog-action").on_press(|state: &mut AppState| {
+                let id = selected_album_id(state);
+                if !state.album_delete_armed.get() {
+                    state.album_delete_armed.set(true);
+                    *state.dialog_result.borrow_mut() = format!("album delete confirm required: press again to delete id={id}");
+                } else {
+                    state.album_delete_armed.set(false);
+                    let db = state.db_path.borrow().clone();
+                    let result = lap_core::album_delete(&db, id);
+                    *state.dialog_result.borrow_mut() = match result {
+                        Ok(changed) => {
+                            refresh_ui_sidebar(state);
+                            let cache = match state.cache_root.as_ref().as_ref() {
+                                Some(root) => match lap_core::remove_album_cache(root, "default", id) {
+                                    Ok((files, bytes)) => format!(" cache_removed_files={files} cache_removed_bytes={bytes}"),
+                                    Err(e) => format!(" cache_error={e}"),
+                                },
+                                None => String::new(),
+                            };
+                            format!("album form delete id={id} changed={changed}{cache}")
+                        }
+                        Err(e) => format!("album form delete error: {e}"),
+                    };
+                }
+            }).child(text("Delete selected album")));
     } else if active == 13 {
-        d = d.child(rune::el().key("tag-apply").role("dialog-action").on_press(|state: &mut AppState| {
-            *state.dialog_result.borrow_mut() = run_tag_ui(state);
-        }).child(text("Apply tag op")));
+        let tag_id = env_id("LAP_RUNE_TAG_ID", 1);
+        d = d
+            .child(text_input(&s.tag_name_edit, TextStyle::new(14.0, 400.0)).key("tag-name-input").label("Tag name").w(300.0).on_edit(|state: &mut AppState| &mut state.tag_name_edit))
+            .child(rune::el().key("tag-create-form").role("dialog-action").on_press(|state: &mut AppState| {
+                let name = state.tag_name_edit.text.trim().to_string();
+                let db = state.db_path.borrow().clone();
+                *state.dialog_result.borrow_mut() = match lap_core::TagStore::create(&db, &name) {
+                    Ok(id) => format!("tag form create id={id} name={name}"),
+                    Err(e) => format!("tag form create error: {e}"),
+                };
+            }).child(text("Create tag")))
+            .child(rune::el().key("tag-attach-selected").role("dialog-action").on_press(|state: &mut AppState| {
+                let name = state.tag_name_edit.text.trim().to_string();
+                let db = state.db_path.borrow().clone();
+                let file_id = selected_file_id(state);
+                *state.dialog_result.borrow_mut() = match file_id {
+                    Some(file_id) => match lap_core::TagStore::attach(&db, file_id, &name) {
+                        Ok(changed) => format!("tag form attach file={file_id} tag={name} changed={changed}"),
+                        Err(e) => format!("tag form attach error: {e}"),
+                    },
+                    None => "tag form attach error: no file selected".to_string(),
+                };
+            }).child(text("Attach typed tag to selected")))
+            .child(text_input(&s.tag_rename_edit, TextStyle::new(14.0, 400.0)).key("tag-rename-input").label("Tag new name").w(300.0).on_edit(|state: &mut AppState| &mut state.tag_rename_edit))
+            .child(rune::el().key("tag-rename-form").role("dialog-action").on_press(move |state: &mut AppState| {
+                let name = state.tag_rename_edit.text.trim().to_string();
+                let db = state.db_path.borrow().clone();
+                *state.dialog_result.borrow_mut() = match lap_core::TagStore::rename(&db, tag_id, &name) {
+                    Ok(changed) => format!("tag form rename id={tag_id} name={name} changed={changed}"),
+                    Err(e) => format!("tag form rename error: {e}"),
+                };
+            }).child(text("Rename tag")));
     } else if active == 14 {
-        d = d.child(rune::el().key("collection-apply").role("dialog-action").on_press(|state: &mut AppState| {
-            *state.dialog_result.borrow_mut() = run_collection_ui(state);
-        }).child(text("Apply collection op")));
+        let collection_id = env_id("LAP_RUNE_COLLECTION_ID", 1);
+        d = d
+            .child(text_input(&s.collection_name_edit, TextStyle::new(14.0, 400.0)).key("collection-name-input").label("Collection name").w(300.0).on_edit(|state: &mut AppState| &mut state.collection_name_edit))
+            .child(rune::el().key("collection-create-form").role("dialog-action").on_press(|state: &mut AppState| {
+                let name = state.collection_name_edit.text.trim().to_string();
+                let db = state.db_path.borrow().clone();
+                let result = lap_core::collection_create(&db, &name);
+                if result.is_ok() { refresh_ui_sidebar(state); }
+                *state.dialog_result.borrow_mut() = match result {
+                    Ok(id) => format!("collection form create id={id} name={name}"),
+                    Err(e) => format!("collection form create error: {e}"),
+                };
+            }).child(text("Create collection")))
+            .child(rune::el().key("collection-add-selected").role("dialog-action").on_press(move |state: &mut AppState| {
+                let db = state.db_path.borrow().clone();
+                let file_id = selected_file_id(state);
+                *state.dialog_result.borrow_mut() = match file_id {
+                    Some(file_id) => match lap_core::collection_add_files(&db, collection_id, &[file_id]) {
+                        Ok(n) => format!("collection form add id={collection_id} file={file_id} changed={n}"),
+                        Err(e) => format!("collection form add error: {e}"),
+                    },
+                    None => "collection form add error: no file selected".to_string(),
+                };
+            }).child(text("Add selected file")))
+            .child(text_input(&s.collection_rename_edit, TextStyle::new(14.0, 400.0)).key("collection-rename-input").label("Collection new name").w(300.0).on_edit(|state: &mut AppState| &mut state.collection_rename_edit))
+            .child(rune::el().key("collection-rename-form").role("dialog-action").on_press(move |state: &mut AppState| {
+                let name = state.collection_rename_edit.text.trim().to_string();
+                let db = state.db_path.borrow().clone();
+                let result = lap_core::collection_rename(&db, collection_id, &name);
+                if result.is_ok() { refresh_ui_sidebar(state); }
+                *state.dialog_result.borrow_mut() = match result {
+                    Ok(changed) => format!("collection form rename id={collection_id} name={name} changed={changed}"),
+                    Err(e) => format!("collection form rename error: {e}"),
+                };
+            }).child(text("Rename collection")));
     } else {
         d = d.child(rune::el().key("thumbs-size").role("dialog-action").on_press(|state: &mut AppState| {
             *state.thumb_status.borrow_mut() = match state.cache_root.as_ref().as_ref() {
@@ -5874,6 +5942,14 @@ fn main() {
             sidebar: sidebar_lines_init.clone(),
             sidebar_filter_ids: sidebar_filter_ids_init.clone(),
             library_path: RefCell::new(config_get(&initial_settings_body, "library_path")),
+            album_name_edit: TextEdit::new(String::new()),
+            album_path_edit: TextEdit::new(String::new()),
+            album_rename_edit: TextEdit::new(String::new()),
+            album_delete_armed: Cell::new(false),
+            tag_name_edit: TextEdit::new(String::new()),
+            tag_rename_edit: TextEdit::new(String::new()),
+            collection_name_edit: TextEdit::new(String::new()),
+            collection_rename_edit: TextEdit::new(String::new()),
             records: state_records.clone(),
             all_records: all_records.clone(),
             search_edit: TextEdit::new(initial_search),
