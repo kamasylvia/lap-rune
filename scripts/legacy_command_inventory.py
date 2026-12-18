@@ -61,6 +61,7 @@ COVERED = {
     "edit_image": "BasicEditor + ffmpeg edit pixel output fixture",
     "render_montage": "horizontal + freeform montage fixtures",
     "get_file_thumb": "thumb_cache_path + cached tiles fixture",
+    "update_file_info": "XMP full fields import/writeback fixture (favorite/rating/cull/tags/description) + update_metadata_batch",
     "get_file_thumb_by_id": "thumb cache path + tiles fixture",
     "get_thumbnail_cache_size": "thumbnail_cache_stats fixture files=5 bytes=29042",
     "clean_unused_thumbnail_cache": "clean_unused_thumbnail_cache fixture removed unreferenced cache file + orphan athumbs row, kept=4",

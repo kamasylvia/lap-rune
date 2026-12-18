@@ -4094,6 +4094,40 @@ fn main() {
     };
     let xmp_op_line = if let Some(spec) = &cli.xmp_op {
         match spec.splitn(3, ':').collect::<Vec<_>>().as_slice() {
+            ["fields", id, image] => id
+                .parse::<i64>()
+                .map_err(|_| "bad file id".to_string())
+                .and_then(|file_id| {
+                    let fields = lap_core::XmpSidecar::read_fields(Path::new(image))?
+                        .ok_or_else(|| "no sidecar fields".to_string())?;
+                    let changed = lap_core::import_xmp_fields(&cli.db_path, file_id, &fields)?;
+                    Ok(format!(
+                        "XmpOp: fields file={file_id} favorite={:?} rating={:?} culling={:?} tags={:?} desc={:?} updated={changed}",
+                        fields.favorite, fields.rating, fields.culling_flag, fields.tags, fields.description
+                    ))
+                })
+                .unwrap_or_else(|error| format!("XmpOp unavailable: {error}")),
+            ["write", id, image] => id
+                .parse::<i64>()
+                .map_err(|_| "bad file id".to_string())
+                .and_then(|file_id| {
+                    let expected = lap_core::XmpFields {
+                        favorite: Some(true),
+                        rating: Some(4),
+                        culling_flag: Some(1),
+                        tags: vec!["Family".into(), "Trip & Fun".into()],
+                        description: Some("Caption <roundtrip>".into()),
+                    };
+                    let path = lap_core::XmpSidecar::write_fields(Path::new(image), &expected)?;
+                    let reread = lap_core::XmpSidecar::read_fields(Path::new(image))?
+                        .ok_or_else(|| "roundtrip read missing".to_string())?;
+                    Ok(format!(
+                        "XmpOp: write file={file_id} path={path} roundtrip_equal={} bytes={}",
+                        reread == expected,
+                        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+                    ))
+                })
+                .unwrap_or_else(|error| format!("XmpOp unavailable: {error}")),
             ["import", id, image] => id
                 .parse::<i64>()
                 .map_err(|_| "bad file id".to_string())

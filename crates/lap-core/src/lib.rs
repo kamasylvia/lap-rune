@@ -3217,6 +3217,15 @@ impl UpdateSeam {
 }
 
 /// XMP sidecar writeback (R4 metadata seam): `<image>.xmp`, atomic write.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XmpFields {
+    pub favorite: Option<bool>,
+    pub rating: Option<u8>,
+    pub culling_flag: Option<u8>,
+    pub tags: Vec<String>,
+    pub description: Option<String>,
+}
+
 pub struct XmpSidecar;
 
 impl XmpSidecar {
@@ -3233,34 +3242,167 @@ impl XmpSidecar {
         }
     }
 
+    /// Full Lap-mapped XMP fields: favorite, rating, culling flag, tags, description.
+    pub fn read_fields(image: &std::path::Path) -> Result<Option<XmpFields>, String> {
+        let Some(xml) = Self::read(image)? else { return Ok(None) };
+        let attr = |name: &str| -> Option<String> {
+            let needle = format!("{name}=\"");
+            let start = xml.find(&needle)? + needle.len();
+            let rest = &xml[start..];
+            Some(rest[..rest.find('"').unwrap_or(rest.len())].to_string())
+        };
+        let mut out = XmpFields::default();
+        if let Some(v) = attr("lap:Favorite") {
+            out.favorite = Some(v == "true");
+        }
+        if let Some(v) = attr("xmp:Rating") {
+            out.rating = v.parse::<u8>().ok().filter(|v| *v <= 5);
+        }
+        if let Some(v) = attr("xmpDM:pick") {
+            out.culling_flag = match v.as_str() {
+                "1" => Some(1),
+                "-1" => Some(2),
+                "0" => Some(0),
+                _ => None,
+            };
+        }
+        let unescape = |text: &str| -> String {
+            text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+                .replace("&apos;", "'").replace("&amp;", "&")
+        };
+        if let Some(start) = xml.find("<dc:description>") {
+            let rest = &xml[start + "<dc:description>".len()..];
+            if let Some(end) = rest.find("</dc:description>") {
+                let body = &rest[..end];
+                if let Some(li) = body.find("<rdf:li") {
+                    let after = &body[li..];
+                    if let (Some(gt), Some(close)) = (after.find('>'), after.find("</rdf:li>")) {
+                        out.description = Some(unescape(after[gt + 1..close].trim()));
+                    }
+                }
+            }
+        }
+        if let Some(start) = xml.find("<dc:subject>") {
+            let rest = &xml[start + "<dc:subject>".len()..];
+            if let Some(end) = rest.find("</dc:subject>") {
+                let mut body = &rest[..end];
+                while let Some(li) = body.find("<rdf:li>") {
+                    let after = &body[li + "<rdf:li>".len()..];
+                    if let Some(close) = after.find("</rdf:li>") {
+                        out.tags.push(unescape(after[..close].trim()));
+                        body = &after[close + "</rdf:li>".len()..];
+                    } else { break; }
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    pub fn write_fields(image: &std::path::Path, fields: &XmpFields) -> Result<String, String> {
+        if fields.rating.is_some_and(|v| v > 5) {
+            return Err("invalid rating".to_string());
+        }
+        if fields.culling_flag.is_some_and(|v| v > 2) {
+            return Err("invalid culling_flag".to_string());
+        }
+        let escape = |text: &str| -> String {
+            text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+                .replace('"', "&quot;").replace('\'', "&apos;")
+        };
+        let mut attrs = String::new();
+        if let Some(v) = fields.favorite {
+            attrs.push_str(&format!(" lap:Favorite=\"{v}\""));
+        }
+        if let Some(v) = fields.rating {
+            attrs.push_str(&format!(" xmp:Rating=\"{v}\""));
+        }
+        if let Some(v) = fields.culling_flag {
+            let pick = match v { 1 => "1", 2 => "-1", _ => "0" };
+            attrs.push_str(&format!(" xmpDM:pick=\"{pick}\""));
+        }
+        let mut body = String::new();
+        if let Some(description) = &fields.description {
+            body.push_str(&format!(
+                "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:description>",
+                escape(description)
+            ));
+        }
+        if !fields.tags.is_empty() {
+            body.push_str("<dc:subject><rdf:Bag>");
+            for tag in &fields.tags {
+                body.push_str(&format!("<rdf:li>{}</rdf:li>", escape(tag)));
+            }
+            body.push_str("</rdf:Bag></dc:subject>");
+        }
+        let xml = format!(
+            "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
+ <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+  <rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:xmpDM=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:lap=\"https://github.com/julyx10/lap/ns/1.0/\"{attrs}>{body}</rdf:Description>\n\
+ </rdf:RDF>\n\
+</x:xmpmeta>\n\
+<?xpacket end=\"w\"?>"
+        );
+        let path = Self::path_for(image);
+        let tmp = path.with_file_name(format!(
+            ".{}.tmp-{}",
+            path.file_name().map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "sidecar.xmp".to_string()),
+            std::process::id()
+        ));
+        std::fs::write(&tmp, xml.as_bytes()).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("install {}: {}", path.display(), e))?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
     /// Write/update `xmp:Rating` (0..=5) in the sidecar; returns sidecar path.
     pub fn write_rating(image: &std::path::Path, rating: u8) -> Result<String, String> {
         if rating > 5 {
             return Err(format!("invalid rating: {rating}"));
         }
-        let path = Self::path_for(image);
-        let xml = format!(
-            "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
-<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
- <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
-  <rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"{rating}\"/>\n\
- </rdf:RDF>\n\
-</x:xmpmeta>\n\
-<?xpacket end=\"w\"?>"
-        );
-        let tmp = path.with_file_name(format!(
-            ".{}.tmp-{}",
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "sidecar.xmp".to_string()),
-            std::process::id()
-        ));
-        std::fs::write(&tmp, xml.as_bytes())
-            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-        std::fs::rename(&tmp, &path)
-            .map_err(|e| format!("install {}: {}", path.display(), e))?;
-        Ok(path.to_string_lossy().into_owned())
+        let mut fields = Self::read_fields(image).ok().flatten().unwrap_or_default();
+        fields.rating = Some(rating);
+        Self::write_fields(image, &fields)
     }
+}
+
+pub fn import_xmp_fields(
+    db_path: &std::path::Path,
+    file_id: i64,
+    fields: &XmpFields,
+) -> Result<usize, String> {
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+    let mut updates: Vec<(&str, Box<dyn rusqlite::ToSql>)> = Vec::new();
+    if let Some(v) = fields.favorite {
+        updates.push(("is_favorite", Box::new(if v { 1i64 } else { 0i64 })));
+    }
+    if let Some(v) = fields.rating {
+        updates.push(("rating", Box::new(v as i64)));
+    }
+    if let Some(v) = fields.culling_flag {
+        updates.push(("culling_flag", Box::new(v as i64)));
+    }
+    if let Some(v) = &fields.description {
+        updates.push(("comments", Box::new(v.clone())));
+        updates.push(("e_description", Box::new(v.clone())));
+    }
+    let mut changed = 0usize;
+    if !updates.is_empty() {
+        let sets = updates.iter().enumerate()
+            .map(|(i, (col, _))| format!("{col}=?{}", i + 1)).collect::<Vec<_>>().join(",");
+        let mut params: Vec<&dyn rusqlite::ToSql> = updates.iter().map(|(_, v)| v.as_ref()).collect();
+        let file = file_id;
+        params.push(&file);
+        changed = conn.execute(
+            &format!("UPDATE afiles SET {sets} WHERE id=?{}", updates.len() + 1),
+            rusqlite::params_from_iter(params),
+        ).map_err(|e| format!("update xmp metadata: {e}"))?;
+    }
+    for tag in &fields.tags {
+        TagStore::attach(db_path, file_id, tag)?;
+    }
+    Ok(changed)
 }
 
 /// Tag writeback persistence (R4 tags) aligned with Lap schema v24/v28:
