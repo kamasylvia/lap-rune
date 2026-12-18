@@ -3533,6 +3533,157 @@ pub fn collection_file_ids(db_path: &std::path::Path, collection_id: i64) -> Res
     Ok(ids)
 }
 
+fn date_string_from_unix(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+pub fn taken_dates(db_path: &std::path::Path) -> Result<Vec<(String, u64)>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn.prepare("SELECT taken_date FROM afiles WHERE taken_date IS NOT NULL ORDER BY taken_date").map_err(|e| e.to_string())?;
+    let secs = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let mut counts: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for s in secs { *counts.entry(date_string_from_unix(s)).or_default() += 1; }
+    Ok(counts.into_iter().collect())
+}
+
+fn grouped_text_counts(conn: &rusqlite::Connection, table: &str, expr: &str) -> Result<Vec<(String, u64)>, String> {
+    let cols = table_columns(conn, table);
+    let needed_ok = !expr.is_empty();
+    if !needed_ok { return Ok(Vec::new()); }
+    let sql = format!("SELECT {expr} AS v, COUNT(*) FROM afiles WHERE {expr} IS NOT NULL AND {expr} != '' GROUP BY v ORDER BY COUNT(*) DESC LIMIT 50");
+    // Verify every referenced column exists.
+    for col in ["e_make", "e_model", "e_lens_make", "e_lens_model", "geo_name", "geo_admin1", "geo_cc"] {
+        if expr.contains(col) && !cols.iter().any(|c| c == col) { return Ok(Vec::new()); }
+    }
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn camera_info(db_path: &std::path::Path) -> Result<Vec<(String, u64)>, String> {
+    let conn = read_only_conn(db_path)?;
+    grouped_text_counts(&conn, "afiles", "COALESCE(NULLIF(e_make,''),'') || ' ' || COALESCE(NULLIF(e_model,''),'')")
+}
+
+pub fn lens_info(db_path: &std::path::Path) -> Result<Vec<(String, u64)>, String> {
+    let conn = read_only_conn(db_path)?;
+    grouped_text_counts(&conn, "afiles", "COALESCE(NULLIF(e_lens_make,''),'') || ' ' || COALESCE(NULLIF(e_lens_model,''),'')")
+}
+
+pub fn location_info(db_path: &std::path::Path) -> Result<Vec<(String, u64)>, String> {
+    let conn = read_only_conn(db_path)?;
+    grouped_text_counts(&conn, "afiles", "COALESCE(NULLIF(geo_name,''), geo_admin1 || ', ' || geo_cc)")
+}
+
+pub fn fold_favorite(db_path: &std::path::Path, folder_id: i64) -> Result<bool, String> {
+    let conn = read_only_conn(db_path)?;
+    conn.query_row("SELECT COALESCE(is_favorite,0) != 0 FROM afolders WHERE id=?1", [folder_id], |r| r.get(0))
+        .map_err(|e| format!("folder favorite: {e}"))
+}
+
+pub fn favorite_folders(db_path: &std::path::Path) -> Result<Vec<(i64, String, String)>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn.prepare("SELECT id, name, path FROM afolders WHERE COALESCE(is_favorite,0) != 0 ORDER BY id").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn set_fold_favorite(db_path: &std::path::Path, folder_id: i64, fav: bool) -> Result<bool, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    let changed = conn.execute("UPDATE afolders SET is_favorite=?1 WHERE id=?2", rusqlite::params![fav as i64, folder_id]).map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+pub fn fold_search_excluded(db_path: &std::path::Path, folder_id: i64) -> Result<bool, String> {
+    let conn = read_only_conn(db_path)?;
+    conn.query_row("SELECT COALESCE(is_excluded_from_search,0) != 0 FROM afolders WHERE id=?1", [folder_id], |r| r.get(0))
+        .map_err(|e| format!("folder search excluded: {e}"))
+}
+
+pub fn set_fold_search_excluded(db_path: &std::path::Path, folder_id: i64, excluded: bool) -> Result<bool, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    let changed = conn.execute("UPDATE afolders SET is_excluded_from_search=?1 WHERE id=?2", rusqlite::params![excluded as i64, folder_id]).map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+pub fn set_file_favorite(db_path: &std::path::Path, file_id: i64, fav: bool) -> Result<bool, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    let changed = conn.execute("UPDATE afiles SET is_favorite=?1 WHERE id=?2", rusqlite::params![fav as i64, file_id]).map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+pub fn set_file_culling_flag(db_path: &std::path::Path, file_id: i64, flag: Option<i64>) -> Result<bool, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    let changed = conn.execute("UPDATE afiles SET culling_flag=?1 WHERE id=?2", rusqlite::params![flag, file_id]).map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+pub fn set_file_rotate(db_path: &std::path::Path, file_id: i64, rotate: i64) -> Result<bool, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    let changed = conn.execute("UPDATE afiles SET rotate=?1 WHERE id=?2", rusqlite::params![rotate, file_id]).map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+pub fn file_collections(db_path: &std::path::Path, file_id: i64) -> Result<Vec<(i64, String)>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn.prepare("SELECT c.id, c.name FROM acollections c JOIN acollections_files cf ON cf.collection_id=c.id WHERE cf.file_id=?1 ORDER BY c.id").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([file_id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn collection_counts(db_path: &std::path::Path) -> Result<Vec<(i64, String, u64)>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn.prepare("SELECT c.id, c.name, COUNT(cf.file_id) FROM acollections c LEFT JOIN acollections_files cf ON cf.collection_id=c.id GROUP BY c.id ORDER BY c.id").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?.max(0) as u64))).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn file_has_tags(db_path: &std::path::Path, file_id: i64) -> Result<u64, String> {
+    let conn = read_only_conn(db_path)?;
+    conn.query_row("SELECT COUNT(*) FROM afile_tags WHERE file_id=?1", [file_id], |r| r.get::<_, i64>(0))
+        .map(|n| n.max(0) as u64).map_err(|e| e.to_string())
+}
+
+pub fn tag_selection_counts(db_path: &std::path::Path, file_ids: &[i64]) -> Result<Vec<(i64, String, u64)>, String> {
+    if file_ids.is_empty() { return Ok(Vec::new()); }
+    let conn = read_only_conn(db_path)?;
+    let placeholders = std::iter::repeat_n("?", file_ids.len()).collect::<Vec<_>>().join(",");
+    let sql = format!("SELECT t.id, t.name, COUNT(*) FROM afile_tags ft JOIN atags t ON t.id=ft.tag_id WHERE ft.file_id IN ({placeholders}) GROUP BY t.id ORDER BY COUNT(*) DESC, t.id");
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(file_ids.iter()), |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?.max(0) as u64))).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn storage_file_info(db_path: &std::path::Path) -> Result<(u64, String, i64), String> {
+    let bytes = std::fs::metadata(db_path).map_err(|e| format!("stat db: {e}"))?.len();
+    let health = database_health(db_path)?;
+    Ok((bytes, health.quick_check, health.user_version))
+}
+
+pub fn collection_selection_counts(db_path: &std::path::Path, file_ids: &[i64]) -> Result<Vec<(i64, u64)>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt_colls = conn.prepare("SELECT id FROM acollections ORDER BY id").map_err(|e| e.to_string())?;
+    let ids: Vec<i64> = stmt_colls.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    if file_ids.is_empty() {
+        return Ok(ids.into_iter().map(|id| (id, 0)).collect());
+    }
+    let placeholders = std::iter::repeat_n("?", file_ids.len()).collect::<Vec<_>>().join(",");
+    let sql = format!("SELECT COUNT(*) FROM acollections_files WHERE collection_id=?1 AND file_id IN ({placeholders})");
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for id in ids {
+        let mut params: Vec<i64> = Vec::with_capacity(file_ids.len() + 1);
+        params.push(id);
+        params.extend_from_slice(file_ids);
+        let n: i64 = stmt.query_row(rusqlite::params_from_iter(params.iter()), |r| r.get(0)).map_err(|e| e.to_string())?;
+        out.push((id, n.max(0) as u64));
+    }
+    Ok(out)
+}
+
 /// Sidebar snapshot for switching the active library at runtime:
 /// album lines and supplemental filter lists rebuilt from a newly selected DB.
 pub fn sqlite_sidebar_snapshot(db_path: &std::path::Path) -> (String, Vec<Option<Vec<i64>>>) {

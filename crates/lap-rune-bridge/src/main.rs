@@ -113,6 +113,7 @@ struct Cli {
     query_group_ids: Option<String>,
     album_admin: Option<String>,
     collection_admin: Option<String>,
+    db_helper: Option<String>,
     thumb_maint: Option<String>,
     import_files: Vec<PathBuf>,
     import_dest: Option<PathBuf>,
@@ -253,6 +254,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut query_group_ids: Option<String> = None;
     let mut album_admin: Option<String> = None;
     let mut collection_admin: Option<String> = None;
+    let mut db_helper: Option<String> = None;
     let mut thumb_maint: Option<String> = None;
     let mut import_files: Vec<PathBuf> = Vec::new();
     let mut import_dest: Option<PathBuf> = None;
@@ -901,6 +903,9 @@ fn parse_args() -> Result<Cli, String> {
             "--collection-admin" => {
                 if let Some(value) = args.get(i + 1) { collection_admin = Some(value.clone()); i += 1; }
             }
+            "--db-helper" => {
+                if let Some(value) = args.get(i + 1) { db_helper = Some(value.clone()); i += 1; }
+            }
             "--index-album" => {
                 if let Some(value) = args.get(i + 1) {
                     index_album = value.parse().ok();
@@ -1086,6 +1091,7 @@ fn parse_args() -> Result<Cli, String> {
         query_group_ids,
         album_admin,
         collection_admin,
+        db_helper,
         thumb_maint,
         import_files,
         import_dest,
@@ -5305,6 +5311,81 @@ fn main() {
     } else {
         "ThumbMaint: not requested".to_string()
     };
+    let db_helper_line = if let Some(spec) = &cli.db_helper {
+        let parts: Vec<&str> = spec.split(':').collect();
+        let parse_ids = |s: &str| s.split(',').filter_map(|v| v.trim().parse::<i64>().ok()).collect::<Vec<i64>>();
+        match parts.as_slice() {
+            ["taken-dates"] => match lap_core::taken_dates(&cli.db_path) {
+                Ok(rows) => format!("DbHelper: taken-dates distinct={} first={:?}", rows.len(), rows.iter().take(5).collect::<Vec<_>>()),
+                Err(e) => format!("DbHelper unavailable: {e}"),
+            },
+            ["camera"] => match lap_core::camera_info(&cli.db_path) {
+                Ok(rows) => format!("DbHelper: camera distinct={} top={:?}", rows.len(), rows.iter().take(3).collect::<Vec<_>>()),
+                Err(e) => format!("DbHelper unavailable: {e}"),
+            },
+            ["lens"] => match lap_core::lens_info(&cli.db_path) {
+                Ok(rows) => format!("DbHelper: lens distinct={} top={:?}", rows.len(), rows.iter().take(3).collect::<Vec<_>>()),
+                Err(e) => format!("DbHelper unavailable: {e}"),
+            },
+            ["location"] => match lap_core::location_info(&cli.db_path) {
+                Ok(rows) => format!("DbHelper: location distinct={} top={:?}", rows.len(), rows.iter().take(3).collect::<Vec<_>>()),
+                Err(e) => format!("DbHelper unavailable: {e}"),
+            },
+            ["storage-info"] => match lap_core::storage_file_info(&cli.db_path) {
+                Ok((bytes, quick, ver)) => format!("DbHelper: storage bytes={bytes} quick_check={quick} user_version={ver}"),
+                Err(e) => format!("DbHelper unavailable: {e}"),
+            },
+            ["favorite-folders"] => match lap_core::favorite_folders(&cli.db_path) {
+                Ok(rows) => format!("DbHelper: favorite-folders count={} rows={:?}", rows.len(), rows.iter().take(3).collect::<Vec<_>>()),
+                Err(e) => format!("DbHelper unavailable: {e}"),
+            },
+            ["collection-counts"] => match lap_core::collection_counts(&cli.db_path) {
+                Ok(rows) => format!("DbHelper: collection-counts rows={rows:?}"),
+                Err(e) => format!("DbHelper unavailable: {e}"),
+            },
+            ["collection-selection-counts", ids] => match lap_core::collection_selection_counts(&cli.db_path, &parse_ids(ids)) {
+                Ok(rows) => format!("DbHelper: collection-selection-counts rows={rows:?}"),
+                Err(e) => format!("DbHelper unavailable: {e}"),
+            },
+            ["tag-selection-counts", ids] => match lap_core::tag_selection_counts(&cli.db_path, &parse_ids(ids)) {
+                Ok(rows) => format!("DbHelper: tag-selection-counts rows={rows:?}"),
+                Err(e) => format!("DbHelper unavailable: {e}"),
+            },
+            ["file-collections", id] => id.parse::<i64>().map_err(|_| "bad id".to_string()).and_then(|v| lap_core::file_collections(&cli.db_path, v))
+                .map_or_else(|e| format!("DbHelper unavailable: {e}"), |rows| format!("DbHelper: file-collections file={id} rows={rows:?}")),
+            ["collection-sum", id] => id.parse::<i64>().map_err(|_| "bad id".to_string()).and_then(|v| lap_core::collection_stats(&cli.db_path, v))
+                .map_or_else(|e| format!("DbHelper unavailable: {e}"), |(n, bytes)| format!("DbHelper: collection-sum id={id} files={n} bytes={bytes}")),
+            ["file-has-tags", id] => id.parse::<i64>().map_err(|_| "bad id".to_string()).and_then(|v| lap_core::file_has_tags(&cli.db_path, v))
+                .map_or_else(|e| format!("DbHelper unavailable: {e}"), |n| format!("DbHelper: file-has-tags file={id} count={n}")),
+            ["folder-favorite", id] => id.parse::<i64>().map_err(|_| "bad id".to_string()).and_then(|v| lap_core::fold_favorite(&cli.db_path, v))
+                .map_or_else(|e| format!("DbHelper unavailable: {e}"), |v| format!("DbHelper: folder-favorite id={id} value={v}")),
+            ["set-folder-favorite", id, val] => match (id.parse::<i64>(), val.parse::<i64>()) {
+                (Ok(fid), Ok(v)) => lap_core::set_fold_favorite(&cli.db_path, fid, v != 0).map_or_else(|e| format!("DbHelper unavailable: {e}"), |c| format!("DbHelper: set-folder-favorite id={fid} value={} changed={c}", v != 0)),
+                _ => "DbHelper unavailable: bad args".to_string(),
+            },
+            ["folder-excluded", id] => id.parse::<i64>().map_err(|_| "bad id".to_string()).and_then(|v| lap_core::fold_search_excluded(&cli.db_path, v))
+                .map_or_else(|e| format!("DbHelper unavailable: {e}"), |v| format!("DbHelper: folder-excluded id={id} value={v}")),
+            ["set-folder-excluded", id, val] => match (id.parse::<i64>(), val.parse::<i64>()) {
+                (Ok(fid), Ok(v)) => lap_core::set_fold_search_excluded(&cli.db_path, fid, v != 0).map_or_else(|e| format!("DbHelper unavailable: {e}"), |c| format!("DbHelper: set-folder-excluded id={fid} value={} changed={c}", v != 0)),
+                _ => "DbHelper unavailable: bad args".to_string(),
+            },
+            ["set-file-favorite", id, val] => match (id.parse::<i64>(), val.parse::<i64>()) {
+                (Ok(fid), Ok(v)) => lap_core::set_file_favorite(&cli.db_path, fid, v != 0).map_or_else(|e| format!("DbHelper unavailable: {e}"), |c| format!("DbHelper: set-file-favorite id={fid} value={} changed={c}", v != 0)),
+                _ => "DbHelper unavailable: bad args".to_string(),
+            },
+            ["set-file-culling", id, val] => match (id.parse::<i64>(), if *val == "none" { Ok(None) } else { val.parse::<i64>().map(Some) }) {
+                (Ok(fid), Ok(v)) => lap_core::set_file_culling_flag(&cli.db_path, fid, v).map_or_else(|e| format!("DbHelper unavailable: {e}"), |c| format!("DbHelper: set-file-culling id={fid} value={v:?} changed={c}")),
+                _ => "DbHelper unavailable: bad args".to_string(),
+            },
+            ["set-file-rotate", id, val] => match (id.parse::<i64>(), val.parse::<i64>()) {
+                (Ok(fid), Ok(v)) => lap_core::set_file_rotate(&cli.db_path, fid, v).map_or_else(|e| format!("DbHelper unavailable: {e}"), |c| format!("DbHelper: set-file-rotate id={fid} rotate={v} changed={c}")),
+                _ => "DbHelper unavailable: bad args".to_string(),
+            },
+            _ => "DbHelper unavailable: expected taken-dates|camera|lens|location|storage-info|favorite-folders|collection-counts|file-collections:<id>|collection-sum:<id>|collection-selection-counts:<ids>|tag-selection-counts:<ids>|file-has-tags:<id>|folder-favorite:<id>|set-folder-favorite:<id>:<val>|folder-excluded:<id>|set-folder-excluded:<id>:<val>|set-file-favorite:<id>:<val>|set-file-culling:<id>:<val|none>|set-file-rotate:<id>:<deg>".to_string(),
+        }
+    } else {
+        "DbHelper: not requested".to_string()
+    };
     let collection_admin_line = if let Some(spec) = &cli.collection_admin {
         let parts: Vec<&str> = spec.splitn(3, ':').collect();
         match parts.as_slice() {
@@ -5678,7 +5759,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{video_prepare_line}\n{video_extra_line}\n{diagnostics_line}\n{access_line}\n{native_line}\n{thumb_maint_line}\n{collection_admin_line}\n{query_ext_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{video_prepare_line}\n{video_extra_line}\n{diagnostics_line}\n{access_line}\n{native_line}\n{thumb_maint_line}\n{db_helper_line}\n{collection_admin_line}\n{query_ext_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
