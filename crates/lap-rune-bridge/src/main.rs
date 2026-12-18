@@ -1353,7 +1353,7 @@ struct AppState {
     dialog: Cell<u8>,
     dialog_result: RefCell<String>,
     dialog_permanent_armed: Cell<bool>,
-    db_path: Rc<PathBuf>,
+    db_path: Rc<RefCell<PathBuf>>,
     op_path: Rc<PathBuf>,
     import_dest: Rc<PathBuf>,
     import_move: Cell<bool>,
@@ -1397,8 +1397,9 @@ struct AppState {
     thumb_paths: Rc<Vec<Option<PathBuf>>>,
     thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
     image_cache: Rc<ImageCache>,
-    sidebar: Rc<str>,
-    sidebar_filter_ids: Rc<Vec<Option<Vec<i64>>>>,
+    sidebar: Rc<RefCell<String>>,
+    sidebar_filter_ids: Rc<RefCell<Vec<Option<Vec<i64>>>>>,
+    library_path: RefCell<Option<String>>,
     records: Rc<RefCell<Vec<FileRecord>>>,
     all_records: Rc<RefCell<Vec<FileRecord>>>,
     search_edit: TextEdit,
@@ -1520,11 +1521,13 @@ fn apply_filters(s: &AppState) {
     let nav = s.selected_nav.get();
     let album = s
         .sidebar
+        .borrow()
         .lines()
         .nth(nav)
         .and_then(album_id_from_sidebar_line);
     let query = s.search_edit.text.to_lowercase();
-    let selected_ids = s.sidebar_filter_ids.get(nav).and_then(|ids| ids.as_ref());
+    let selected_ids_ref = s.sidebar_filter_ids.borrow();
+    let selected_ids = selected_ids_ref.get(nav).and_then(|ids| ids.as_ref());
     let visible: Vec<FileRecord> = records
         .iter()
         .filter(|record| match selected_ids {
@@ -1583,7 +1586,7 @@ fn run_metadata_dialog(state: &mut AppState) {
         description: Some(state.meta_description_edit.text.clone()),
     };
     match lap_core::update_metadata_batch(
-        state.db_path.as_ref(),
+        state.db_path.borrow().as_path(),
         &[(file_id, state.op_path.as_ref().clone())],
         &patch,
     ) {
@@ -1616,7 +1619,7 @@ fn run_delete_dialog(state: &mut AppState, permanent: bool) {
     let trash_dir = state.trash_dir.as_ref().clone();
     let path = state.op_path.as_ref().clone();
     let result = lap_core::delete_group(
-        state.db_path.as_ref(),
+        state.db_path.borrow().as_path(),
         &[(file_id, path.clone())],
         &[],
         decision,
@@ -1659,7 +1662,7 @@ fn run_rename_dialog(state: &mut AppState) {
     let target = state.rename_target_edit.text.clone();
     let items = [(file_id, state.op_path.as_ref().clone(), target.clone())];
     *state.dialog_result.borrow_mut() = match lap_core::apply_batch_rename(
-        state.db_path.as_ref(),
+        state.db_path.borrow().as_path(),
         &items,
         policy,
     ) {
@@ -1686,9 +1689,9 @@ fn run_tag_dialog(state: &mut AppState) {
     let tag = state.tag_name.as_ref().clone();
     let attach = state.tag_mode.get() == 0;
     let result = if attach {
-        lap_core::TagStore::attach(state.db_path.as_ref(), file_id, &tag)
+        lap_core::TagStore::attach(state.db_path.borrow().as_path(), file_id, &tag)
     } else {
-        lap_core::TagStore::detach(state.db_path.as_ref(), file_id, &tag)
+        lap_core::TagStore::detach(state.db_path.borrow().as_path(), file_id, &tag)
     };
     *state.dialog_result.borrow_mut() = match result {
         Ok(changed) => format!(
@@ -1709,14 +1712,14 @@ fn run_move_dialog(state: &mut AppState) {
     let folder_id = state.move_folder_id.get();
     let dest_dir = state.move_folder_path.as_ref().clone();
     match lap_core::move_file_to_folder(
-        state.db_path.as_ref(),
+        state.db_path.borrow().as_path(),
         file_id,
         state.op_path.as_ref(),
         folder_id,
         &dest_dir,
     ) {
         Ok(dest) => {
-            let album = lap_core::folder_album_id(state.db_path.as_ref(), folder_id).ok();
+            let album = lap_core::folder_album_id(state.db_path.borrow().as_path(), folder_id).ok();
             let mut all = state.all_records.borrow_mut();
             if let Some(record) = all.iter_mut().find(|record| record.id == file_id) {
                 record.folder_id = folder_id;
@@ -1744,8 +1747,9 @@ fn save_ui_state(state: &AppState) -> bool {
     };
     let db_json = state.db_storage_dir.borrow().as_ref().map(|v| json_quoted(v)).unwrap_or_else(|| "null".to_string());
     let cache_json = state.thumbnail_cache_dir.borrow().as_ref().map(|v| json_quoted(v)).unwrap_or_else(|| "null".to_string());
+    let library_json = state.library_path.borrow().as_ref().map(|v| json_quoted(v)).unwrap_or_else(|| "null".to_string());
     let body = format!(
-        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\",\"view\":\"{}\",\"sidebar\":{},\"filter\":{},\"sort\":{},\"selected\":{},\"zoom\":{:.2},\"rotate\":{},\"compare\":{},\"db_storage_dir\":{},\"thumbnail_cache_dir\":{}}}\n",
+        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\",\"view\":\"{}\",\"sidebar\":{},\"filter\":{},\"sort\":{},\"selected\":{},\"zoom\":{:.2},\"rotate\":{},\"compare\":{},\"db_storage_dir\":{},\"thumbnail_cache_dir\":{},\"library_path\":{}}}\n",
         state.xmp_auto_writeback.get(),
         if state.list_view.get() { "list" } else { "grid" },
         state.selected_nav.get(),
@@ -1756,7 +1760,8 @@ fn save_ui_state(state: &AppState) -> bool {
         state.viewer_rotate.get(),
         state.compare_mode.get(),
         db_json,
-        cache_json
+        cache_json,
+        library_json
     );
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -1782,7 +1787,7 @@ fn quick_new_dialog(s: &AppState) -> El {
         _ => "Thumbnail maintenance",
     };
     let detail = match active {
-        8 => format!("album={} root={} db={}", s.relink_album.get(), s.relink_root, s.db_path.display()),
+        8 => format!("album={} root={} db={}", s.relink_album.get(), s.relink_root, s.db_path.borrow().display()),
         9 => format!("index={} entries=[{}]", s.library_index.get(), s.library_entries.borrow().iter().map(|e| format!("{}:{}:{}", e.id, e.name, e.path)).collect::<Vec<_>>().join(", ")),
         10 => format!("dir={} status={}", s.model_dir.display(), s.model_status.borrow()),
         _ => format!("root={} status={}", s.cache_root.as_ref().as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()), s.thumb_status.borrow()),
@@ -1792,12 +1797,12 @@ fn quick_new_dialog(s: &AppState) -> El {
         .child(rune::el().key("new-dialog-detail").role("dialog-detail").child(text(detail)));
     if active == 8 {
         d = d.child(rune::el().key("relink-preview").role("dialog-action").on_press(|state: &mut AppState| {
-            *state.dialog_result.borrow_mut() = match lap_core::preview_album_relink(&state.db_path, state.relink_album.get(), Path::new(&*state.relink_root)) {
+            *state.dialog_result.borrow_mut() = match lap_core::preview_album_relink(state.db_path.borrow().as_path(), state.relink_album.get(), Path::new(&*state.relink_root)) {
                 Ok(p) => format!("relink preview id={} old={} new={} folders={} root_exists={}", p.album_id, p.old_path, p.new_path, p.folder_count, p.root_exists),
                 Err(e) => format!("relink preview error: {e}"),
             };
         }).child(text("Preview"))).child(rune::el().key("relink-confirm").role("dialog-action").on_press(|state: &mut AppState| {
-            *state.dialog_result.borrow_mut() = match lap_core::relink_album(&state.db_path, state.relink_album.get(), Path::new(&*state.relink_root)) {
+            *state.dialog_result.borrow_mut() = match lap_core::relink_album(state.db_path.borrow().as_path(), state.relink_album.get(), Path::new(&*state.relink_root)) {
                 Ok(n) => format!("relink ok id={} updated_folders={n}", state.relink_album.get()),
                 Err(e) => format!("relink error: {e}"),
             };
@@ -1806,12 +1811,41 @@ fn quick_new_dialog(s: &AppState) -> El {
     } else if active == 9 {
         d = d.child(rune::el().key("library-switch").role("dialog-action").on_press(|state: &mut AppState| {
             let entries = state.library_entries.borrow().clone();
-            if entries.is_empty() { *state.dialog_result.borrow_mut() = "library switch: no libraries".to_string(); }
-            else {
+            if entries.is_empty() {
+                *state.dialog_result.borrow_mut() = "library switch: no libraries".to_string();
+            } else {
                 let idx = state.library_index.get() % entries.len();
-                let e = &entries[idx];
-                *state.dialog_result.borrow_mut() = format!("library selected id={} name={} path={}", e.id, e.name, e.path);
-                state.library_index.set((idx + 1) % entries.len());
+                let e = entries[idx].clone();
+                let root = PathBuf::from(&e.path);
+                let db = if root.is_file() { root } else { root.join("library.db") };
+                if !db.is_file() {
+                    *state.dialog_result.borrow_mut() = format!("library switch error: no library.db at {}", db.display());
+                } else {
+                    let query = FilesQuery { offset: 0, limit: 10_000, name_contains: None };
+                    match SqliteFileQuery::new(&db).query_files(&query) {
+                        Ok(records) => {
+                            let snapshot = lap_core::sqlite_sidebar_snapshot(&db);
+                            let count = records.len();
+                            *state.db_path.borrow_mut() = db.clone();
+                            *state.sidebar.borrow_mut() = snapshot.0;
+                            *state.sidebar_filter_ids.borrow_mut() = snapshot.1;
+                            *state.all_records.borrow_mut() = records.clone();
+                            *state.records.borrow_mut() = records;
+                            state.selected_nav.set(0);
+                            state.selected_file.set(0);
+                            *state.library_path.borrow_mut() = Some(db.to_string_lossy().into_owned());
+                            *state.dialog_result.borrow_mut() = format!(
+                                "library switched id={} name={} path={} db={} files={count}",
+                                e.id, e.name, e.path, db.display()
+                            );
+                            state.library_index.set((idx + 1) % entries.len());
+                            let _ = save_ui_state(state);
+                        }
+                        Err(error) => {
+                            *state.dialog_result.borrow_mut() = format!("library switch error: {error}");
+                        }
+                    }
+                }
             }
         }).child(text("Switch library")));
     } else if active == 10 {
@@ -1840,7 +1874,7 @@ fn quick_new_dialog(s: &AppState) -> El {
             *state.dialog_result.borrow_mut() = state.thumb_status.borrow().clone();
         }).child(text("Cache size"))).child(rune::el().key("thumbs-clean").role("dialog-action").on_press(|state: &mut AppState| {
             *state.dialog_result.borrow_mut() = match state.cache_root.as_ref().as_ref() {
-                Some(root) => match lap_core::clean_unused_thumbnail_cache(&state.db_path, root, "default") {
+                Some(root) => match lap_core::clean_unused_thumbnail_cache(state.db_path.borrow().as_path(), root, "default") {
                     Ok(o) => format!("thumbs clean removed_files={} removed_bytes={} orphan_rows={} kept={}", o.removed_cache_files, o.removed_cache_bytes, o.removed_orphan_rows, o.kept_files),
                     Err(e) => format!("thumbs clean error: {e}"),
                 },
@@ -1858,7 +1892,8 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let selected_nav = s.selected_nav.get();
     let visible_count = s.records.borrow().len();
     let mut sidebar = col().px(12.0).py(24.0).gap(8.0).w(220.0).role("sidebar");
-    for (index, line) in s.sidebar.lines().enumerate() {
+    let sidebar_text = s.sidebar.borrow().clone();
+    for (index, line) in sidebar_text.lines().enumerate() {
         let row = rune::el()
             .key(format!("nav-{index}"))
             .role("nav-row")
@@ -2433,36 +2468,12 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     s.move_folder_path.display()
                 ),
             ),
-            8 => (
-                "Album relink".to_string(),
-                format!(
-                    "album={} new_root={} db={} (preview → confirm updates albums/afolders paths)",
-                    s.relink_album.get(), s.relink_root, s.db_path.display()
-                ),
-            ),
-            9 => (
-                "Libraries".to_string(),
-                format!(
-                    "index={} entries=[{}] file={}",
-                    s.library_index.get(),
-                    s.library_entries.borrow().iter().map(|e| format!("{}:{}:{}", e.id, e.name, e.path)).collect::<Vec<_>>().join(", "),
-                    s.library_file.as_ref().as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string())
-                ),
-            ),
-            10 => (
-                "AI models".to_string(),
-                format!("dir={} status={} (headless: real URL via LAP_RUNE_AI_DOWNLOAD_URL or --ai-download/--ai-manifest)", s.model_dir.display(), s.model_status.borrow()),
-            ),
-            11 => (
-                "Thumbnail maintenance".to_string(),
-                format!("cache_root={} status={} (size/clean actions; migration config via --config-op set-cache)", s.cache_root.as_ref().as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()), s.thumb_status.borrow()),
-            ),
             4 => (
                 "Settings".to_string(),
                 format!(
                     "theme=Official Lap default xmp_auto_writeback={} db={} cache_root={} updater=disabled_until_configured",
                     s.xmp_auto_writeback.get(),
-                    s.db_path.display(),
+                    s.db_path.borrow().display(),
                     s.cache_root
                         .as_ref()
                         .as_ref()
@@ -2613,98 +2624,6 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .on_press(|state: &mut AppState| run_move_dialog(state))
                     .child(text("Move file")),
             );
-        } else if active_dialog == 8 {
-            dialog = dialog
-                .child(
-                    rune::el().key("relink-preview").role("dialog-action")
-                        .on_press(|state: &mut AppState| {
-                            *state.dialog_result.borrow_mut() = match lap_core::preview_album_relink(&state.db_path, state.relink_album.get(), Path::new(&*state.relink_root)) {
-                                Ok(p) => format!("relink preview id={} old={} new={} folders={} root_exists={}", p.album_id, p.old_path, p.new_path, p.folder_count, p.root_exists),
-                                Err(e) => format!("relink preview error: {e}"),
-                            };
-                        })
-                        .child(text("Preview")),
-                )
-                .child(
-                    rune::el().key("relink-confirm").role("dialog-action")
-                        .on_press(|state: &mut AppState| {
-                            *state.dialog_result.borrow_mut() = match lap_core::relink_album(&state.db_path, state.relink_album.get(), Path::new(&*state.relink_root)) {
-                                Ok(n) => format!("relink ok id={} updated_folders={n}", state.relink_album.get()),
-                                Err(e) => format!("relink error: {e}"),
-                            };
-                            state.dialog.set(0);
-                        })
-                        .child(text("Relink")),
-                );
-        } else if active_dialog == 9 {
-            dialog = dialog.child(
-                rune::el().key("library-switch").role("dialog-action")
-                    .on_press(|state: &mut AppState| {
-                        let entries = state.library_entries.borrow().clone();
-                        if entries.is_empty() {
-                            *state.dialog_result.borrow_mut() = "library switch: no libraries".to_string();
-                        } else {
-                            let idx = state.library_index.get() % entries.len();
-                            let e = &entries[idx];
-                            *state.dialog_result.borrow_mut() = format!("library selected id={} name={} path={}", e.id, e.name, e.path);
-                            state.library_index.set((idx + 1) % entries.len());
-                        }
-                    })
-                    .child(text("Switch library")),
-            );
-        } else if active_dialog == 10 {
-            dialog = dialog
-                .child(
-                    rune::el().key("model-status").role("dialog-action")
-                        .on_press(|state: &mut AppState| {
-                            let status = lap_core::ai_model_status(&state.model_dir);
-                            let present = status.iter().filter(|(_, size)| size.is_some()).count();
-                            *state.model_status.borrow_mut() = format!("present={} missing={}", present, status.len().saturating_sub(present));
-                            *state.dialog_result.borrow_mut() = state.model_status.borrow().clone();
-                        })
-                        .child(text("Refresh status")),
-                )
-                .child(
-                    rune::el().key("model-download").role("dialog-action")
-                        .on_press(|state: &mut AppState| {
-                            match std::env::var("LAP_RUNE_AI_DOWNLOAD_URL").ok().and_then(|v| v.split_once(':').map(|(n, u)| (n.to_string(), u.to_string()))) {
-                                Some((name, url)) => {
-                                    *state.dialog_result.borrow_mut() = match lap_core::ai_download_model_url(&url, &state.model_dir, &name, None, |_| false) {
-                                        Ok(bytes) => format!("model download ok name={name} bytes={bytes}"),
-                                        Err(e) => format!("model download error: {e}"),
-                                    };
-                                }
-                                None => *state.dialog_result.borrow_mut() = "model download disabled in headless: set LAP_RUNE_AI_DOWNLOAD_URL <name>:<url> or use --ai-download/--ai-manifest".to_string(),
-                            }
-                        })
-                        .child(text("Download model")),
-                );
-        } else if active_dialog == 11 {
-            dialog = dialog
-                .child(
-                    rune::el().key("thumbs-size").role("dialog-action")
-                        .on_press(|state: &mut AppState| {
-                            *state.thumb_status.borrow_mut() = match state.cache_root.as_ref().as_ref() {
-                                Some(root) => { let s = lap_core::thumbnail_cache_stats(root, "default"); format!("files={} bytes={}", s.files, s.bytes) }
-                                None => "no --cache-root".to_string(),
-                            };
-                            *state.dialog_result.borrow_mut() = state.thumb_status.borrow().clone();
-                        })
-                        .child(text("Cache size")),
-                )
-                .child(
-                    rune::el().key("thumbs-clean").role("dialog-action")
-                        .on_press(|state: &mut AppState| {
-                            *state.dialog_result.borrow_mut() = match state.cache_root.as_ref().as_ref() {
-                                Some(root) => match lap_core::clean_unused_thumbnail_cache(&state.db_path, root, "default") {
-                                    Ok(o) => format!("thumbs clean removed_files={} removed_bytes={} orphan_rows={} kept={}", o.removed_cache_files, o.removed_cache_bytes, o.removed_orphan_rows, o.kept_files),
-                                    Err(e) => format!("thumbs clean error: {e}"),
-                                },
-                                None => "thumbs clean skipped: no --cache-root".to_string(),
-                            };
-                        })
-                        .child(text("Clean unused")),
-                );
         } else if active_dialog == 4 {
             let thumb_sizes = [128u16, 200, 320];
             dialog = dialog
@@ -3074,7 +2993,7 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
 }
 
 fn main() {
-    let cli = match parse_args() {
+    let mut cli = match parse_args() {
         Ok(cli) => cli,
         Err(error) => {
             eprintln!("lap-rune-bridge: {error}");
@@ -3082,6 +3001,13 @@ fn main() {
         }
     };
 
+    if let Some(settings_path) = std::env::var_os("LAP_RUNE_SETTINGS_FILE").map(PathBuf::from)
+        && let Ok(body) = std::fs::read_to_string(&settings_path)
+        && let Some(saved) = config_get(&body, "library_path")
+        && Path::new(&saved).is_file()
+    {
+        cli.db_path = PathBuf::from(saved);
+    }
     if let Some(op) = &cli.config_op {
         let settings_path = std::env::var_os("LAP_RUNE_SETTINGS_FILE").map(PathBuf::from);
         match handle_config_op(op, settings_path.as_ref(), cli.cache_root.as_ref()) {
@@ -3879,8 +3805,8 @@ fn main() {
         sidebar_builder.push_str(label);
         sidebar_filter_ids.push(Some(ids.clone()));
     }
-    let sidebar_lines: Rc<str> = Rc::from(sidebar_builder);
-    let state_sidebar_filter_ids: Rc<Vec<Option<Vec<i64>>>> = Rc::new(sidebar_filter_ids);
+    let sidebar_lines: Rc<RefCell<String>> = Rc::new(RefCell::new(sidebar_builder));
+    let state_sidebar_filter_ids: Rc<RefCell<Vec<Option<Vec<i64>>>>> = Rc::new(RefCell::new(sidebar_filter_ids));
     let media_line = match FormatSniffer.probe_media(&cli.thumb_path) {
         Ok(probe) => format!(
             "Media: {} {} {}B {}",
@@ -5613,7 +5539,7 @@ fn main() {
             dialog: Cell::new(0),
             dialog_result: RefCell::new(String::new()),
             dialog_permanent_armed: Cell::new(false),
-            db_path: Rc::new(cli.db_path.clone()),
+            db_path: Rc::new(RefCell::new(cli.db_path.clone())),
             op_path: Rc::new(cli.thumb_path.clone()),
             import_dest: Rc::new(
                 cli.import_dest
@@ -5678,6 +5604,7 @@ fn main() {
             image_cache: image_cache.clone(),
             sidebar: sidebar_lines_init.clone(),
             sidebar_filter_ids: sidebar_filter_ids_init.clone(),
+            library_path: RefCell::new(config_get(&initial_settings_body, "library_path")),
             records: state_records.clone(),
             all_records: all_records.clone(),
             search_edit: TextEdit::new(initial_search),

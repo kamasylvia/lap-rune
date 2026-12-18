@@ -40,7 +40,7 @@ unknown Lap Tauri commands are not invented here.
 Generated table of all 243 commands from `src-tauri/src/lib.rs`
 `generate_handler!`: `docs/legacy-command-inventory.md`
 (`uv run python3 scripts/legacy_command_inventory.py`). Current totals:
-COVERED=112, DROP=13, GAP=118. Remaining GAP classification: config/library state 14, albums/folders/collections/tags 39, query/search/group/position 23, file ops/import/external 19, people/AI/dedup/similar 11, video/thumbs/diagnostics 5, misc 11. No GAP claimed done.
+COVERED=113, DROP=13, GAP=117. Remaining GAP classification: config/library state 14, albums/folders/collections/tags 39, query/search/group/position 23, file ops/import/external 19, people/AI/dedup/similar 11, video/thumbs/diagnostics 5, misc 11. No GAP claimed done.
 
 ## Headless safety (2026-12-19)
 
@@ -62,3 +62,5 @@ COVERED=112, DROP=13, GAP=118. Remaining GAP classification: config/library stat
   ONNX inference itself is not preempted mid-call; cancellation is observed
   between per-file inferences, and cancellation discards staged rows (no partial
   DB writes).
+
+- Real library switch (`bd502fbe` follow-up): GUI library-switch resolves LibraryStore path/library.db, reloads records + sidebar snapshot (`lap_core::sqlite_sidebar_snapshot`), persists `library_path` in settings; fixture official->bench 10000 files, restart auto-applies saved DB.

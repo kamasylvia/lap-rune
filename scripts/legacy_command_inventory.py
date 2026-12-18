@@ -36,6 +36,7 @@ COVERED = {
     "get_db_storage_dir": "config_op show db_storage_dir Some(/tmp) fixture",
     "is_using_custom_db_storage": "config_op show custom_db true fixture",
     "get_thumbnail_cache_location": "config_op resolve-cache returns configured custom cache path Some(/tmp/lap-tile-cache)",
+    "switch_library": "GUI library-switch resolves LibraryStore path/library.db, reloads records/sidebar snapshot, persists library_path; fixture official->bench 10000 files switched; restart auto-applies saved db",
     "check_ai_status": "ai_model_status fixture 5 models present/sizes",
     "get_image_search_model_status": "ai_model_status per-model sizes/missing fixture",
     "download_multilingual_image_search_model": "ai_download_model_url ureq rustls http/https + file seam; local http.server manifest test: tokenizer 2224041 sha from sha256sums selected; bad checksum rejected preserving existing OLD; HTTPS compiled, live GitHub/TLS server not observed",

@@ -3051,6 +3051,26 @@ pub fn spawn_external_open(program: &str, path: &std::path::Path) -> Result<(), 
 
 /// Supplemental sidebar entries (R4/R5 GUI shell): collections, people, calendar
 /// months as (label, file_ids), tolerating absent optional tables.
+/// Sidebar snapshot for switching the active library at runtime:
+/// album lines and supplemental filter lists rebuilt from a newly selected DB.
+pub fn sqlite_sidebar_snapshot(db_path: &std::path::Path) -> (String, Vec<Option<Vec<i64>>>) {
+    let album_lines = match SqliteAlbumQuery::new(db_path).list_albums() {
+        Ok(albums) => albums.iter().map(|album| {
+            format!("Album [{}] {} — {}", album.id, album.name,
+                album.total.map(|t| t.to_string()).unwrap_or_else(|| "?".to_string()))
+        }).collect::<Vec<_>>().join("\n"),
+        Err(error) => format!("Albums unavailable: {error}"),
+    };
+    let mut filters: Vec<Option<Vec<i64>>> = album_lines.lines().map(|_| None).collect();
+    let mut text = album_lines;
+    for (label, ids) in sqlite_sidebar_filters(db_path) {
+        if !text.is_empty() { text.push('\n'); }
+        text.push_str(&label);
+        filters.push(Some(ids));
+    }
+    (text, filters)
+}
+
 #[allow(clippy::collapsible_if)]
 pub fn sqlite_sidebar_filters(db_path: &std::path::Path) -> Vec<(String, Vec<i64>)> {
     let Ok(conn) = rusqlite::Connection::open_with_flags(
