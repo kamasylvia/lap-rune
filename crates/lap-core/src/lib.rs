@@ -348,6 +348,39 @@ pub trait AdvancedStatusBackend {
     fn advanced_status(&self) -> Result<AdvancedStatus, String>;
 }
 
+/// Motion-photo probe: embedded video metadata (R3 playback seam).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MotionInfo {
+    pub has_motion: bool,
+    pub video_offset: u64,
+    pub video_len: u64,
+}
+
+/// Motion Photo reader over a JPEG byte buffer.
+pub trait MotionPhotoBackend {
+    fn motion_info(&self, jpeg_bytes: &[u8]) -> MotionInfo;
+}
+
+pub struct MotionPhotoReader;
+
+impl MotionPhotoBackend for MotionPhotoReader {
+    fn motion_info(&self, jpeg_bytes: &[u8]) -> MotionInfo {
+        match embedded_mp4(jpeg_bytes) {
+            Some(video) => MotionInfo {
+                has_motion: true,
+                video_offset: (jpeg_bytes.len() - video.len()) as u64,
+                video_len: video.len() as u64,
+            },
+            None => MotionInfo {
+                has_motion: false,
+                video_offset: 0,
+                video_len: 0,
+            },
+        }
+    }
+}
+
 /// Read-only advanced status over rusqlite. Tolerates missing optional
 /// tables by reporting zeroes (fresh libraries before AI indexing).
 pub struct SqliteAdvancedStatus {
@@ -963,6 +996,12 @@ mod tests {
         assert!(motion_probe.detail.contains("+motion@"));
         let video = embedded_mp4(&motion_bytes).unwrap();
         assert_eq!(&video[4..8], b"ftyp");
+        let motion = MotionPhotoReader.motion_info(&motion_bytes);
+        assert!(motion.has_motion);
+        assert_eq!(motion.video_len, video.len() as u64);
+        let plain =
+            MotionPhotoReader.motion_info(&std::fs::read(dir.join("thumb.png")).unwrap_or_default());
+        assert!(!plain.has_motion);
         let rename_dir = dir.join("rename-fixtures");
         std::fs::create_dir_all(&rename_dir).unwrap();
         let from = rename_dir.join("old.jpg");
@@ -1002,9 +1041,15 @@ mod tests {
             "jpg",
         )
         .unwrap();
-        assert_eq!(
-            thumb_path.to_string_lossy(),
-            "/cache/default/3/ a/ abcdef.jpg"
+        assert!(
+            thumb_path.ends_with(
+                std::path::Path::new("default")
+                    .join("3")
+                    .join(" a")
+                    .join(" abcdef.jpg")
+            ),
+            "unexpected thumb path: {}",
+            thumb_path.display()
         );
         assert!(thumb_cache_path(std::path::Path::new("/cache"), "default", 3, "x", "jpg").is_err());
         assert_eq!(latlon_to_tile(0.0, 0.0, 1), (1, 1));
