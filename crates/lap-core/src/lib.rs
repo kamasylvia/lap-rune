@@ -906,6 +906,70 @@ impl CollectionQueryBackend for SqliteCollectionQuery {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagRecord {
+    pub id: i64,
+    pub name: String,
+    pub count: i64,
+}
+
+/// Tags read backend (R2 navigation pane).
+pub trait TagQueryBackend {
+    fn list_tags(&self) -> Result<Vec<TagRecord>, String>;
+}
+
+/// Read-only tags list with file counts (0 when tables are absent).
+pub struct SqliteTagQuery {
+    db_path: PathBuf,
+}
+
+impl SqliteTagQuery {
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+        }
+    }
+}
+
+impl TagQueryBackend for SqliteTagQuery {
+    fn list_tags(&self) -> Result<Vec<TagRecord>, String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite::Connection::open_with_flags(&self.db_path, flags)
+            .map_err(|e| format!("open read-only {}: {}", self.db_path.display(), e))?;
+        if !table_exists(&conn, "atags")? {
+            return Ok(Vec::new());
+        }
+        let has_links = table_exists(&conn, "afile_tags")?;
+        let count_expr = if has_links {
+            "(SELECT COUNT(*) FROM afile_tags ft WHERE ft.tag_id = t.id)"
+        } else {
+            "0"
+        };
+        let sql = format!(
+            "SELECT t.id, t.name, {count_expr} FROM atags t ORDER BY t.name ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare tag query: {}", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(TagRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    count: row.get(2)?,
+                })
+            })
+            .map_err(|e| format!("run tag query: {}", e))?;
+        let mut tags = Vec::new();
+        for tag in rows {
+            tags.push(tag.map_err(|e| format!("read tag row: {}", e))?);
+        }
+        Ok(tags)
+    }
+}
+
 /// Long-running thumbnail-cache migration backend (cancellable by operation id).
 pub trait ThumbnailMigrationBackend {
     fn thumbnail_cache_migration_count(&self) -> Result<u64, String>;
@@ -1048,6 +1112,20 @@ mod tests {
             )
             .unwrap();
         }
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE atags(id INTEGER PRIMARY KEY, name TEXT); \
+                 CREATE TABLE afile_tags(file_id INTEGER, tag_id INTEGER); \
+                 INSERT INTO atags VALUES(1,'sunset'),(2,'family'); \
+                 INSERT INTO afile_tags VALUES(1,1),(2,1),(2,2);",
+            )
+            .unwrap();
+        }
+        let tags = SqliteTagQuery::new(&db_path).list_tags().unwrap();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].count, 1);
+        assert_eq!(tags[1].count, 2);
         let collections = SqliteCollectionQuery::new(&db_path)
             .list_collections()
             .unwrap();
