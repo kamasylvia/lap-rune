@@ -39,7 +39,7 @@ COVERED = {
     "switch_library": "GUI library-switch resolves LibraryStore path/library.db, reloads records/sidebar snapshot, persists library_path; fixture official->bench 10000 files switched; restart auto-applies saved db",
     "add_album": "album_create fixture TestAlbum /tmp/test-album -> id=2",
     "edit_album": "album_rename fixture id=1 Renamed changed=true",
-    "remove_album": "album_delete fixture empty id=2 true; Lap delete_from_db semantics cascade album1 -> folders/files rows 15678/351 -> 0/0, disk untouched",
+    "remove_album": "album_delete Lap cascade DB rows; GUI album-apply delete id2 + cache-root removed_album_cache files1 bytes11; album1 DB rows 15678/351 -> 0/0 disk untouched",
     "reorder_albums": "album_reorder fixture ids [2,1] changed=2 display_order swapped",
     "get_file_ids": "query_file_ids bench search IMG_00001 -> count=1 ids=[1]",
     "get_query_file_ids": "query_file_ids bench search IMG_00001 -> count=1 ids=[1]",

@@ -3159,6 +3159,35 @@ pub fn album_rename(db_path: &std::path::Path, album_id: i64, name: &str) -> Res
     Ok(changed > 0)
 }
 
+/// Remove one album's thumbnail cache directory (`<root>/<library>/<album>`).
+pub fn remove_album_cache(
+    cache_root: &std::path::Path,
+    library_id: &str,
+    album_id: i64,
+) -> Result<(u64, u64), String> {
+    let dir = cache_root.join(library_id).join(album_id.to_string());
+    if !dir.exists() { return Ok((0, 0)); }
+    let mut files = Vec::new();
+    walk_cache_files(&dir, &mut files);
+    let mut removed = 0u64;
+    let mut bytes = 0u64;
+    for (path, size) in files {
+        std::fs::remove_file(&path).map_err(|e| format!("remove album cache {}: {e}", path.display()))?;
+        removed += 1;
+        bytes += size;
+    }
+    fn remove_empty_dirs(dir: &std::path::Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() { remove_empty_dirs(&p); }
+        }
+        let _ = std::fs::remove_dir(dir);
+    }
+    remove_empty_dirs(&dir);
+    Ok((removed, bytes))
+}
+
 /// Lap `Album::delete_from_db` semantics: delete the album row only and let
 /// FK cascades remove afolders -> afiles (disk files are NOT touched).
 pub fn album_delete(db_path: &std::path::Path, album_id: i64) -> Result<bool, String> {
