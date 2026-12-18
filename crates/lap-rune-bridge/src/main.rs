@@ -792,6 +792,30 @@ fn setup(s: &mut AppState, waker: Waker) {
     }
 }
 
+fn poll_slideshow(s: &mut AppState, clock: f64, tx: &mut Tx) {
+    if !s.slideshow_playing.get() || s.finished.get() {
+        return;
+    }
+    let next = s.slideshow_next.get();
+    if next == 0.0 {
+        s.slideshow_next.set(clock + s.slideshow_interval_ms as f64 / 1000.0);
+        tx.wake_after(Duration::from_millis(s.slideshow_interval_ms));
+        return;
+    }
+    if clock >= next {
+        s.slideshow_ticks.set(s.slideshow_ticks.get() + 1);
+        if s.auto_advance.get() {
+            let count = s.records.borrow().len();
+            if count > 0 {
+                s.selected_file.set((s.selected_file.get() + 1) % count);
+            }
+        }
+        s.slideshow_next
+            .set(clock + s.slideshow_interval_ms as f64 / 1000.0);
+    }
+    tx.wake_after(Duration::from_millis(s.slideshow_interval_ms));
+}
+
 fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if let Some(video) = &s.video {
         match &ev.key {
@@ -900,6 +924,18 @@ struct AppState {
     settings_file: Option<Rc<PathBuf>>,
     cache_root: Rc<Option<PathBuf>>,
     thumb_size: Cell<u8>,
+    histogram: Rc<[u32; 16]>,
+    compare_mode: Cell<bool>,
+    af_points: Rc<Vec<(f32, f32)>>,
+    slideshow_playing: Cell<bool>,
+    auto_advance: Cell<bool>,
+    slideshow_interval_ms: u64,
+    slideshow_next: Cell<f64>,
+    slideshow_ticks: Cell<u32>,
+    video_muted: Cell<bool>,
+    video_volume: Cell<f32>,
+    fullscreen: Cell<bool>,
+    external_open_status: RefCell<String>,
     rename_policy_index: Cell<u8>,
     rename_target_edit: TextEdit,
     tag_mode: Cell<u8>,
@@ -1288,10 +1324,10 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let selected_file = s.selected_file.get();
     let filter_labels = ["Filter: all", "Filter: rated", "Filter: favorites"];
     let sort_labels = ["Sort: name", "Sort: date", "Sort: rating"];
-    let toolbar = row()
+    let toolbar = col()
         .key("top-toolbar")
         .role("toolbar")
-        .gap(8.0)
+        .gap(4.0)
         .child(
             text_input(&s.search_edit, TextStyle::new(14.0, 400.0))
                 .key("search-field")
@@ -1404,6 +1440,49 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     state.dialog.set(7)
                 })
                 .child(text("Move…")),
+        )
+        .child(
+            rune::el()
+                .key("compare-toggle")
+                .role("view-switcher")
+                .checked(s.compare_mode.get())
+                .on_press(|state: &mut AppState| state.compare_mode.set(!state.compare_mode.get()))
+                .child(text("Compare")),
+        )
+        .child(
+            rune::el()
+                .key("slideshow-toggle")
+                .role("viewer-button")
+                .checked(s.slideshow_playing.get())
+                .on_press(|state: &mut AppState, tx: &mut Tx| {
+                    let next = !state.slideshow_playing.get();
+                    state.slideshow_playing.set(next);
+                    state.slideshow_next.set(0.0);
+                    if next {
+                        tx.wake_after(Duration::from_millis(state.slideshow_interval_ms));
+                    }
+                })
+                .child(text("Slideshow")),
+        )
+        .child(
+            rune::el()
+                .key("auto-advance-toggle")
+                .role("viewer-button")
+                .checked(s.auto_advance.get())
+                .on_press(|state: &mut AppState| state.auto_advance.set(!state.auto_advance.get()))
+                .child(text("Auto-advance")),
+        )
+        .child(
+            rune::el()
+                .key("external-open")
+                .role("viewer-button")
+                .on_press(|state: &mut AppState| {
+                    *state.external_open_status.borrow_mut() = format!(
+                        "ExternalOpen: planned program=open path={}",
+                        state.op_path.display()
+                    );
+                })
+                .child(text("Open external")),
         );
     let viewer = row()
         .key("viewer-chrome")
@@ -1491,6 +1570,58 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 } else {
                     "Favorite"
                 })),
+        )
+        .child(
+            rune::el()
+                .key("video-mute")
+                .role("viewer-button")
+                .checked(s.video_muted.get())
+                .on_press(|state: &mut AppState| {
+                    let next = !state.video_muted.get();
+                    state.video_muted.set(next);
+                    if let Some(video) = &state.video {
+                        video.set_muted(next);
+                    }
+                })
+                .child(text(if s.video_muted.get() { "Muted" } else { "Sound on" })),
+        )
+        .child(
+            rune::el()
+                .key("video-volume-down")
+                .role("viewer-button")
+                .on_press(|state: &mut AppState| {
+                    let next = (state.video_volume.get() - 0.1).max(0.0);
+                    state.video_volume.set(next);
+                    if let Some(video) = &state.video {
+                        video.set_volume(next);
+                    }
+                })
+                .child(text("Vol -")),
+        )
+        .child(
+            rune::el()
+                .key("video-volume-up")
+                .role("viewer-button")
+                .on_press(|state: &mut AppState| {
+                    let next = (state.video_volume.get() + 0.1).min(1.0);
+                    state.video_volume.set(next);
+                    if let Some(video) = &state.video {
+                        video.set_volume(next);
+                    }
+                })
+                .child(text("Vol +")),
+        )
+        .child(
+            rune::el()
+                .key("video-fullscreen")
+                .role("viewer-button")
+                .checked(s.fullscreen.get())
+                .on_press(|state: &mut AppState, tx: &mut Tx| {
+                    let next = !state.fullscreen.get();
+                    state.fullscreen.set(next);
+                    tx.set_full_screen(next);
+                })
+                .child(text("Fullscreen")),
         );
     let mut column = col().px(24.0).py(24.0).gap(8.0);
     column = column
@@ -1526,6 +1657,90 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             s.viewer_favorite.get(),
             if s.list_view.get() { "list" } else { "grid" }
         )));
+    let hist_sum: u32 = s.histogram.iter().sum();
+    let hist_nonzero = s.histogram.iter().filter(|&&c| c > 0).count();
+    let hist_max = s.histogram.iter().copied().max().unwrap_or(1).max(1);
+    let mut hist_row = row().key("histogram").role("histogram").gap(2.0);
+    for (bin, count) in s.histogram.iter().enumerate() {
+        let h = 4.0 + 40.0 * (*count as f32 / hist_max as f32);
+        hist_row = hist_row.child(
+            rune::el()
+                .key(format!("hist-bin-{bin}"))
+                .role("histogram-bin")
+                .w(8.0)
+                .h(h),
+        );
+    }
+    column = column
+        .child(hist_row)
+        .child(text(format!(
+            "HistogramBins: total={hist_sum} nonzero={hist_nonzero} bins={:?}",
+            s.histogram
+        )))
+        .child(text(format!(
+            "Slideshow: playing={} auto_advance={} ticks={} interval_ms={}",
+            s.slideshow_playing.get(),
+            s.auto_advance.get(),
+            s.slideshow_ticks.get(),
+            s.slideshow_interval_ms
+        )))
+        .child(text(format!(
+            "VideoControls: muted={} volume={:.2} fullscreen={} has_video={}",
+            s.video_muted.get(),
+            s.video_volume.get(),
+            s.fullscreen.get(),
+            s.video.is_some()
+        )))
+        .child(text(format!(
+            "ExternalOpen: {}",
+            s.external_open_status.borrow()
+        )));
+    if !s.af_points.is_empty() {
+        let mut overlay = row().key("af-overlay").role("af-overlay").gap(4.0);
+        for (index, (x, y)) in s.af_points.iter().enumerate() {
+            overlay = overlay.child(
+                rune::el()
+                    .key(format!("af-area-{index}"))
+                    .role("af-area")
+                    .w(36.0)
+                    .h(36.0)
+                    .child(text(format!("AF {x:.2},{y:.2}"))),
+            );
+        }
+        column = column
+            .child(overlay)
+            .child(text(format!("AFOverlay: points={}", s.af_points.len())));
+    } else {
+        column = column.child(text(
+            "AFOverlay: none (Lap fallback: no AF metadata -> no overlay)",
+        ));
+    }
+    if s.compare_mode.get() && s.images.len() >= 4 {
+        let mut panes = col().key("compare-view").role("compare-view").gap(4.0);
+        for row_index in 0..2 {
+            let mut pane_row = row().gap(4.0);
+            for col_index in 0..2 {
+                let index = row_index * 2 + col_index;
+                let pane = rune::el()
+                    .key(format!("compare-pane-{index}"))
+                    .role("compare-pane")
+                    .w(180.0)
+                    .h(120.0)
+                    .pixels_fit(s.images[index].pixels(), SurfaceFit::Fit);
+                pane_row = pane_row.child(pane);
+            }
+            panes = panes.child(pane_row);
+        }
+        column = column
+            .child(panes)
+            .child(text("Compare: active=true panes=4"));
+    } else {
+        column = column.child(text(format!(
+            "Compare: active={} panes={}",
+            s.compare_mode.get(),
+            if s.compare_mode.get() && s.images.len() >= 4 { 4 } else { 0 }
+        )));
+    }
     let active_dialog = s.dialog.get();
     column = column.child(text(format!(
         "DialogState: active={active_dialog} result={}",
@@ -2045,6 +2260,7 @@ fn run_migration_job(service: LapService, status: Rc<RefCell<String>>) {
 }
 
 fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
+    poll_slideshow(s, clock, tx);
     if s.bench_scroll {
         if !s.finished.get() && clock > 120.0 {
             s.finished.set(true);
@@ -3537,6 +3753,26 @@ fn main() {
         }
     }
     let state_video_poster = video_poster.clone();
+    let histogram = image::open(&cli.thumb_path)
+        .map(|img| lap_core::luminance_histogram(img.into_rgb8().as_raw()))
+        .unwrap_or([0u32; 16]);
+    let state_histogram = Rc::new(histogram);
+    let af_points: Rc<Vec<(f32, f32)>> = Rc::new(
+        std::env::var("LAP_RUNE_AF_POINT")
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|pair| {
+                let (x, y) = pair.split_once(',')?;
+                Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+            })
+            .collect(),
+    );
+    let slideshow_interval_ms = std::env::var("LAP_RUNE_SLIDESHOW_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let video_muted_init = state_video.as_ref().is_none_or(|v| v.muted());
+    let video_volume_init = state_video.as_ref().map_or(1.0, |v| v.volume());
     let state_map_markers: Rc<Vec<(f64, f64)>> = Rc::new(cli.markers.clone());
     let state_live_pairs: Rc<Vec<(i64, i64)>> = Rc::new(
         live_pairs
@@ -3635,6 +3871,18 @@ fn main() {
             settings_file: state_settings_file.clone(),
             cache_root: Rc::new(cli.cache_root.clone()),
             thumb_size: Cell::new(1),
+            histogram: state_histogram.clone(),
+            compare_mode: Cell::new(false),
+            af_points: af_points.clone(),
+            slideshow_playing: Cell::new(false),
+            auto_advance: Cell::new(true),
+            slideshow_interval_ms,
+            slideshow_next: Cell::new(0.0),
+            slideshow_ticks: Cell::new(0),
+            video_muted: Cell::new(video_muted_init),
+            video_volume: Cell::new(video_volume_init),
+            fullscreen: Cell::new(false),
+            external_open_status: RefCell::new("not requested".to_string()),
             rename_policy_index: Cell::new(0),
             rename_target_edit: TextEdit::new(
                 std::env::var("LAP_RUNE_RENAME_TO").unwrap_or_else(|_| "renamed-dialog.jpg".to_string()),

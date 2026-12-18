@@ -2726,6 +2726,16 @@ pub fn update_metadata_batch(
     Ok(updated)
 }
 
+/// 16-bin luminance histogram from packed RGB8 bytes (R5 viewer histogram).
+pub fn luminance_histogram(rgb: &[u8]) -> [u32; 16] {
+    let mut bins = [0u32; 16];
+    for pixel in rgb.chunks_exact(3) {
+        let luma = (77u32 * pixel[0] as u32 + 150u32 * pixel[1] as u32 + 29u32 * pixel[2] as u32) >> 8;
+        bins[(luma.min(255) as usize) * 16 / 256] += 1;
+    }
+    bins
+}
+
 /// Supplemental sidebar entries (R4/R5 GUI shell): collections, people, calendar
 /// months as (label, file_ids), tolerating absent optional tables.
 #[allow(clippy::collapsible_if)]
