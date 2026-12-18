@@ -832,6 +832,70 @@ impl FolderQueryBackend for SqliteFolderQuery {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionRecord {
+    pub id: i64,
+    pub name: String,
+    pub count: i64,
+}
+
+/// Collections read backend (R2 navigation pane).
+pub trait CollectionQueryBackend {
+    fn list_collections(&self) -> Result<Vec<CollectionRecord>, String>;
+}
+
+/// Read-only collections list with member counts (0 when tables are absent).
+pub struct SqliteCollectionQuery {
+    db_path: PathBuf,
+}
+
+impl SqliteCollectionQuery {
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+        }
+    }
+}
+
+impl CollectionQueryBackend for SqliteCollectionQuery {
+    fn list_collections(&self) -> Result<Vec<CollectionRecord>, String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite::Connection::open_with_flags(&self.db_path, flags)
+            .map_err(|e| format!("open read-only {}: {}", self.db_path.display(), e))?;
+        if !table_exists(&conn, "acollections")? {
+            return Ok(Vec::new());
+        }
+        let has_files = table_exists(&conn, "acollections_files")?;
+        let count_expr = if has_files {
+            "(SELECT COUNT(*) FROM acollections_files cf WHERE cf.collection_id = c.id)"
+        } else {
+            "0"
+        };
+        let sql = format!(
+            "SELECT c.id, c.name, {count_expr} FROM acollections c ORDER BY c.sort_order ASC, c.id ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare collection query: {}", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(CollectionRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    count: row.get(2)?,
+                })
+            })
+            .map_err(|e| format!("run collection query: {}", e))?;
+        let mut collections = Vec::new();
+        for collection in rows {
+            collections.push(collection.map_err(|e| format!("read collection row: {}", e))?);
+        }
+        Ok(collections)
+    }
+}
+
 /// Long-running thumbnail-cache migration backend (cancellable by operation id).
 pub trait ThumbnailMigrationBackend {
     fn thumbnail_cache_migration_count(&self) -> Result<u64, String>;
@@ -964,6 +1028,22 @@ mod tests {
             .file_info(999)
             .unwrap()
             .is_none());
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE acollections(id INTEGER PRIMARY KEY, name TEXT, sort_order INTEGER); \
+                 CREATE TABLE acollections_files(collection_id INTEGER, file_id INTEGER); \
+                 INSERT INTO acollections VALUES(1,'Favs',0),(2,'Trips',1); \
+                 INSERT INTO acollections_files VALUES(1,1),(1,2),(2,2);",
+            )
+            .unwrap();
+        }
+        let collections = SqliteCollectionQuery::new(&db_path)
+            .list_collections()
+            .unwrap();
+        assert_eq!(collections.len(), 2);
+        assert_eq!(collections[0].count, 2);
+        assert_eq!(collections[1].count, 1);
         let folders = SqliteFolderQuery::new(&db_path).list_folders(3).unwrap();
         assert_eq!(folders.len(), 1);
         assert_eq!(folders[0].path, "/photos");
