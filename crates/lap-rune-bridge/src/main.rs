@@ -63,6 +63,12 @@ struct Cli {
     xmp_rating: Option<u8>,
     attach_tag: Option<String>,
     detach_tag: Option<String>,
+    tag_list: bool,
+    tag_for_file: Option<i64>,
+    tag_create: Option<String>,
+    tag_rename: Option<String>,
+    tag_delete: Option<i64>,
+    tag_apply: Option<String>,
     import_files: Vec<PathBuf>,
     import_dest: Option<PathBuf>,
     import_move: bool,
@@ -122,6 +128,7 @@ struct Cli {
     emb_model: Option<PathBuf>,
     bench_scroll: bool,
     probe: bool,
+    window: bool,
     demo_migration_count: bool,
     passthrough: Vec<String>,
 }
@@ -136,6 +143,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut cache_root: Option<PathBuf> = None;
     let mut library_id = "default".to_string();
     let mut bench_scroll = false;
+    let mut window = false;
     let mut map_lat: Option<f64> = None;
     let mut map_lon: Option<f64> = None;
     let mut map_zoom: u32 = 12;
@@ -150,6 +158,12 @@ fn parse_args() -> Result<Cli, String> {
     let mut xmp_rating: Option<u8> = None;
     let mut attach_tag: Option<String> = None;
     let mut detach_tag: Option<String> = None;
+    let mut tag_list = false;
+    let mut tag_for_file: Option<i64> = None;
+    let mut tag_create: Option<String> = None;
+    let mut tag_rename: Option<String> = None;
+    let mut tag_delete: Option<i64> = None;
+    let mut tag_apply: Option<String> = None;
     let mut import_files: Vec<PathBuf> = Vec::new();
     let mut import_dest: Option<PathBuf> = None;
     let mut import_move = false;
@@ -219,6 +233,7 @@ fn parse_args() -> Result<Cli, String> {
                 i += 1;
             }
             "--probe" => probe = true,
+            "--window" => window = true,
             "--thumb" => {
                 i += 1;
             }
@@ -597,6 +612,37 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--tag-list" => tag_list = true,
+            "--tag-for-file" => {
+                if let Some(value) = args.get(i + 1) {
+                    tag_for_file = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--tag-create" => {
+                if let Some(value) = args.get(i + 1) {
+                    tag_create = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--tag-rename" => {
+                if let Some(value) = args.get(i + 1) {
+                    tag_rename = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--tag-delete" => {
+                if let Some(value) = args.get(i + 1) {
+                    tag_delete = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--tag-apply" => {
+                if let Some(value) = args.get(i + 1) {
+                    tag_apply = Some(value.clone());
+                    i += 1;
+                }
+            }
             "--xmp-rating" => {
                 if let Some(value) = args.get(i + 1) {
                     xmp_rating = value.parse().ok();
@@ -720,6 +766,12 @@ fn parse_args() -> Result<Cli, String> {
         xmp_rating,
         attach_tag,
         detach_tag,
+        tag_list,
+        tag_for_file,
+        tag_create,
+        tag_rename,
+        tag_delete,
+        tag_apply,
         import_files,
         import_dest,
         import_move,
@@ -779,6 +831,7 @@ fn parse_args() -> Result<Cli, String> {
         emb_model,
         bench_scroll,
         probe,
+        window,
         demo_migration_count,
         passthrough,
     })
@@ -2422,6 +2475,30 @@ fn main() {
         }
     };
 
+    if cli.probe {
+        let records = match SqliteFileQuery::new(&cli.db_path).query_files(&FilesQuery {
+            offset: 0,
+            limit: 10_000,
+            name_contains: cli.search.clone(),
+        }) {
+            Ok(records) => records,
+            Err(error) => {
+                eprintln!("lap-rune-bridge: probe query failed: {error}");
+                std::process::exit(1);
+            }
+        };
+        let albums = SqliteAlbumQuery::new(&cli.db_path)
+            .list_albums()
+            .map(|rows| rows.len())
+            .unwrap_or(0);
+        println!(
+            "{{\"status\":\"ok\",\"lines\":{},\"albums\":{albums},\"files\":{},\"thumbs\":0}}",
+            albums + 1,
+            records.len()
+        );
+        println!("{{\"job\":\"probe\"}}");
+        return;
+    }
     if cli.face_index.is_some() || cli.face_match.is_some() {
         let det = cli
             .det_model
@@ -3654,6 +3731,60 @@ fn main() {
     } else {
         String::new()
     };
+    let tag_admin_line = if cli.tag_list {
+        match lap_core::TagStore::list(&cli.db_path, true) {
+            Ok(tags) => format!(
+                "TagAdmin: list=[{}]",
+                tags.iter()
+                    .map(|(id, path, count)| format!("{id}:{path}({count})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Err(error) => format!("TagAdmin unavailable: {error}"),
+        }
+    } else if let Some(file_id) = cli.tag_for_file {
+        match lap_core::TagStore::for_file(&cli.db_path, file_id) {
+            Ok(tags) => format!("TagAdmin: file={file_id} tags=[{}]", tags.join(", ")),
+            Err(error) => format!("TagAdmin unavailable: {error}"),
+        }
+    } else if let Some(tag) = &cli.tag_create {
+        match lap_core::TagStore::create(&cli.db_path, tag) {
+            Ok(id) => format!("TagAdmin: create id={id} tag={tag}"),
+            Err(error) => format!("TagAdmin unavailable: {error}"),
+        }
+    } else if let Some(spec) = &cli.tag_rename {
+        match spec.split_once(':') {
+            Some((id, name)) => match id.trim().parse::<i64>() {
+                Ok(tag_id) => match lap_core::TagStore::rename(&cli.db_path, tag_id, name) {
+                    Ok(changed) => format!("TagAdmin: rename id={tag_id} name={name} changed={changed}"),
+                    Err(error) => format!("TagAdmin unavailable: {error}"),
+                },
+                Err(_) => "TagAdmin unavailable: bad tag id".to_string(),
+            },
+            None => "TagAdmin unavailable: expected <id:new_name>".to_string(),
+        }
+    } else if let Some(tag_id) = cli.tag_delete {
+        match lap_core::TagStore::delete(&cli.db_path, tag_id) {
+            Ok(changed) => format!("TagAdmin: delete id={tag_id} changed={changed}"),
+            Err(error) => format!("TagAdmin unavailable: {error}"),
+        }
+    } else if let Some(spec) = &cli.tag_apply {
+        match spec.split_once(':') {
+            Some((ids, tag)) => {
+                let parsed: Vec<i64> = ids
+                    .split(',')
+                    .filter_map(|v| v.trim().parse().ok())
+                    .collect();
+                match lap_core::TagStore::apply_to_files(&cli.db_path, &parsed, tag) {
+                    Ok(added) => format!("TagAdmin: apply files={} tag={tag} added={added}", parsed.len()),
+                    Err(error) => format!("TagAdmin unavailable: {error}"),
+                }
+            }
+            None => "TagAdmin unavailable: expected <id,id:tag>".to_string(),
+        }
+    } else {
+        "TagAdmin: not requested".to_string()
+    };
     let tag_op_line = if let Some(spec) = &cli.attach_tag {
         match spec.split_once(':') {
             Some((file_id, tag)) => match file_id.trim().parse::<i64>() {
@@ -3764,7 +3895,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
@@ -4004,6 +4135,87 @@ fn main() {
     };
     let state_job = job_handle.clone();
 
+    let has_headless_tool = |args: &[String]| {
+        args.iter().any(|arg| {
+            let flag = arg.split('=').next().unwrap_or(arg);
+            matches!(
+                flag,
+                "--snap"
+                    | "--plan"
+                    | "--tree"
+                    | "--html"
+                    | "--script"
+                    | "--trace"
+                    | "--frames"
+                    | "--duration"
+                    | "--out"
+                    | "--video"
+                    | "--strip"
+                    | "--list-scenes"
+                    | "--list-stories"
+                    | "--until-idle"
+                    | "--max-duration"
+                    | "--clip-out"
+                    | "--first-pixels"
+                    | "--list-windows"
+                    | "--desktop"
+                    | "--inspect-socket"
+            )
+        })
+    };
+    let mut rune_args = cli.passthrough.clone();
+    if cli.bench_scroll && !has_headless_tool(&rune_args) {
+        rune_args.push("--max-duration".to_string());
+        rune_args.push("30".to_string());
+    }
+    let tagged_mode = cli.bench_scroll
+        || cli.search.is_some()
+        || cli.scroll_y != 0.0
+        || cli.map_lat.is_some()
+        || !cli.markers.is_empty()
+        || !cli.events.is_empty()
+        || cli.image_soak.is_some()
+        || cli.apply_rename.is_some()
+        || cli.xmp_rating.is_some()
+        || cli.attach_tag.is_some()
+        || cli.detach_tag.is_some()
+        || cli.tag_list
+        || cli.tag_for_file.is_some()
+        || cli.tag_create.is_some()
+        || cli.tag_rename.is_some()
+        || cli.tag_delete.is_some()
+        || cli.tag_apply.is_some()
+        || !cli.import_files.is_empty()
+        || cli.import_dest.is_some()
+        || cli.db_rename.is_some()
+        || cli.backup_to.is_some()
+        || cli.restore_from.is_some()
+        || cli.edit_output.is_some()
+        || !cli.delete_files.is_empty()
+        || !cli.meta_files.is_empty()
+        || cli.folder_create.is_some()
+        || cli.folder_rename.is_some()
+        || cli.folder_move.is_some()
+        || cli.folder_delete.is_some()
+        || cli.thumb_cache_root.is_some()
+        || cli.montage_output.is_some()
+        || cli.freeform_output.is_some()
+        || cli.dedup_scan
+        || cli.similar_scan
+        || cli.ai_embed.is_some()
+        || cli.ai_nearest.is_some()
+        || cli.ai_text.is_some()
+        || cli.face_index.is_some()
+        || cli.face_match.is_some()
+        || cli.demo_migration_count
+        || !cli.job_ai_embed.is_empty()
+        || !cli.job_face_index.is_empty();
+    if !cli.window && tagged_mode && !has_headless_tool(&rune_args) {
+        eprintln!(
+            "lap-rune-bridge: mode flags require --window or a Rune headless tool (--tree/--snap/--script/--max-duration); refusing to open a window"
+        );
+        std::process::exit(2);
+    }
     let spec = AppSpec {
         setup: Some(setup),
         poll: Some(poll),
@@ -4011,10 +4223,10 @@ fn main() {
         ..AppSpec::without_init("Lap Rune Bridge POC", (960.0, 640.0), view)
     };
     let mut app = App::new(spec).color_scheme(ColorScheme::Dark);
-    if cli.probe {
+    if cli.window {
         app = app.args(Vec::new());
     } else {
-        app = app.args(cli.passthrough.clone());
+        app = app.args(rune_args);
     }
     app.init_send(
         move || (),

@@ -3157,6 +3157,170 @@ impl TagStore {
         Ok(!already)
     }
 
+    fn ensure_schema(conn: &rusqlite::Connection) -> Result<(), String> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS atags (\
+               id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, \
+               parent_id INTEGER REFERENCES atags(id) ON DELETE CASCADE, source TEXT); \
+             CREATE TABLE IF NOT EXISTS afile_tags (\
+               file_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, \
+               PRIMARY KEY (file_id, tag_id), \
+               FOREIGN KEY (file_id) REFERENCES afiles(id) ON DELETE CASCADE, \
+               FOREIGN KEY (tag_id) REFERENCES atags(id) ON DELETE CASCADE); \
+             CREATE INDEX IF NOT EXISTS idx_afile_tags_file_id ON afile_tags(file_id); \
+             CREATE INDEX IF NOT EXISTS idx_afile_tags_tag_id ON afile_tags(tag_id); \
+             CREATE INDEX IF NOT EXISTS idx_atags_parent ON atags(parent_id); \
+             CREATE UNIQUE INDEX IF NOT EXISTS uidx_atags_roots ON atags(name COLLATE NOCASE) WHERE parent_id IS NULL; \
+             CREATE UNIQUE INDEX IF NOT EXISTS uidx_atags_siblings ON atags(parent_id, name COLLATE NOCASE) WHERE parent_id IS NOT NULL; \
+             CREATE INDEX IF NOT EXISTS idx_atags_name_nocase ON atags(name COLLATE NOCASE);",
+        )
+        .map_err(|e| format!("ensure tag tables: {e}"))
+    }
+
+    fn tag_path(conn: &rusqlite::Connection, id: i64) -> Result<String, String> {
+        let mut parts = Vec::new();
+        let mut current = Some(id);
+        let mut guard = 0;
+        while let Some(tag_id) = current {
+            guard += 1;
+            if guard > 64 {
+                return Err("tag hierarchy too deep".to_string());
+            }
+            let (name, parent): (String, Option<i64>) = conn
+                .query_row(
+                    "SELECT name, parent_id FROM atags WHERE id = ?1",
+                    [tag_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|e| format!("read tag {tag_id}: {e}"))?;
+            parts.push(name);
+            current = parent;
+        }
+        parts.reverse();
+        Ok(parts.join("/"))
+    }
+
+    pub fn list(db_path: &std::path::Path, with_counts: bool) -> Result<Vec<(i64, String, u64)>, String> {
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+        Self::ensure_schema(&conn)?;
+        let mut stmt = conn
+            .prepare("SELECT id FROM atags ORDER BY id")
+            .map_err(|e| format!("list tags: {e}"))?;
+        let ids: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|e| format!("list tags rows: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("list tags decode: {e}"))?;
+        let mut out = Vec::new();
+        for id in ids {
+            let path = Self::tag_path(&conn, id)?;
+            let count = if with_counts {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM afile_tags WHERE tag_id = ?1",
+                    [id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| format!("tag count {id}: {e}"))? as u64
+            } else {
+                0
+            };
+            out.push((id, path, count));
+        }
+        Ok(out)
+    }
+
+    pub fn create(db_path: &std::path::Path, tag: &str) -> Result<i64, String> {
+        let parts = Self::validate_tag(tag)?;
+        let mut conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+        Self::ensure_schema(&conn)?;
+        let tx = conn.transaction().map_err(|e| format!("begin create tag: {e}"))?;
+        let id = Self::find_or_create_tag(&tx, &parts)?;
+        tx.commit().map_err(|e| format!("commit create tag: {e}"))?;
+        Ok(id)
+    }
+
+    pub fn rename(db_path: &std::path::Path, tag_id: i64, new_name: &str) -> Result<bool, String> {
+        let name = new_name.trim();
+        if name.is_empty() || name.contains('/') || name.contains('\\') {
+            return Err(format!("invalid tag name: {new_name}"));
+        }
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+        Self::ensure_schema(&conn)?;
+        let changed = conn
+            .execute("UPDATE atags SET name = ?1 WHERE id = ?2", rusqlite::params![name, tag_id])
+            .map_err(|e| format!("rename tag {tag_id}: {e}"))?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete(db_path: &std::path::Path, tag_id: i64) -> Result<bool, String> {
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+        Self::ensure_schema(&conn)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON")
+            .map_err(|e| format!("enable foreign keys: {e}"))?;
+        let changed = conn
+            .execute("DELETE FROM atags WHERE id = ?1", [tag_id])
+            .map_err(|e| format!("delete tag {tag_id}: {e}"))?;
+        Ok(changed > 0)
+    }
+
+    pub fn for_file(db_path: &std::path::Path, file_id: i64) -> Result<Vec<String>, String> {
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+        Self::ensure_schema(&conn)?;
+        let mut stmt = conn
+            .prepare("SELECT tag_id FROM afile_tags WHERE file_id = ?1 ORDER BY tag_id")
+            .map_err(|e| format!("file tags: {e}"))?;
+        let ids: Vec<i64> = stmt
+            .query_map([file_id], |r| r.get(0))
+            .map_err(|e| format!("file tags rows: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("file tags decode: {e}"))?;
+        ids.into_iter().map(|id| Self::tag_path(&conn, id)).collect()
+    }
+
+    pub fn apply_to_files(
+        db_path: &std::path::Path,
+        file_ids: &[i64],
+        tag: &str,
+    ) -> Result<usize, String> {
+        let parts = Self::validate_tag(tag)?;
+        let mut conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+        Self::ensure_schema(&conn)?;
+        let tx = conn.transaction().map_err(|e| format!("begin apply tags: {e}"))?;
+        let tag_id = Self::find_or_create_tag(&tx, &parts)?;
+        let mut added = 0usize;
+        for file_id in file_ids {
+            let exists: bool = tx
+                .query_row("SELECT EXISTS(SELECT 1 FROM afiles WHERE id = ?1)", [file_id], |r| r.get(0))
+                .map_err(|e| format!("check file {file_id}: {e}"))?;
+            if !exists {
+                return Err(format!("file not found: {file_id}"));
+            }
+            let already: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM afile_tags WHERE file_id=?1 AND tag_id=?2)",
+                    rusqlite::params![file_id, tag_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("check tag link: {e}"))?;
+            if !already {
+                tx.execute(
+                    "INSERT INTO afile_tags(file_id, tag_id) VALUES(?1, ?2)",
+                    rusqlite::params![file_id, tag_id],
+                )
+                .map_err(|e| format!("apply tag: {e}"))?;
+                added += 1;
+            }
+        }
+        tx.commit().map_err(|e| format!("commit apply tags: {e}"))?;
+        Ok(added)
+    }
+
     pub fn detach(db_path: &std::path::Path, file_id: i64, tag: &str) -> Result<bool, String> {
         let parts = Self::validate_tag(tag)?;
         let conn = rusqlite::Connection::open(db_path)

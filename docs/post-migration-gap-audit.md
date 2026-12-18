@@ -72,9 +72,11 @@ headlessly), **OWNER ONLY** (real window / platform / credentials).
 
 ## #7 R5 — advanced tools / parity
 
+- Headless safety: **DONE** — `--probe` direct lap-core query no App; `--bench-scroll` injects Rune `--max-duration` headless host (16 frames/0.27s offscreen, gate PASS bench 14 max 17.33ms RSS 97812480); mode guard refuses windowed runs without headless tool or `--window`; gate output no windowed `first frame took` warning.
+- Tag admin slice: **DONE fixture** — `TagStore::{list,for_file,create,rename,delete,apply_to_files}` + bridge flags; create/apply/file/rename/delete proof; full move/subtree API still GAP.
 - Full legacy Tauri command inventory: **DONE table / GAP work remains** —
   `docs/legacy-command-inventory.md` (generated from live `generate_handler!`,
-  243 commands: 57 COVERED, 13 DROP, 173 GAP; no GAP claimed complete).
+  243 commands: 63 COVERED, 13 DROP, 167 GAP; no GAP claimed complete).
   Top GAP groups: advanced query/grouped stats, library management, album
   indexing/relink, collection/tag admin, XMP import/settings, AI model download,
   persons UI, video prepare/cache, thumb maintenance/cloud checks, native
