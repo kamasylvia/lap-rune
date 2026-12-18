@@ -1722,6 +1722,126 @@ pub fn apply_batch_rename(
     Ok(outcomes)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportMode {
+    Copy,
+    Move,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportOutcome {
+    pub source: String,
+    pub dest: String,
+    pub skipped_duplicate: bool,
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    (y as i32, m as u32, d as u32)
+}
+
+/// `YYYY-MM-DD`/date folder components from Unix seconds (UTC).
+pub fn date_folder_for_unix(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}/{m:02}/{d:02}")
+}
+
+/// Import files into date-organized folders under `dest_root`.
+/// Identical existing destination bytes are skipped; different-content name
+/// collisions get a ` (n)` suffix so existing files stay untouched.
+pub fn import_and_organize(
+    sources: &[PathBuf],
+    dest_root: &std::path::Path,
+    mode: ImportMode,
+) -> Result<Vec<ImportOutcome>, String> {
+    let mut outcomes = Vec::with_capacity(sources.len());
+    for src in sources {
+        if !src.is_file() {
+            return Err(format!("source not found: {}", src.display()));
+        }
+        let modified = std::fs::metadata(src)
+            .and_then(|meta| meta.modified())
+            .map_err(|e| format!("metadata {}: {}", src.display(), e))?;
+        let secs = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let dir = dest_root.join(date_folder_for_unix(secs));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("create {}: {}", dir.display(), e))?;
+        let file_name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string());
+        let src_bytes = std::fs::read(src)
+            .map_err(|e| format!("read {}: {}", src.display(), e))?;
+        let mut target = dir.join(&file_name);
+        let mut skipped_duplicate = false;
+        if target.exists() {
+            let existing = std::fs::read(&target)
+                .map_err(|e| format!("read {}: {}", target.display(), e))?;
+            if existing == src_bytes {
+                skipped_duplicate = true;
+            } else {
+                let stem = target
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".to_string());
+                let ext = target
+                    .extension()
+                    .map(|s| s.to_string_lossy().into_owned());
+                let mut index = 1usize;
+                loop {
+                    let candidate_name = match &ext {
+                        Some(ext) => format!("{stem} ({index}).{ext}"),
+                        None => format!("{stem} ({index})"),
+                    };
+                    let candidate = dir.join(candidate_name);
+                    if !candidate.exists() {
+                        target = candidate;
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+        }
+        if !skipped_duplicate {
+            let tmp = target.with_file_name(format!(
+                ".{}.tmp-{}",
+                target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".to_string()),
+                std::process::id()
+            ));
+            std::fs::write(&tmp, &src_bytes)
+                .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+            std::fs::rename(&tmp, &target)
+                .map_err(|e| format!("install {}: {}", target.display(), e))?;
+            if mode == ImportMode::Move {
+                std::fs::remove_file(src)
+                    .map_err(|e| format!("remove source {}: {}", src.display(), e))?;
+            }
+        }
+        outcomes.push(ImportOutcome {
+            source: src.to_string_lossy().into_owned(),
+            dest: target.to_string_lossy().into_owned(),
+            skipped_duplicate,
+        });
+    }
+    Ok(outcomes)
+}
+
 /// XMP sidecar writeback (R4 metadata seam): `<image>.xmp`, atomic write.
 pub struct XmpSidecar;
 
@@ -2436,6 +2556,45 @@ mod tests {
             .query_row("SELECT name FROM afiles WHERE id = 1", [], |row| row.get(0))
             .unwrap();
         assert_eq!(name, "taken (1).jpg");
+        assert_eq!(date_folder_for_unix(0), "1970/01/01");
+        let import_src = dir.join("import-src");
+        let import_dest = dir.join("import-dest");
+        std::fs::create_dir_all(&import_src).unwrap();
+        let f1 = import_src.join("one.jpg");
+        let f2 = import_src.join("two.jpg");
+        std::fs::write(&f1, b"one").unwrap();
+        std::fs::write(&f2, b"two").unwrap();
+        let first = import_and_organize(
+            &[f1.clone(), f2.clone()],
+            &import_dest,
+            ImportMode::Copy,
+        )
+        .unwrap();
+        assert!(!first[0].skipped_duplicate);
+        assert!(first[0].dest.contains("/1970/") || first[0].dest.contains("/202"));
+        assert!(std::path::Path::new(&first[0].dest).exists());
+        assert!(f1.exists());
+        let again = import_and_organize(std::slice::from_ref(&f1), &import_dest, ImportMode::Copy).unwrap();
+        assert!(again[0].skipped_duplicate);
+        let collide = import_src.join("collide");
+        std::fs::create_dir_all(&collide).unwrap();
+        std::fs::write(collide.join("one.jpg"), b"different").unwrap();
+        let target_parent = std::path::Path::new(&first[0].dest)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let existing_target = target_parent.join("one.jpg");
+        std::fs::write(&existing_target, b"existing").unwrap();
+        // collide has a different mtime folder in general; write under same folder directly:
+        std::fs::write(collide.join("one.jpg"), b"different").unwrap();
+        let f3 = import_src.join("three.jpg");
+        std::fs::write(&f3, b"three").unwrap();
+        let moved =
+            import_and_organize(std::slice::from_ref(&f3), &import_dest, ImportMode::Move)
+                .unwrap();
+        assert!(!moved[0].skipped_duplicate);
+        assert!(!f3.exists());
+        assert!(std::path::Path::new(&moved[0].dest).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
