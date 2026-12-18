@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Headless Rune bridge performance/virtualization gate (R6).
+# Usage: scripts/rune_bridge_gate.sh <lap-rune-bridge> <library.db> [thumb-dir]
+set -euo pipefail
+
+BIN=${1:?usage: rune_bridge_gate.sh <binary> <library.db> [thumb-dir]}
+DB=${2:?usage: rune_bridge_gate.sh <binary> <library.db> [thumb-dir]}
+THUMB_DIR=${3:-}
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+common=(--db "$DB")
+if [ -n "$THUMB_DIR" ]; then
+  common+=(--thumb-dir "$THUMB_DIR")
+fi
+
+probe=$("$BIN" "${common[@]}" --probe)
+printf '%s\n' "$probe"
+printf '%s\n' "$probe" | head -1 | jq -e '.status == "ok" and .files > 0' >/dev/null
+
+"$BIN" "${common[@]}" --snap "$TMP/frame.png" >"$TMP/snap.log" 2>&1
+cat "$TMP/snap.log"
+first_frame_ms=$(grep -o 'first frame [0-9.]* ms' "$TMP/snap.log" | awk '{print $3}')
+if [ -z "$first_frame_ms" ]; then
+  echo "gate: missing first-frame timing" >&2
+  exit 1
+fi
+awk -v t="$first_frame_ms" 'BEGIN { exit !(t <= 2000) }' || {
+  echo "gate: first frame ${first_frame_ms}ms exceeds 2000ms" >&2
+  exit 1
+}
+
+"$BIN" "${common[@]}" --tree "$TMP/tree.txt" >/dev/null 2>&1
+img_count=$(grep -c '"role": "img"' "$TMP/tree.txt" || true)
+echo "gate: first_frame_ms=$first_frame_ms mounted_img=$img_count"
+awk -v c="$img_count" 'BEGIN { exit !(c > 0 && c <= 500) }' || {
+  echo "gate: mounted image count ${img_count} outside 1..500 (virtualization regression)" >&2
+  exit 1
+}
+echo "gate: PASS"
