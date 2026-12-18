@@ -2065,6 +2065,79 @@ where
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DedupScanOutcome {
+    pub groups: usize,
+    pub duplicate_files: usize,
+    pub cancelled: bool,
+}
+
+/// Scan `afiles` for duplicate content groups using stored content hash/id.
+/// `should_cancel` is polled per row; cancellation stops early with
+/// `cancelled=true` and no partial group counts.
+pub fn scan_duplicates<F>(
+    db_path: &std::path::Path,
+    should_cancel: F,
+) -> Result<DedupScanOutcome, String>
+where
+    F: Fn() -> bool,
+{
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open read-only {}: {}", db_path.display(), e))?;
+    let mut cols: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(afiles)")
+            .map_err(|e| format!("table_info afiles: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| format!("table_info rows: {e}"))?;
+        for name in rows {
+            cols.push(name.map_err(|e| format!("column name: {e}"))?);
+        }
+    }
+    let has_ci = cols.iter().any(|c| c == "content_identifier");
+    let has_hash = cols.iter().any(|c| c == "hash");
+    let hash_expr = match (has_ci, has_hash) {
+        (true, true) => "COALESCE(NULLIF(content_identifier,''), NULLIF(hash,''))",
+        (true, false) => "NULLIF(content_identifier,'')",
+        (false, true) => "NULLIF(hash,'')",
+        (false, false) => {
+            return Err("afiles has no content_identifier/hash column".to_string());
+        }
+    };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {hash_expr} FROM afiles WHERE {hash_expr} IS NOT NULL"
+        ))
+        .map_err(|e| format!("prepare dedup scan: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("run dedup scan: {e}"))?;
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for row in rows {
+        if should_cancel() {
+            return Ok(DedupScanOutcome {
+                groups: 0,
+                duplicate_files: 0,
+                cancelled: true,
+            });
+        }
+        let hash = row.map_err(|e| format!("read hash: {e}"))?;
+        *counts.entry(hash).or_insert(0) += 1;
+    }
+    let groups = counts.values().filter(|&&n| n > 1).count();
+    let duplicate_files = counts.values().filter(|&&n| n > 1).sum();
+    Ok(DedupScanOutcome {
+        groups,
+        duplicate_files,
+        cancelled: false,
+    })
+}
+
 pub struct FolderOps;
 
 impl FolderOps {
@@ -3321,6 +3394,22 @@ mod tests {
             .query_row("SELECT total FROM albums WHERE id=2", [], |r| r.get(0))
             .unwrap();
         assert_eq!(total_after, 0);
+        drop(conn_f);
+        let dup_db = dir.join("dups.db");
+        {
+            let conn = rusqlite::Connection::open(&dup_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE afiles(id INTEGER PRIMARY KEY, content_identifier TEXT); \
+                 INSERT INTO afiles VALUES(1,'abc'),(2,'abc'),(3,'xyz'),(4,'abc'),(5,'qq');",
+            )
+            .unwrap();
+        }
+        let scan = scan_duplicates(&dup_db, || false).unwrap();
+        assert_eq!(scan.groups, 1);
+        assert_eq!(scan.duplicate_files, 3);
+        assert!(!scan.cancelled);
+        let cancelled = scan_duplicates(&dup_db, || true).unwrap();
+        assert!(cancelled.cancelled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

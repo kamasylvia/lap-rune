@@ -91,6 +91,8 @@ struct Cli {
     montage_border: u32,
     montage_spacing: u32,
     montage_color: String,
+    dedup_scan: bool,
+    dedup_cancel_after: Option<usize>,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -153,6 +155,8 @@ fn parse_args() -> Result<Cli, String> {
     let mut montage_border: u32 = 0;
     let mut montage_spacing: u32 = 0;
     let mut montage_color = "white".to_string();
+    let mut dedup_scan = false;
+    let mut dedup_cancel_after: Option<usize> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -221,6 +225,15 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--import-move" => {
                 import_move = true;
+            }
+            "--dedup-scan" => {
+                dedup_scan = true;
+            }
+            "--dedup-cancel-after" => {
+                if let Some(value) = args.get(i + 1) {
+                    dedup_cancel_after = value.parse().ok();
+                    i += 1;
+                }
             }
             "--montage-output" => {
                 if let Some(value) = args.get(i + 1) {
@@ -553,6 +566,8 @@ fn parse_args() -> Result<Cli, String> {
         montage_border,
         montage_spacing,
         montage_color,
+        dedup_scan,
+        dedup_cancel_after,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -1590,6 +1605,23 @@ fn main() {
         }
         _ => "Map: (no coordinate)".to_string(),
     };
+    let dedup_line = if cli.dedup_scan {
+        let polls = std::cell::Cell::new(0usize);
+        let cancel_after = cli.dedup_cancel_after;
+        match lap_core::scan_duplicates(&cli.db_path, || {
+            let seen = polls.get() + 1;
+            polls.set(seen);
+            cancel_after.is_some_and(|limit| seen > limit)
+        }) {
+            Ok(outcome) => format!(
+                "DedupScan: groups={} duplicate_files={} cancelled={}",
+                outcome.groups, outcome.duplicate_files, outcome.cancelled
+            ),
+            Err(error) => format!("DedupScan unavailable: {error}"),
+        }
+    } else {
+        String::new()
+    };
     let xmp_line = match cli.xmp_rating {
         Some(rating) => match lap_core::XmpSidecar::write_rating(&cli.thumb_path, rating) {
             Ok(path) => format!("Xmp: rating={rating} path={path}"),
@@ -1914,7 +1946,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{metadata_line}\n{tag_op_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{metadata_line}\n{tag_op_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
