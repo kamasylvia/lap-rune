@@ -1202,6 +1202,131 @@ impl CalendarQueryBackend for SqliteCalendarQuery {
     }
 }
 
+/// Viewer playback timeline state (R3 controls seam; pure, no media I/O).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackState {
+    pub duration_ms: u64,
+    pub position_ms: u64,
+    pub playing: bool,
+}
+
+impl PlaybackState {
+    pub fn new(duration_ms: u64) -> Self {
+        Self {
+            duration_ms,
+            position_ms: 0,
+            playing: false,
+        }
+    }
+
+    pub fn play(&mut self) {
+        self.playing = true;
+    }
+
+    pub fn pause(&mut self) {
+        self.playing = false;
+    }
+
+    pub fn toggle(&mut self) {
+        self.playing = !self.playing;
+    }
+
+    pub fn seek_ms(&mut self, position_ms: u64) {
+        self.position_ms = position_ms.min(self.duration_ms);
+    }
+
+    pub fn seek_fraction(&mut self, fraction: f64) {
+        let clamped = fraction.clamp(0.0, 1.0);
+        self.position_ms = (self.duration_ms as f64 * clamped).round() as u64;
+    }
+
+    pub fn advance(&mut self, elapsed_ms: u64) {
+        if !self.playing {
+            return;
+        }
+        self.position_ms = self.position_ms.saturating_add(elapsed_ms);
+        if self.position_ms >= self.duration_ms {
+            self.position_ms = self.duration_ms;
+            self.playing = false;
+        }
+    }
+
+    pub fn progress(&self) -> f64 {
+        if self.duration_ms == 0 {
+            0.0
+        } else {
+            self.position_ms as f64 / self.duration_ms as f64
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LivePair {
+    pub image_id: i64,
+    pub video_id: i64,
+    pub content_id: Option<String>,
+}
+
+/// Live Photo pairing read backend (R3): still image -> paired MOV.
+pub trait LivePhotoBackend {
+    fn live_photo_pairs(&self) -> Result<Vec<LivePair>, String>;
+}
+
+/// Read-only Live Photo pairs from `afiles.live_photo_video_id`.
+pub struct SqliteLivePhotoQuery {
+    db_path: PathBuf,
+}
+
+impl SqliteLivePhotoQuery {
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+        }
+    }
+}
+
+impl LivePhotoBackend for SqliteLivePhotoQuery {
+    fn live_photo_pairs(&self) -> Result<Vec<LivePair>, String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite::Connection::open_with_flags(&self.db_path, flags)
+            .map_err(|e| format!("open read-only {}: {}", self.db_path.display(), e))?;
+        if !table_exists(&conn, "afiles")?
+            || !table_has_column(&conn, "afiles", "live_photo_video_id")?
+        {
+            return Ok(Vec::new());
+        }
+        let cid_expr = if table_has_column(&conn, "afiles", "content_identifier")? {
+            "content_identifier"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT id, live_photo_video_id, {cid_expr} FROM afiles \
+             WHERE live_photo_video_id IS NOT NULL ORDER BY id ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare live-photo query: {}", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(LivePair {
+                    image_id: row.get(0)?,
+                    video_id: row.get(1)?,
+                    content_id: row.get(2)?,
+                })
+            })
+            .map_err(|e| format!("run live-photo query: {}", e))?;
+        let mut pairs = Vec::new();
+        for pair in rows {
+            pairs.push(pair.map_err(|e| format!("read live-photo row: {}", e))?);
+        }
+        Ok(pairs)
+    }
+}
+
 /// Long-running thumbnail-cache migration backend (cancellable by operation id).
 pub trait ThumbnailMigrationBackend {
     fn thumbnail_cache_migration_count(&self) -> Result<u64, String>;
@@ -1378,6 +1503,36 @@ mod tests {
             )
             .unwrap();
         }
+        let mut playback = PlaybackState::new(10_000);
+        assert_eq!(playback.progress(), 0.0);
+        playback.play();
+        playback.advance(250);
+        assert_eq!(playback.position_ms, 250);
+        playback.seek_fraction(0.5);
+        assert_eq!(playback.position_ms, 5_000);
+        playback.advance(99_999);
+        assert_eq!(playback.position_ms, 10_000);
+        assert!(!playback.playing);
+        playback.toggle();
+        playback.pause();
+        assert!(!playback.playing);
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let _ = conn.execute("ALTER TABLE afiles ADD COLUMN content_identifier TEXT", []);
+            let _ = conn.execute("ALTER TABLE afiles ADD COLUMN live_photo_video_id INTEGER", []);
+            conn.execute(
+                "UPDATE afiles SET content_identifier='cid-1', live_photo_video_id=2 WHERE id=1",
+                [],
+            )
+            .unwrap();
+        }
+        let live_pairs = SqliteLivePhotoQuery::new(&db_path)
+            .live_photo_pairs()
+            .unwrap();
+        assert_eq!(live_pairs.len(), 1);
+        assert_eq!(live_pairs[0].image_id, 1);
+        assert_eq!(live_pairs[0].video_id, 2);
+        assert_eq!(live_pairs[0].content_id.as_deref(), Some("cid-1"));
         let calendar = SqliteCalendarQuery::new(&db_path)
             .list_calendar_months()
             .unwrap();

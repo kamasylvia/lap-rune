@@ -513,6 +513,68 @@ fn main() {
         }
         Err(error) => format!("Motion unavailable: {error}"),
     };
+    let playback_line = {
+        let clip = PathBuf::from("/tmp/lap-motion-clip.mp4");
+        if !clip.exists() {
+            "Playback: (no motion clip)".to_string()
+        } else {
+            let ffprobe =
+                PathBuf::from("src-tauri/resources/ffmpeg/ffprobe-aarch64-apple-darwin");
+            match std::process::Command::new(&ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&clip)
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    match text.trim().parse::<f64>() {
+                        Ok(seconds) if seconds >= 0.0 => {
+                            let duration_ms = (seconds * 1000.0).round() as u64;
+                            let mut playback = lap_core::PlaybackState::new(duration_ms);
+                            playback.play();
+                            playback.advance(250);
+                            playback.seek_fraction(0.5);
+                            format!(
+                                "Playback: {}/{}ms playing={} progress={:.2}",
+                                playback.position_ms,
+                                playback.duration_ms,
+                                playback.playing,
+                                playback.progress()
+                            )
+                        }
+                        _ => format!("Playback unavailable: bad ffprobe duration {:?}", text.trim()),
+                    }
+                }
+                Ok(out) => format!(
+                    "Playback unavailable: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                Err(error) => format!("Playback unavailable: {error}"),
+            }
+        }
+    };
+    let live_line =
+        match lap_core::LivePhotoBackend::live_photo_pairs(&lap_core::SqliteLivePhotoQuery::new(
+            &cli.db_path,
+        )) {
+            Ok(pairs) => match pairs.first() {
+                Some(pair) => format!(
+                    "LivePair: {} paired (first image {} -> video {})",
+                    pairs.len(),
+                    pair.image_id,
+                    pair.video_id
+                ),
+                None => "LivePair: 0 paired".to_string(),
+            },
+            Err(error) => format!("LivePair unavailable: {error}"),
+        };
     let map_line = match (cli.map_lat, cli.map_lon) {
         (Some(lat), Some(lon)) => {
             let (x, y) = lap_core::latlon_to_tile(lat, lon, cli.map_zoom);
@@ -606,7 +668,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{motion_line}\n{map_line}\n{rename_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{motion_line}\n{playback_line}\n{live_line}\n{map_line}\n{rename_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
