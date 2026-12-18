@@ -85,6 +85,14 @@ struct Cli {
     ai_status: bool,
     model_dir: Option<PathBuf>,
     ai_install: Option<String>,
+    ai_download: Option<String>,
+    ai_base_url: Option<String>,
+    ai_cancel_after: Option<u64>,
+    drop_paths: Option<String>,
+    drop_dest: Option<PathBuf>,
+    handle_arg: Option<String>,
+    paste_text: Option<String>,
+    open_url: Option<String>,
     index_album: Option<i64>,
     index_cancel_after: Option<u64>,
     thumb_maint: Option<String>,
@@ -199,6 +207,14 @@ fn parse_args() -> Result<Cli, String> {
     let mut ai_status = false;
     let mut model_dir: Option<PathBuf> = None;
     let mut ai_install: Option<String> = None;
+    let mut ai_download: Option<String> = None;
+    let mut ai_base_url: Option<String> = None;
+    let mut ai_cancel_after: Option<u64> = None;
+    let mut drop_paths: Option<String> = None;
+    let mut drop_dest: Option<PathBuf> = None;
+    let mut handle_arg: Option<String> = None;
+    let mut paste_text: Option<String> = None;
+    let mut open_url: Option<String> = None;
     let mut index_album: Option<i64> = None;
     let mut index_cancel_after: Option<u64> = None;
     let mut thumb_maint: Option<String> = None;
@@ -762,11 +778,44 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--ai-download" => {
+                if let Some(value) = args.get(i + 1) {
+                    ai_download = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--ai-base-url" => {
+                if let Some(value) = args.get(i + 1) {
+                    ai_base_url = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--ai-cancel-after" => {
+                if let Some(value) = args.get(i + 1) {
+                    ai_cancel_after = value.parse().ok();
+                    i += 1;
+                }
+            }
             "--thumb-maint" => {
                 if let Some(value) = args.get(i + 1) {
                     thumb_maint = Some(value.clone());
                     i += 1;
                 }
+            }
+            "--drop-paths" => {
+                if let Some(value) = args.get(i + 1) { drop_paths = Some(value.clone()); i += 1; }
+            }
+            "--drop-dest" => {
+                if let Some(value) = args.get(i + 1) { drop_dest = Some(PathBuf::from(value)); i += 1; }
+            }
+            "--handle-arg" => {
+                if let Some(value) = args.get(i + 1) { handle_arg = Some(value.clone()); i += 1; }
+            }
+            "--paste-text" => {
+                if let Some(value) = args.get(i + 1) { paste_text = Some(value.clone()); i += 1; }
+            }
+            "--open-url" => {
+                if let Some(value) = args.get(i + 1) { open_url = Some(value.clone()); i += 1; }
             }
             "--index-album" => {
                 if let Some(value) = args.get(i + 1) {
@@ -925,6 +974,14 @@ fn parse_args() -> Result<Cli, String> {
         ai_status,
         model_dir,
         ai_install,
+        ai_download,
+        ai_base_url,
+        ai_cancel_after,
+        drop_paths,
+        drop_dest,
+        handle_arg,
+        paste_text,
+        open_url,
         index_album,
         index_cancel_after,
         thumb_maint,
@@ -4284,6 +4341,76 @@ fn main() {
     } else {
         "AiStatus: not requested".to_string()
     };
+    let native_line = if let Some(paths) = &cli.drop_paths {
+        let list: Vec<PathBuf> = paths.split(';').filter(|p| !p.trim().is_empty()).map(PathBuf::from).collect();
+        match &cli.drop_dest {
+            Some(dest) => {
+                let rejected = list.iter().filter(|p| !p.is_file()).count();
+                let valid: Vec<PathBuf> = list.iter().filter(|p| p.is_file()).cloned().collect();
+                match lap_core::import_and_organize(&valid, dest, lap_core::ImportMode::Copy) {
+                    Ok(out) => format!(
+                        "DropImport: dropped={} accepted={} rejected={} imported={} skipped={} dest={}",
+                        list.len(), valid.len(), rejected,
+                        out.iter().filter(|o| !o.skipped_duplicate).count(),
+                        out.iter().filter(|o| o.skipped_duplicate).count(), dest.display()
+                    ),
+                    Err(error) => format!("DropImport unavailable: {error}"),
+                }
+            }
+            None => "DropImport unavailable: missing --drop-dest".to_string(),
+        }
+    } else if let Some(arg) = &cli.handle_arg {
+        let path = Path::new(arg);
+        if path.is_file() {
+            format!("HandleArg: kind=file accepted=true value={arg}")
+        } else if path.is_dir() {
+            format!("HandleArg: kind=directory accepted=true value={arg}")
+        } else if arg.starts_with("http://") || arg.starts_with("https://") {
+            let rest = arg.split_once("://").map(|(_, r)| r).unwrap_or(arg);
+            let host = rest.split('/').next().unwrap_or("");
+            format!("HandleArg: kind=url host={host} accepted=true value={arg}")
+        } else {
+            format!("HandleArg: kind=invalid accepted=false value={arg}")
+        }
+    } else if let Some(text) = &cli.paste_text {
+        let mut accepted = Vec::new();
+        let mut rejected = Vec::new();
+        for raw in text.split(['\n', ';']) {
+            let p = raw.trim().trim_matches('"').trim_matches('\'');
+            if p.is_empty() { continue; }
+            if Path::new(p).exists() { accepted.push(p.to_string()); } else { rejected.push(p.to_string()); }
+        }
+        format!(
+            "PastePath: accepted={} rejected={} paths=[{}] rejected_paths=[{}]",
+            accepted.len(), rejected.len(), accepted.join(","), rejected.join(",")
+        )
+    } else if let Some(url) = &cli.open_url {
+        if let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) {
+            let scheme = if url.starts_with("https://") { "https" } else { "http" };
+            let host = rest.split('/').next().unwrap_or("");
+            format!("OpenUrl: accepted=true scheme={scheme} host={host} value={url}")
+        } else {
+            format!("OpenUrl: accepted=false reason=unsupported-scheme value={url}")
+        }
+    } else {
+        "NativeSeam: not requested".to_string()
+    };
+    let ai_download_line = if let Some(spec) = &cli.ai_download {
+        let (name, url_spec) = match spec.split_once(':') {
+            Some((name, rest)) => (name, rest.strip_prefix("//").map(|r| format!("http://{r}")).unwrap_or_else(|| rest.to_string())),
+            None => (spec.as_str(), cli.ai_base_url.clone().unwrap_or_default()),
+        };
+        let model_dir = cli.model_dir.clone().unwrap_or_else(|| PathBuf::from("src-tauri/resources/models"));
+        let cancel_after = cli.ai_cancel_after;
+        match lap_core::ai_download_model_url(&url_spec, &model_dir, name, None, |written| {
+            cancel_after.is_some_and(|limit| written >= limit)
+        }) {
+            Ok(bytes) => format!("AiDownload: name={name} bytes={bytes} dir={}", model_dir.display()),
+            Err(error) => format!("AiDownload unavailable: {error}"),
+        }
+    } else {
+        "AiDownload: not requested".to_string()
+    };
     let thumb_maint_line = if let Some(spec) = &cli.thumb_maint {
         match spec.as_str() {
             "size" => match &cli.cache_root {
@@ -4599,7 +4726,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{thumb_maint_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{native_line}\n{thumb_maint_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
@@ -4902,6 +5029,11 @@ fn main() {
         || cli.person_op.is_some()
         || cli.ai_status
         || cli.ai_install.is_some()
+        || cli.ai_download.is_some()
+        || cli.drop_paths.is_some()
+        || cli.handle_arg.is_some()
+        || cli.paste_text.is_some()
+        || cli.open_url.is_some()
         || cli.thumb_maint.is_some()
         || cli.index_album.is_some()
         || !cli.import_files.is_empty()

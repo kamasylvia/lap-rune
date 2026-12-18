@@ -4355,6 +4355,131 @@ pub fn ai_install_model(
     Ok(bytes.len() as u64)
 }
 
+/// Download an AI model over an injectable HTTP (or file://) URL seam.
+/// Saves to `model_dir/name` atomically; cancellation or validation failure
+/// removes the temp file and leaves any existing destination untouched.
+pub fn ai_download_model_url<F>(
+    base_or_url: &str,
+    model_dir: &std::path::Path,
+    name: &str,
+    expected_sha256: Option<&str>,
+    cancel: F,
+) -> Result<u64, String>
+where
+    F: Fn(u64) -> bool,
+{
+    if !matches!(
+        name,
+        "vision_model.onnx" | "text_model.onnx" | "tokenizer.json" | "det_500m.onnx" | "w600k_mbf.onnx"
+    ) {
+        return Err(format!("unsupported model file: {name}"));
+    }
+    std::fs::create_dir_all(model_dir)
+        .map_err(|e| format!("create model dir {}: {e}", model_dir.display()))?;
+    let suffix = format!("/{name}");
+    let is_full = (base_or_url.starts_with("http://") || base_or_url.starts_with("file://"))
+        && base_or_url.ends_with(&suffix);
+    let url = if is_full {
+        base_or_url.to_string()
+    } else {
+        format!("{}/{}", base_or_url.trim_end_matches('/'), name)
+    };
+    let tmp = model_dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut written = 0u64;
+    let write_chunk = |file: &mut std::fs::File, bytes: &[u8], written: &mut u64| -> Result<(), String> {
+        use std::io::Write;
+        if cancel(*written) {
+            return Err(format!("cancelled after {written} bytes"));
+        }
+        file.write_all(bytes).map_err(|e| format!("write model temp: {e}"))?;
+        *written += bytes.len() as u64;
+        if cancel(*written) {
+            return Err(format!("cancelled after {written} bytes"));
+        }
+        Ok(())
+    };
+    let result: Result<(), String> = (|| {
+        use std::io::{Read, Write};
+        let mut file = std::fs::File::create(&tmp).map_err(|e| format!("create model temp: {e}"))?;
+        if let Some(path) = url.strip_prefix("file://") {
+            let mut src = std::fs::File::open(path).map_err(|e| format!("open file url {path}: {e}"))?;
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = src.read(&mut buf).map_err(|e| format!("read file url: {e}"))?;
+                if n == 0 { break; }
+                write_chunk(&mut file, &buf[..n], &mut written)?;
+            }
+        } else {
+            let rest = url.strip_prefix("http://")
+                .ok_or_else(|| format!("unsupported model URL for {name}; use http:// or file:// test seam"))?;
+            let (host_port, path) = rest.split_once('/').ok_or_else(|| format!("bad model URL: {url}"))?;
+            let mut stream = std::net::TcpStream::connect(host_port)
+                .map_err(|e| format!("connect {host_port}: {e}"))?;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            write!(stream, "GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
+                .map_err(|e| format!("write HTTP request: {e}"))?;
+            let mut buf = [0u8; 8192];
+            let mut pending = Vec::new();
+            let mut expected_len: Option<u64> = None;
+            loop {
+                let n = stream.read(&mut buf).map_err(|e| format!("read HTTP headers: {e}"))?;
+                if n == 0 { return Err("empty HTTP response".to_string()); }
+                pending.extend_from_slice(&buf[..n]);
+                if let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&pending[..pos]).to_string();
+                    let first = headers.lines().next().unwrap_or("");
+                    if !first.contains(" 200") {
+                        return Err(format!("HTTP status: {first}"));
+                    }
+                    for line in headers.lines() {
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            expected_len = v.trim().parse().ok();
+                        }
+                    }
+                    let body_start = pos + 4;
+                    let body: Vec<u8> = pending[body_start..].to_vec();
+                    pending.clear();
+                    if !body.is_empty() {
+                        write_chunk(&mut file, &body, &mut written)?;
+                    }
+                    break;
+                }
+            }
+            loop {
+                let n = stream.read(&mut buf).map_err(|e| format!("read HTTP body: {e}"))?;
+                if n == 0 { break; }
+                write_chunk(&mut file, &buf[..n], &mut written)?;
+            }
+            if let Some(len) = expected_len
+                && len != written
+            {
+                return Err(format!("size mismatch: expected {len}, got {written}"));
+            }
+        }
+        file.flush().map_err(|e| format!("flush model temp: {e}"))?;
+        if written == 0 {
+            return Err("empty model download".to_string());
+        }
+        if let Some(expected) = expected_sha256 {
+            use sha2::{Digest, Sha256};
+            let bytes = std::fs::read(&tmp).map_err(|e| format!("hash model temp: {e}"))?;
+            let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+            if got != expected.to_ascii_lowercase() {
+                return Err(format!("sha256 mismatch: expected {expected}, got {got}"));
+            }
+        }
+        std::fs::rename(&tmp, model_dir.join(name)).map_err(|e| format!("install model: {e}"))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(written)
+}
+
 pub struct TagStore;
 
 impl TagStore {
