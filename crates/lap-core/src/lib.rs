@@ -821,6 +821,25 @@ pub fn tone_map_10bit(sample: u16) -> u8 {
     ((clamped * 255 + 511) / 1023) as u8
 }
 
+/// Convert little-endian RGB48 (16-bit/channel) frames to RGB8 via
+/// top-10-bit extraction + `tone_map_10bit`; trailing partial pixel dropped.
+pub fn tone_map_rgb48le(raw: &[u8]) -> Vec<u8> {
+    raw.as_chunks::<6>()
+        .0
+        .iter()
+        .flat_map(|px| {
+            let r = u16::from_le_bytes([px[0], px[1]]) >> 6;
+            let g = u16::from_le_bytes([px[2], px[3]]) >> 6;
+            let b = u16::from_le_bytes([px[4], px[5]]) >> 6;
+            [
+                tone_map_10bit(r),
+                tone_map_10bit(g),
+                tone_map_10bit(b),
+            ]
+        })
+        .collect()
+}
+
 /// Offset of an embedded MP4 (`ftyp` box) appended after JPEG EOI, used by
 /// Motion Photo files. Returns `None` for plain JPEGs.
 pub fn embedded_mp4_offset(bytes: &[u8]) -> Option<usize> {
@@ -1852,6 +1871,8 @@ mod tests {
         assert_eq!(tone_map_10bit(1023), 255);
         assert_eq!(tone_map_10bit(1024), 255);
         assert_eq!(tone_map_10bit(512), 128);
+        let rgb48 = [0xFF, 0xFF, 0x00, 0x00, 0xC0, 0xFF];
+        assert_eq!(tone_map_rgb48le(&rgb48), vec![255, 0, 255]);
         let motion_path = dir.join("motion.jpg");
         let mut motion_bytes = vec![
             0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0x40, 0x00, 0x30, 0x00,

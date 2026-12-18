@@ -734,6 +734,46 @@ fn main() {
         ),
         Err(error) => format!("Media unavailable: {error}"),
     };
+    let ffmpeg_bin = format!(
+        "src-tauri/resources/ffmpeg/ffmpeg-{}-apple-darwin",
+        if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "x86_64"
+        }
+    );
+    let hdr_line = match std::fs::read(&cli.thumb_path)
+        .ok()
+        .and_then(|bytes| lap_core::png_header(&bytes).map(|(_, _, bits, _)| bits))
+    {
+        Some(bits) if bits > 8 => {
+            match std::process::Command::new(&ffmpeg_bin)
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&cli.thumb_path)
+                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb48le", "pipe:1"])
+                .output()
+            {
+                Ok(out) if out.status.success() && out.stdout.len() >= 6 => {
+                    let mapped = lap_core::tone_map_rgb48le(&out.stdout);
+                    let first = mapped.get(0..3).unwrap_or(&[0, 0, 0]);
+                    format!(
+                        "Hdr: {}-bit rgb48le -> rgb8 pixels={} first=({},{},{})",
+                        bits,
+                        mapped.len() / 3,
+                        first[0],
+                        first[1],
+                        first[2]
+                    )
+                }
+                Ok(out) => format!(
+                    "Hdr unavailable: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                Err(error) => format!("Hdr unavailable: {error}"),
+            }
+        }
+        _ => "Hdr: sdr".to_string(),
+    };
     let motion_line = match std::fs::read(&cli.thumb_path) {
         Ok(bytes) => {
             let out = PathBuf::from("/tmp/lap-motion-clip.mp4");
@@ -1027,7 +1067,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{motion_line}\n{playback_line}\n{live_line}\n{map_line}\n{rename_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{playback_line}\n{live_line}\n{map_line}\n{rename_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
@@ -1109,7 +1149,7 @@ fn main() {
     let state_video = video.clone();
     let mut video_poster: Option<Image> = None;
     if video.is_some() {
-        let ffmpeg = "src-tauri/resources/ffmpeg/ffmpeg-aarch64-apple-darwin";
+        let ffmpeg = ffmpeg_bin.as_str();
         let poster_path = "/tmp/lap-motion-poster.png";
         let poster_ok = std::process::Command::new(ffmpeg)
             .args(["-y", "-i", clip_path, "-frames:v", "1", poster_path])
