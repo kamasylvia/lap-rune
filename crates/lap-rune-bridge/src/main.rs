@@ -22,15 +22,14 @@ use std::time::Duration;
 
 use lap_core::{
     AdvancedStatusBackend, AlbumQueryBackend, BasicEditor, EditPlan, EditPlanBackend,
-    FileInfoBackend, FileQueryBackend, FilesQuery,
-    FileOpsBackend, FormatSniffer, FsFileOps, MediaProbeBackend, ReleaseManifestBackend,
-    SqliteAdvancedStatus,
-    SqliteAlbumQuery, SqliteFileInfo, SqliteFileQuery, StaticReleaseManifest,
+    FileInfoBackend, FileQueryBackend, FileRecord, FilesQuery, FileOpsBackend, FormatSniffer,
+    FsFileOps, MediaProbeBackend, ReleaseManifestBackend, SqliteAdvancedStatus, SqliteAlbumQuery,
+    SqliteFileInfo, SqliteFileQuery, StaticReleaseManifest,
 };
 use lap_rune::service::LapService;
 use rune::{
-    App, AppSpec, ColorScheme, Cx, El, Image, ImageCache, PresentedOutcome, SurfaceFit, Tx, col,
-    row, text,
+    App, AppSpec, ColorScheme, Cx, El, Image, ImageCache, PresentedOutcome, ScrollSpec,
+    SurfaceFit, Tx, col, row, text,
 };
 
 struct Cli {
@@ -97,6 +96,7 @@ struct AppState {
     finished: Cell<bool>,
     images: Rc<Vec<Image>>,
     sidebar: Rc<str>,
+    records: Rc<Vec<FileRecord>>,
 }
 
 fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
@@ -108,12 +108,13 @@ fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
     s.finished.set(true);
     let mut payload = String::new();
     payload.push_str(&format!(
-        "{{\"status\":\"ok\",\"lines\":{},\"albums\":{}}}\n",
+        "{{\"status\":\"ok\",\"lines\":{},\"albums\":{},\"files\":{}}}\n",
         s.lines.lines().count(),
         s.lines
             .lines()
             .filter(|line| line.starts_with("Album "))
-            .count()
+            .count(),
+        s.records.len()
     ));
     payload.push_str(&format!(
         "{{\"job\":\"{}\"}}\n",
@@ -133,13 +134,37 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     for line in s.lines.lines() {
         column = column.child(text(line.to_string()));
     }
-    let mut strip = row().gap(8.0);
-    for image in s.images.iter() {
-        let mut preview = rune::el().w(200.0).h(150.0).role("img");
-        preview = preview.pixels_fit(image.pixels(), SurfaceFit::Fit);
-        strip = strip.child(preview);
-    }
-    column = column.child(strip);
+    let grid = col()
+        .key("file-grid")
+        .w_full()
+        .gap(8.0)
+        .virtual_grid(
+            s.records.len(),
+            (160.0, 140.0),
+            |s: &AppState, i| std::borrow::Cow::Owned(format!("file-{}", s.records[i].id)),
+            |s: &AppState, i| {
+                let record = &s.records[i];
+                let mut cell_el = col()
+                    .size(160.0, 140.0)
+                    .padding(4.0)
+                    .gap(4.0)
+                    .child(text(format!("#{} {}", record.id, record.name)));
+                if let Some(image) = s.images.first() {
+                    let mut preview = rune::el().w(148.0).h(100.0).role("img");
+                    preview = preview.pixels_fit(image.pixels(), SurfaceFit::Fit);
+                    cell_el = cell_el.child(preview);
+                }
+                cell_el
+            },
+        );
+    column = column.child(
+        col()
+            .key("file-scroll")
+            .w_full()
+            .h(420.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(grid),
+    );
     column = column.child(text(s.job_status.borrow().clone()));
     row()
         .child(row().child(sidebar).child(column))
@@ -217,7 +242,7 @@ fn main() {
     let backend = SqliteFileQuery::new(&cli.db_path);
     let query = FilesQuery {
         offset: 0,
-        limit: 12,
+        limit: 10_000,
     };
     let records = match backend.query_files(&query) {
         Ok(records) => records,
@@ -292,7 +317,7 @@ fn main() {
     lines.push_str(&format!(
         "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{rename_line}\n{edit_line}"
     ));
-    for record in &records {
+    for record in records.iter().take(12) {
         lines.push_str(&format!(
             "\n#{} {} {}x{:?}",
             record.id,
@@ -319,6 +344,7 @@ fn main() {
     let state_lines: Rc<str> = Rc::from(lines);
     let state_job_status = job_status.clone();
     let state_images: Rc<Vec<Image>> = Rc::new(images);
+    let state_records: Rc<Vec<FileRecord>> = Rc::new(records);
 
     let spec = AppSpec {
         poll: Some(poll),
@@ -338,6 +364,7 @@ fn main() {
             finished: Cell::new(false),
             images: state_images.clone(),
             sidebar: sidebar_lines_init.clone(),
+            records: state_records.clone(),
         },
     )
     .run();
