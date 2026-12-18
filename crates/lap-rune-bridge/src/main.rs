@@ -42,6 +42,7 @@ struct Cli {
     library_id: String,
     search: Option<String>,
     scroll_y: f32,
+    bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
     passthrough: Vec<String>,
@@ -56,6 +57,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut scroll_y = 0.0_f32;
     let mut cache_root: Option<PathBuf> = None;
     let mut library_id = "default".to_string();
+    let mut bench_scroll = false;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -98,6 +100,7 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--bench-scroll" => bench_scroll = true,
             "--demo-migration-count" => demo_migration_count = true,
             other => {
                 passthrough.push(other.to_string());
@@ -132,6 +135,7 @@ fn parse_args() -> Result<Cli, String> {
         library_id,
         search,
         scroll_y,
+        bench_scroll,
         probe,
         demo_migration_count,
         passthrough,
@@ -143,11 +147,18 @@ struct AppState {
     job_status: Rc<RefCell<String>>,
     finished: Cell<bool>,
     images: Rc<Vec<Image>>,
-    thumb_images: Rc<Vec<Option<Image>>>,
+    thumb_paths: Rc<Vec<Option<PathBuf>>>,
+    thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
+    image_cache: Rc<ImageCache>,
     sidebar: Rc<str>,
     records: Rc<Vec<FileRecord>>,
     scroll_y: f32,
     scrolled: Cell<bool>,
+    bench_scroll: bool,
+    bench_step: Cell<usize>,
+    bench_waiting: Cell<bool>,
+    bench_last: Cell<Option<std::time::Instant>>,
+    bench_ms: Rc<RefCell<Vec<f64>>>,
 }
 
 fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
@@ -169,13 +180,66 @@ fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
             .filter(|line| line.starts_with("Album "))
             .count(),
         s.records.len(),
-        s.thumb_images.iter().filter(|image| image.is_some()).count()
+        s.thumb_cache
+            .borrow()
+            .values()
+            .filter(|image| image.is_some())
+            .count()
     ));
     payload.push_str(&format!(
         "{{\"job\":\"{}\"}}\n",
         s.job_status.borrow().replace('"', "'")
     ));
     print!("{payload}");
+    let _ = std::io::stdout().flush();
+    tx.quit();
+}
+
+fn on_bench_presented(s: &mut AppState, _outcome: PresentedOutcome, tx: &mut Tx) {
+    s.bench_waiting.set(false);
+    if s.finished.get() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if let Some(last) = s.bench_last.take() {
+        s.bench_ms
+            .borrow_mut()
+            .push(now.duration_since(last).as_secs_f64() * 1000.0);
+    }
+    s.bench_last.set(Some(now));
+    const POSITIONS: &[f32] = &[0.0, 50_000.0, 120_000.0, 200_000.0, 320_000.0, 50_000.0, 0.0];
+    let step = s.bench_step.get();
+    if step < POSITIONS.len() {
+        s.bench_step.set(step + 1);
+        tx.scroll_to_instant("file-scroll", 0.0, POSITIONS[step]);
+        s.bench_waiting.set(true);
+        tx.after_presented(on_bench_presented);
+        tx.wake_after(Duration::ZERO);
+        return;
+    }
+    s.finished.set(true);
+    let mut times = s.bench_ms.borrow().clone();
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let max_ms = times.last().copied().unwrap_or(0.0);
+    let p50_ms = if times.is_empty() {
+        0.0
+    } else {
+        times[times.len() / 2]
+    };
+    let thumbs = s
+        .thumb_cache
+        .borrow()
+        .values()
+        .filter(|image| image.is_some())
+        .count();
+    println!(
+        "{{\"bench_frames\":{},\"max_ms\":{:.2},\"p50_ms\":{:.2},\"files\":{},\"thumbs\":{}}}",
+        times.len(),
+        max_ms,
+        p50_ms,
+        s.records.len(),
+        thumbs
+    );
     let _ = std::io::stdout().flush();
     tx.quit();
 }
@@ -204,18 +268,29 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .padding(4.0)
                     .gap(4.0)
                     .child(text(format!("#{} {}", record.id, record.name)));
-                let chosen = s
-                    .thumb_images
-                    .get(i)
-                    .and_then(|image| image.as_ref())
-                    .or_else(|| {
-                        if s.images.is_empty() {
-                            None
-                        } else {
-                            Some(&s.images[(record.id.max(0) as usize) % s.images.len()])
+                let mut shown = false;
+                if let Some(path) = s.thumb_paths.get(i).and_then(|path| path.as_ref()) {
+                    let mut cache = s.thumb_cache.borrow_mut();
+                    let loaded = cache.entry(path.clone()).or_insert_with(|| {
+                        for candidate in [path.clone(), path.with_extension("png")] {
+                            if let Ok(bytes) = std::fs::read(&candidate) {
+                                let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+                                let image = s.image_cache.load_scaled(bytes, 200.0, 2.0);
+                                let _ = image.wait();
+                                return Some(image);
+                            }
                         }
+                        None
                     });
-                if let Some(image) = chosen {
+                    if let Some(image) = loaded {
+                        let mut preview = rune::el().w(148.0).h(100.0).role("img");
+                        preview = preview.pixels_fit(image.pixels(), SurfaceFit::Fit);
+                        cell_el = cell_el.child(preview);
+                        shown = true;
+                    }
+                }
+                if !shown && !s.images.is_empty() {
+                    let image = &s.images[(record.id.max(0) as usize) % s.images.len()];
                     let mut preview = rune::el().w(148.0).h(100.0).role("img");
                     preview = preview.pixels_fit(image.pixels(), SurfaceFit::Fit);
                     cell_el = cell_el.child(preview);
@@ -269,6 +344,14 @@ fn run_migration_job(service: LapService, status: Rc<RefCell<String>>) {
 }
 
 fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
+    if s.bench_scroll {
+        if !s.finished.get() && !s.bench_waiting.get() {
+            s.bench_waiting.set(true);
+            tx.after_presented(on_bench_presented);
+            tx.wake_after(Duration::ZERO);
+        }
+        return false;
+    }
     if !s.finished.get() {
         if s.scroll_y > 0.0 && !s.scrolled.get() {
             s.scrolled.set(true);
@@ -477,11 +560,11 @@ fn main() {
         }
     }
     let mut images: Vec<Image> = Vec::new();
-    let cache = ImageCache::new(Arc::new(|| {}));
+    let image_cache = Rc::new(ImageCache::new(Arc::new(|| {})));
     for path in image_paths.iter().take(64) {
         if let Ok(bytes) = std::fs::read(path) {
             let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
-            let image = cache.load_scaled(bytes, 200.0, 2.0);
+            let image = image_cache.load_scaled(bytes, 200.0, 2.0);
             let _ = image.wait();
             images.push(image);
         }
@@ -490,31 +573,23 @@ fn main() {
     let state_lines: Rc<str> = Rc::from(lines);
     let state_job_status = job_status.clone();
     let state_images: Rc<Vec<Image>> = Rc::new(images);
-    let mut thumb_images: Vec<Option<Image>> = vec![None; records.len()];
-    if let Some(root) = &cli.cache_root {
-        let cache = ImageCache::new(Arc::new(|| {}));
-        for (index, record) in records.iter().enumerate().take(256) {
-            let (Some(key), Some(album_id)) = (&record.thumb_key, record.album_id) else {
-                continue;
+    let thumb_paths: Vec<Option<PathBuf>> = records
+        .iter()
+        .map(|record| {
+            let (Some(root), Some(key), Some(album_id)) =
+                (&cli.cache_root, &record.thumb_key, record.album_id)
+            else {
+                return None;
             };
-            for ext in ["jpg", "png"] {
-                let Ok(path) =
-                    lap_core::thumb_cache_path(root, &cli.library_id, album_id, key, ext)
-                else {
-                    continue;
-                };
-                if let Ok(bytes) = std::fs::read(&path) {
-                    let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
-                    let image = cache.load_scaled(bytes, 200.0, 2.0);
-                    let _ = image.wait();
-                    thumb_images[index] = Some(image);
-                    break;
-                }
-            }
-        }
-    }
-    let state_thumb_images: Rc<Vec<Option<Image>>> = Rc::new(thumb_images);
+            lap_core::thumb_cache_path(root, &cli.library_id, album_id, key, "jpg").ok()
+        })
+        .collect();
+    let state_thumb_paths: Rc<Vec<Option<PathBuf>>> = Rc::new(thumb_paths);
+    let state_thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>> =
+        Rc::new(RefCell::new(std::collections::HashMap::new()));
     let state_records: Rc<Vec<FileRecord>> = Rc::new(records);
+    let bench_scroll = cli.bench_scroll;
+    let bench_ms: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
     let scroll_y = cli.scroll_y;
 
     let spec = AppSpec {
@@ -534,11 +609,18 @@ fn main() {
             job_status: state_job_status.clone(),
             finished: Cell::new(false),
             images: state_images.clone(),
-            thumb_images: state_thumb_images.clone(),
+            thumb_paths: state_thumb_paths.clone(),
+            thumb_cache: state_thumb_cache.clone(),
+            image_cache: image_cache.clone(),
             sidebar: sidebar_lines_init.clone(),
             records: state_records.clone(),
             scroll_y,
             scrolled: Cell::new(false),
+            bench_scroll,
+            bench_step: Cell::new(0),
+            bench_waiting: Cell::new(false),
+            bench_last: Cell::new(None),
+            bench_ms: bench_ms.clone(),
         },
     )
     .run();

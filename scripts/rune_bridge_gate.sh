@@ -46,4 +46,13 @@ awk -v c="$scrolled_img" 'BEGIN { exit !(c > 0 && c <= 500) }' || {
   echo "gate: scrolled mounted image count ${scrolled_img} outside 1..500 (virtualization regression)" >&2
   exit 1
 }
+bench_json=$("$BIN" "${common[@]}" --bench-scroll)
+bench_line=$(printf '%s\n' "$bench_json" | grep '"bench_frames"' | tail -1)
+frames=$(printf '%s' "$bench_line" | jq -r '.bench_frames')
+max_ms=$(printf '%s' "$bench_line" | jq -r '.max_ms')
+echo "gate: bench_frames=$frames bench_max_ms=$max_ms"
+awk -v f="$frames" -v t="$max_ms" 'BEGIN { exit !(f >= 6 && t <= 2000) }' || {
+  echo "gate: bench frames/max ${frames}/${max_ms} outside frames>=6 max<=2000ms" >&2
+  exit 1
+}
 echo "gate: PASS"
