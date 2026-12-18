@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use lap_core::{
     AdvancedStatusBackend, AlbumQueryBackend, FileInfoBackend, FileQueryBackend, FilesQuery,
-    FormatSniffer, MediaProbeBackend, ReleaseManifestBackend, SqliteAdvancedStatus,
+    FileOpsBackend, FormatSniffer, FsFileOps, MediaProbeBackend, ReleaseManifestBackend,
+    SqliteAdvancedStatus,
     SqliteAlbumQuery, SqliteFileInfo, SqliteFileQuery, StaticReleaseManifest,
 };
 use lap_rune::service::LapService;
@@ -261,6 +262,13 @@ fn main() {
         ),
         Err(error) => format!("Media unavailable: {error}"),
     };
+    let rename_line = match FsFileOps.preview_rename(&cli.thumb_path, "renamed.jpg") {
+        Ok(preview) => format!(
+            "Rename: {} -> {} overwrite={}",
+            preview.from, preview.to, preview.would_overwrite
+        ),
+        Err(error) => format!("Rename unavailable: {error}"),
+    };
     let mut lines = format!(
         "Lap Rune bridge POC — {} ({} record(s), offset {}, limit {})",
         cli.db_path.display(),
@@ -269,7 +277,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{rename_line}"
     ));
     for record in &records {
         lines.push_str(&format!(

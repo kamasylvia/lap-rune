@@ -416,6 +416,54 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Safe single-file rename preview result (R4 destructive-op seam).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RenamePreview {
+    pub from: String,
+    pub to: String,
+    pub would_overwrite: bool,
+}
+
+/// Dry-run checks for destructive file operations (no mutation).
+pub trait FileOpsBackend {
+    fn preview_rename(
+        &self,
+        from: &std::path::Path,
+        new_name: &str,
+    ) -> Result<RenamePreview, String>;
+}
+
+/// Filesystem-backed rename preview: rejects path separators / traversal,
+/// reports whether the target already exists. Never mutates.
+pub struct FsFileOps;
+
+impl FileOpsBackend for FsFileOps {
+    fn preview_rename(
+        &self,
+        from: &std::path::Path,
+        new_name: &str,
+    ) -> Result<RenamePreview, String> {
+        if new_name.is_empty()
+            || new_name.contains('/')
+            || new_name.contains('\\')
+            || new_name == "."
+            || new_name == ".."
+        {
+            return Err(format!("invalid rename target: {new_name}"));
+        }
+        let target = from
+            .parent()
+            .map(|parent| parent.join(new_name))
+            .unwrap_or_else(|| std::path::PathBuf::from(new_name));
+        Ok(RenamePreview {
+            from: from.to_string_lossy().into_owned(),
+            to: target.to_string_lossy().into_owned(),
+            would_overwrite: target.exists(),
+        })
+    }
+}
+
 /// One release asset descriptor for the `gh release` manifest (R6).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -608,6 +656,16 @@ mod tests {
         let probe = FormatSniffer.probe_media(&manifest_probe_dir).unwrap();
         assert_eq!(probe.kind, "jpeg");
         assert_eq!(probe.detail, "12288x16384");
+        let rename_dir = dir.join("rename-fixtures");
+        std::fs::create_dir_all(&rename_dir).unwrap();
+        let from = rename_dir.join("old.jpg");
+        std::fs::write(&from, b"x").unwrap();
+        std::fs::write(rename_dir.join("taken.jpg"), b"y").unwrap();
+        let preview = FsFileOps.preview_rename(&from, "fresh.jpg").unwrap();
+        assert!(!preview.would_overwrite);
+        let clash = FsFileOps.preview_rename(&from, "taken.jpg").unwrap();
+        assert!(clash.would_overwrite);
+        assert!(FsFileOps.preview_rename(&from, "../evil.jpg").is_err());
         let status = SqliteAdvancedStatus::new(&db_path).advanced_status().unwrap();
         assert_eq!(status.face_file_count, 0);
         assert_eq!(status.person_count, 0);
