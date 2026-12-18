@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use lap_core::{FileQueryBackend, FilesQuery, SqliteFileQuery};
+use lap_core::{AlbumQueryBackend, FileQueryBackend, FilesQuery, SqliteAlbumQuery, SqliteFileQuery};
 use lap_rune::service::LapService;
 use rune::{App, AppSpec, ColorScheme, Cx, El, PresentedOutcome, Tx, col, row, text};
 
@@ -85,8 +85,12 @@ fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
     s.finished.set(true);
     let mut payload = String::new();
     payload.push_str(&format!(
-        "{{\"status\":\"ok\",\"lines\":{}}}\n",
-        s.lines.lines().count()
+        "{{\"status\":\"ok\",\"lines\":{},\"albums\":{}}}\n",
+        s.lines.lines().count(),
+        s.lines
+            .lines()
+            .filter(|line| line.starts_with("Album "))
+            .count()
     ));
     payload.push_str(&format!(
         "{{\"job\":\"{}\"}}\n",
@@ -155,6 +159,24 @@ fn main() {
         }
     };
 
+    let album_lines = match SqliteAlbumQuery::new(&cli.db_path).list_albums() {
+        Ok(albums) => albums
+            .iter()
+            .map(|album| {
+                format!(
+                    "Album [{}] {} — {}",
+                    album.id,
+                    album.name,
+                    album
+                        .total
+                        .map(|total| total.to_string())
+                        .unwrap_or_else(|| "?".to_string())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(error) => format!("Albums unavailable: {error}"),
+    };
     let backend = SqliteFileQuery::new(&cli.db_path);
     let query = FilesQuery {
         offset: 0,
@@ -175,6 +197,7 @@ fn main() {
         query.offset,
         query.limit
     );
+    lines.push_str(&format!("\n{album_lines}"));
     for record in &records {
         lines.push_str(&format!(
             "\n#{} {} {}x{:?}",

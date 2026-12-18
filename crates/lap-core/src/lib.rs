@@ -178,6 +178,61 @@ pub struct MigrationProgress {
     pub total: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumRecord {
+    pub id: i64,
+    pub name: String,
+    pub path: String,
+    pub total: Option<u64>,
+}
+
+/// Album list read backend (R2 sidebar).
+pub trait AlbumQueryBackend {
+    fn list_albums(&self) -> Result<Vec<AlbumRecord>, String>;
+}
+
+/// Read-only album list over rusqlite (sidebar POC; tolerant of missing
+/// optional columns such as `total`).
+pub struct SqliteAlbumQuery {
+    db_path: PathBuf,
+}
+
+impl SqliteAlbumQuery {
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+        }
+    }
+}
+
+impl AlbumQueryBackend for SqliteAlbumQuery {
+    fn list_albums(&self) -> Result<Vec<AlbumRecord>, String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite::Connection::open_with_flags(&self.db_path, flags)
+            .map_err(|e| format!("open read-only {}: {}", self.db_path.display(), e))?;
+        let mut stmt = conn
+            .prepare("SELECT id, name, path, total FROM albums ORDER BY display_order_id ASC")
+            .map_err(|e| format!("prepare album query: {}", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(AlbumRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    total: row.get(3)?,
+                })
+            })
+            .map_err(|e| format!("run album query: {}", e))?;
+        let mut albums = Vec::new();
+        for album in rows {
+            albums.push(album.map_err(|e| format!("read album row: {}", e))?);
+        }
+        Ok(albums)
+    }
+}
+
 /// Long-running thumbnail-cache migration backend (cancellable by operation id).
 pub trait ThumbnailMigrationBackend {
     fn thumbnail_cache_migration_count(&self) -> Result<u64, String>;
@@ -263,6 +318,17 @@ mod tests {
             )
             .unwrap();
         }
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE albums(id INTEGER PRIMARY KEY, name TEXT, path TEXT, total INTEGER, display_order_id INTEGER); \
+             INSERT INTO albums VALUES(1,'Trip','/photos/trip',1200,0);",
+        )
+        .unwrap();
+        drop(conn);
+        let albums = SqliteAlbumQuery::new(&db_path).list_albums().unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].name, "Trip");
+        assert_eq!(albums[0].total, Some(1200));
         let backend = SqliteFileQuery::new(&db_path);
         let page = backend
             .query_files(&FilesQuery {
