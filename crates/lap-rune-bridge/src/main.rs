@@ -93,6 +93,11 @@ struct Cli {
     montage_color: String,
     dedup_scan: bool,
     dedup_cancel_after: Option<usize>,
+    freeform_output: Option<PathBuf>,
+    freeform_page: String,
+    freeform_background: String,
+    freeform_border_color: String,
+    freeform_items: Vec<String>,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -157,6 +162,11 @@ fn parse_args() -> Result<Cli, String> {
     let mut montage_color = "white".to_string();
     let mut dedup_scan = false;
     let mut dedup_cancel_after: Option<usize> = None;
+    let mut freeform_output: Option<PathBuf> = None;
+    let mut freeform_page = "800x500".to_string();
+    let mut freeform_background = "black".to_string();
+    let mut freeform_border_color = "white".to_string();
+    let mut freeform_items: Vec<String> = Vec::new();
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -225,6 +235,36 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--import-move" => {
                 import_move = true;
+            }
+            "--freeform-montage-output" => {
+                if let Some(value) = args.get(i + 1) {
+                    freeform_output = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--freeform-page" => {
+                if let Some(value) = args.get(i + 1) {
+                    freeform_page = value.clone();
+                    i += 1;
+                }
+            }
+            "--freeform-background" => {
+                if let Some(value) = args.get(i + 1) {
+                    freeform_background = value.clone();
+                    i += 1;
+                }
+            }
+            "--freeform-border-color" => {
+                if let Some(value) = args.get(i + 1) {
+                    freeform_border_color = value.clone();
+                    i += 1;
+                }
+            }
+            "--freeform-item" => {
+                if let Some(value) = args.get(i + 1) {
+                    freeform_items.push(value.clone());
+                    i += 1;
+                }
             }
             "--dedup-scan" => {
                 dedup_scan = true;
@@ -568,6 +608,11 @@ fn parse_args() -> Result<Cli, String> {
         montage_color,
         dedup_scan,
         dedup_cancel_after,
+        freeform_output,
+        freeform_page,
+        freeform_background,
+        freeform_border_color,
+        freeform_items,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -1022,6 +1067,120 @@ fn main() {
         }
     };
 
+    if let Some(output) = &cli.freeform_output {
+        if output.exists() {
+            eprintln!("freeform montage unavailable: destination exists: {}", output.display());
+            std::process::exit(2);
+        }
+        let dims = cli
+            .freeform_page
+            .split_once('x')
+            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)));
+        let (page_w, page_h) = match dims {
+            Some((w, h)) if w > 0 && h > 0 => (w, h),
+            _ => {
+                eprintln!("freeform montage unavailable: bad --freeform-page");
+                std::process::exit(2);
+            }
+        };
+        if cli.freeform_items.is_empty() {
+            eprintln!("freeform montage unavailable: need --freeform-item");
+            std::process::exit(2);
+        }
+        let mut parsed = Vec::new();
+        for spec in &cli.freeform_items {
+            let parts: Vec<&str> = spec.split(':').collect();
+            if parts.len() != 6 {
+                eprintln!("freeform montage unavailable: expected <path>:x:y:w:h:border");
+                std::process::exit(2);
+            }
+            let nums: Vec<f32> = parts[1..6].iter().filter_map(|v| v.parse().ok()).collect();
+            if nums.len() != 5 {
+                eprintln!("freeform montage unavailable: bad item numbers");
+                std::process::exit(2);
+            }
+            parsed.push((PathBuf::from(parts[0]), nums[0], nums[1], nums[2], nums[3], nums[4]));
+        }
+        let border_color = cli.freeform_border_color.as_str();
+        let mut filters = vec![format!(
+            "color=c={}:s={}x{}[base0]",
+            cli.freeform_background, page_w, page_h
+        )];
+        for (i, (_, x, y, w, h, border)) in parsed.iter().enumerate() {
+            let fx = (x * page_w as f32).round().max(0.0) as u32;
+            let fy = (y * page_h as f32).round().max(0.0) as u32;
+            let fw = (w * page_w as f32).round().max(1.0) as u32;
+            let fh = (h * page_h as f32).round().max(1.0) as u32;
+            let b = (border * page_w as f32).round().max(0.0) as u32;
+            let inner_w = fw.saturating_sub(2 * b).max(1);
+            let inner_h = fh.saturating_sub(2 * b).max(1);
+            filters.push(format!(
+                "[{i}:v]scale={inner_w}:{inner_h}:force_original_aspect_ratio=increase,crop={inner_w}:{inner_h},pad={}:{}:{b}:{b}:{border_color}[item{i}]",
+                inner_w + 2 * b,
+                inner_h + 2 * b
+            ));
+            filters.push(format!("[base{i}][item{i}]overlay={fx}:{fy}[base{}]", i + 1));
+        }
+        let ffmpeg = format!(
+            "src-tauri/resources/ffmpeg/ffmpeg-{}-apple-darwin",
+            if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
+        );
+        let tmp_out = output.with_file_name(format!(
+            ".{}.tmp-freeform.png",
+            output
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "freeform".to_string())
+        ));
+        let mut cmd = std::process::Command::new(&ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        for (path, _, _, _, _, _) in &parsed {
+            cmd.arg("-i").arg(path);
+        }
+        let map = format!("[base{}]", parsed.len());
+        cmd.args(["-filter_complex", &filters.join(";"), "-map", &map, "-frames:v", "1"])
+            .arg(&tmp_out);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                if let Some(parent) = output.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(error) = std::fs::rename(&tmp_out, output) {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    eprintln!("freeform montage unavailable: install {}: {error}", output.display());
+                    std::process::exit(2);
+                }
+                let png_dims = std::fs::read(output)
+                    .ok()
+                    .and_then(|bytes| lap_core::png_header(&bytes))
+                    .map(|(w, h, bits, _)| format!("{w}x{h}+bits={bits}"))
+                    .unwrap_or_else(|| "unknown".to_string());
+                println!(
+                    "FreeformMontage: items={} page={}x{} background={} borderColor={} out={} dims={}",
+                    parsed.len(),
+                    page_w,
+                    page_h,
+                    cli.freeform_background,
+                    border_color,
+                    output.display(),
+                    png_dims
+                );
+                return;
+            }
+            Ok(out) => {
+                let _ = std::fs::remove_file(&tmp_out);
+                eprintln!(
+                    "freeform montage unavailable: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                std::process::exit(2);
+            }
+            Err(error) => {
+                eprintln!("freeform montage unavailable: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
     if let Some(output) = &cli.montage_output {
         if output.exists() {
             eprintln!("montage unavailable: destination exists: {}", output.display());
