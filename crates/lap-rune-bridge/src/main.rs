@@ -820,6 +820,29 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             _ => {}
         }
     }
+    if let Key::Text(t) = &ev.key {
+        match t.as_str() {
+            "f" => {
+                let next = !s.viewer_favorite.get();
+                s.viewer_favorite.set(next);
+                return true;
+            }
+            "r" => {
+                let next = (s.viewer_rating.get() + 1) % 6;
+                s.viewer_rating.set(next);
+                return true;
+            }
+            "[" => {
+                s.viewer_rotate.set(s.viewer_rotate.get() - 90);
+                return true;
+            }
+            "]" => {
+                s.viewer_rotate.set(s.viewer_rotate.get() + 90);
+                return true;
+            }
+            _ => {}
+        }
+    }
     let token = match &ev.key {
         Key::Right => "right",
         Key::Left => "left",
@@ -851,6 +874,17 @@ struct AppState {
     map_images: Rc<Vec<Image>>,
     map_vp: RefCell<Option<lap_core::MapViewport>>,
     map_markers: Rc<Vec<(f64, f64)>>,
+    selected_nav: Cell<usize>,
+    selected_file: Cell<usize>,
+    search_focus: Cell<bool>,
+    filter_index: Cell<u8>,
+    sort_index: Cell<u8>,
+    list_view: Cell<bool>,
+    viewer_fit: Cell<bool>,
+    viewer_zoom: Cell<f32>,
+    viewer_rotate: Cell<i32>,
+    viewer_rating: Cell<u8>,
+    viewer_favorite: Cell<bool>,
     thumb_paths: Rc<Vec<Option<PathBuf>>>,
     thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
     image_cache: Rc<ImageCache>,
@@ -964,14 +998,204 @@ fn on_bench_presented(s: &mut AppState, _outcome: PresentedOutcome, tx: &mut Tx)
 }
 
 fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
-    let mut sidebar = col().px(12.0).py(24.0).gap(8.0).w(220.0);
-    for line in s.sidebar.lines() {
-        sidebar = sidebar.child(text(line.to_string()));
+    let selected_nav = s.selected_nav.get();
+    let mut sidebar = col().px(12.0).py(24.0).gap(8.0).w(220.0).role("sidebar");
+    for (index, line) in s.sidebar.lines().enumerate() {
+        let row = rune::el()
+            .key(format!("nav-{index}"))
+            .role("nav-row")
+            .checked(index == selected_nav)
+            .on_press(move |state: &mut AppState| state.selected_nav.set(index))
+            .child(text(line.to_string()));
+        sidebar = sidebar.child(row);
     }
+    let selected_file = s.selected_file.get();
+    let filter_labels = ["Filter: all", "Filter: rated", "Filter: favorites"];
+    let sort_labels = ["Sort: name", "Sort: date", "Sort: rating"];
+    let toolbar = row()
+        .key("top-toolbar")
+        .role("toolbar")
+        .gap(8.0)
+        .child(
+            rune::el()
+                .key("search-field")
+                .role("search-field")
+                .checked(s.search_focus.get())
+                .on_press(|state: &mut AppState| {
+                    state.search_focus.set(!state.search_focus.get())
+                })
+                .child(text(format!(
+                    "Search: {}",
+                    if s.search_focus.get() { "[active]" } else { "(empty)" }
+                ))),
+        )
+        .child(
+            rune::el()
+                .key("filter-control")
+                .role("filter-control")
+                .on_press(|state: &mut AppState| {
+                    state.filter_index.set((state.filter_index.get() + 1) % 3)
+                })
+                .child(text(filter_labels[s.filter_index.get() as usize % 3])),
+        )
+        .child(
+            rune::el()
+                .key("sort-control")
+                .role("sort-control")
+                .on_press(|state: &mut AppState| {
+                    state.sort_index.set((state.sort_index.get() + 1) % 3)
+                })
+                .child(text(sort_labels[s.sort_index.get() as usize % 3])),
+        )
+        .child(
+            rune::el()
+                .key("view-grid")
+                .role("view-switcher")
+                .checked(!s.list_view.get())
+                .on_press(|state: &mut AppState| state.list_view.set(false))
+                .child(text("Grid")),
+        )
+        .child(
+            rune::el()
+                .key("view-list")
+                .role("view-switcher")
+                .checked(s.list_view.get())
+                .on_press(|state: &mut AppState| state.list_view.set(true))
+                .child(text("List")),
+        );
+    let viewer = row()
+        .key("viewer-chrome")
+        .role("viewer-chrome")
+        .gap(6.0)
+        .child(
+            rune::el()
+                .key("viewer-prev")
+                .role("viewer-button")
+                .on_press(|state: &mut AppState| {
+                    let count = state.records.len();
+                    if count > 0 {
+                        let cur = state.selected_file.get();
+                        state.selected_file.set(if cur == 0 { count - 1 } else { cur - 1 });
+                    }
+                })
+                .child(text("Prev")),
+        )
+        .child(
+            rune::el()
+                .key("viewer-next")
+                .role("viewer-button")
+                .on_press(|state: &mut AppState| {
+                    let count = state.records.len();
+                    if count > 0 {
+                        state.selected_file.set((state.selected_file.get() + 1) % count);
+                    }
+                })
+                .child(text("Next")),
+        )
+        .child(
+            rune::el()
+                .key("viewer-fit")
+                .role("viewer-button")
+                .checked(s.viewer_fit.get())
+                .on_press(|state: &mut AppState| state.viewer_fit.set(!state.viewer_fit.get()))
+                .child(text("Fit")),
+        )
+        .child(
+            rune::el()
+                .key("viewer-zoom-in")
+                .role("viewer-button")
+                .on_press(|state: &mut AppState| {
+                    state.viewer_zoom.set((state.viewer_zoom.get() * 1.25).min(8.0))
+                })
+                .child(text("Zoom +")),
+        )
+        .child(
+            rune::el()
+                .key("viewer-zoom-out")
+                .role("viewer-button")
+                .on_press(|state: &mut AppState| {
+                    state.viewer_zoom.set((state.viewer_zoom.get() / 1.25).max(0.25))
+                })
+                .child(text("Zoom -")),
+        )
+        .child(
+            rune::el()
+                .key("viewer-rotate")
+                .role("viewer-button")
+                .on_press(|state: &mut AppState| {
+                    state.viewer_rotate.set((state.viewer_rotate.get() + 90) % 360)
+                })
+                .child(text("Rotate")),
+        )
+        .child(
+            rune::el()
+                .key("viewer-rating")
+                .role("viewer-button")
+                .on_press(|state: &mut AppState| {
+                    state.viewer_rating.set((state.viewer_rating.get() + 1) % 6)
+                })
+                .child(text(format!("Rating {}", s.viewer_rating.get()))),
+        )
+        .child(
+            rune::el()
+                .key("viewer-favorite")
+                .role("viewer-button")
+                .checked(s.viewer_favorite.get())
+                .on_press(|state: &mut AppState| {
+                    state.viewer_favorite.set(!state.viewer_favorite.get())
+                })
+                .child(text(if s.viewer_favorite.get() {
+                    "Favorite *"
+                } else {
+                    "Favorite"
+                })),
+        );
     let mut column = col().px(24.0).py(24.0).gap(8.0);
+    column = column
+        .child(toolbar)
+        .child(viewer)
+        .child(text(format!(
+            "ViewerState: index={} fit={} zoom={:.2} rotate={} rating={} favorite={} view={}",
+            selected_file,
+            s.viewer_fit.get(),
+            s.viewer_zoom.get(),
+            s.viewer_rotate.get(),
+            s.viewer_rating.get(),
+            s.viewer_favorite.get(),
+            if s.list_view.get() { "list" } else { "grid" }
+        )));
     for line in s.lines.lines() {
         column = column.child(text(line.to_string()));
     }
+    let mut info_panel = col().key("info-panel").role("info-panel").gap(2.0);
+    if let Some(record) = s.records.get(selected_file % s.records.len().max(1)) {
+        info_panel = info_panel
+            .child(
+                rune::el()
+                    .key("info-id")
+                    .role("info-row")
+                    .child(text(format!("File ID: {}", record.id))),
+            )
+            .child(
+                rune::el()
+                    .key("info-name")
+                    .role("info-row")
+                    .child(text(format!("Name: {}", record.name))),
+            )
+            .child(
+                rune::el()
+                    .key("info-album")
+                    .role("info-row")
+                    .child(text(format!("Album: {:?}", record.album_id))),
+            )
+            .child(
+                rune::el()
+                    .key("info-folder")
+                    .role("info-row")
+                    .child(text(format!("Folder: {:?}", record.folder_id))),
+            );
+    }
+    column = column.child(info_panel);
     if !s.map_images.is_empty() {
         let mut tile_grid = col().gap(2.0);
         for chunk in s.map_images.chunks(3) {
@@ -2666,6 +2890,17 @@ fn main() {
             map_images: state_map_images.clone(),
             map_vp: RefCell::new(map_viewport.clone()),
             map_markers: state_map_markers.clone(),
+            selected_nav: Cell::new(0),
+            selected_file: Cell::new(0),
+            search_focus: Cell::new(false),
+            filter_index: Cell::new(0),
+            sort_index: Cell::new(0),
+            list_view: Cell::new(false),
+            viewer_fit: Cell::new(true),
+            viewer_zoom: Cell::new(1.0),
+            viewer_rotate: Cell::new(0),
+            viewer_rating: Cell::new(0),
+            viewer_favorite: Cell::new(false),
             thumb_paths: state_thumb_paths.clone(),
             thumb_cache: state_thumb_cache.clone(),
             image_cache: image_cache.clone(),
