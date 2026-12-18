@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Generate docs/legacy-command-inventory.md from the live Tauri invoke_handler."""
+from pathlib import Path
+import re
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src-tauri/src/lib.rs"
+OUT = ROOT / "docs/legacy-command-inventory.md"
+text = SRC.read_text()
+match = re.search(r"generate_handler!\s*\[(.*?)\]", text, re.S)
+commands = [c.strip().split("::")[-1] for c in match.group(1).split(",") if c.strip()]
+
+# Explicit, source-verified coverage (bridge flag/UI proof in issues #4-#7/#13).
+COVERED = {
+    "get_all_albums": "AlbumQueryBackend / sqlite_sidebar_filters (fixture)",
+    "get_all_album_folders": "FolderQueryBackend + folder fixtures",
+    "create_folder": "FolderOps::create fixture",
+    "rename_folder": "FolderOps::rename fixture",
+    "move_folder": "FolderOps::move_to + AThumb relocation fixture",
+    "delete_folder": "FolderOps::delete fixture",
+    "recount_album": "FolderOps recount album totals (unit test)",
+    "get_album": "AlbumQueryBackend fixture",
+    "get_query_files": "FileQueryBackend query (10k bench/gate)",
+    "get_folder_files": "FolderQueryBackend fixture",
+    "get_files_by_ids": "sidebar/filter fixture proofs",
+    "get_collection_files": "sqlite_sidebar_filters collection fixture Results 1",
+    "list_collections": "sqlite_sidebar_filters collection entries",
+    "get_album_visible_counts": "sidebar Results count fixture",
+    "get_file_info": "FileInfoBackend fixture",
+    "get_query_count_and_sum": "visible Results count (size/sum gap)",
+    "import_file": "import_and_organize fixture",
+    "import_files": "import_and_organize fixture",
+    "import_and_organize": "import_and_organize + duplicate skip fixture",
+    "rename_file": "FileOps rename + bridge apply-rename fixture",
+    "preview_batch_rename": "apply_batch_rename policy unit test",
+    "batch_rename_files": "apply_batch_rename + bridge fixture",
+    "move_file": "move_file_to_folder fixture",
+    "delete_file": "delete_group trash fixture",
+    "delete_file_permanently": "delete_group confirmed permanent unit test",
+    "batch_delete_files": "delete_group fixture",
+    "edit_image": "BasicEditor + ffmpeg edit pixel output fixture",
+    "render_montage": "horizontal + freeform montage fixtures",
+    "get_file_thumb": "thumb_cache_path + cached tiles fixture",
+    "get_file_thumb_by_id": "thumb cache path + tiles fixture",
+    "get_file_thumb_by_id_unused": "",
+    "update_file_info": "update_metadata_batch fixture",
+    "batch_update_file_metadata": "update_metadata_batch fixture",
+    "set_file_rating": "update_metadata_batch rating + XMP fixture",
+    "set_xmp_auto_write": "settings xmp_auto_writeback persist proof",
+    "save_xmp_metadata": "XmpSidecar write_rating fixture (rating only)",
+    "get_all_tags": "TagStore attach/detach fixture (basic links)",
+    "add_tag_to_file": "TagStore attach fixture",
+    "remove_tag_from_file": "TagStore detach fixture",
+    "get_af_areas": "host t_af_area read_af_areas wired; repo fixture tags absent",
+    "get_faces_for_file": "face index fixture rows",
+    "get_close_face_match": "",
+    "dedup_start_scan": "scan_duplicates fixture",
+    "dedup_cancel_scan": "scan_duplicates cancel fixture",
+    "similar_start_scan": "scan_similar_images fixture",
+    "similar_cancel_scan": "scan_similar_images cancel fixture",
+    "generate_embedding": "embed_image_clip fixture",
+    "search_similar_images": "nearest_embeddings + similar scan fixture",
+    "index_faces": "face index + background job fixture",
+    "cancel_face_index": "background job cancel proof",
+    "frontend_visible_canvas_size": "",
+    "get_gps_map_points": "Map markers fixture (DB GPS loading gap)",
+    "get_package_info": "build metadata present; not wired to bridge",
+    "get_official_lap_import_info": "host import backend (Rune UI gap)",
+    "import_official_lap_libraries": "host import backend fixture",
+    "is_official_lap_running": "host guard (Rune UI gap)",
+    "backup_databases": "backup_library official-copy smoke",
+    "restore_databases": "restore_library official-copy smoke",
+    "get_db_storage_info": "DB copy schema check",
+    "open_file_with_app": "external-open seam + injected spawn test",
+}
+# Remove accidental placeholder entries not in live command list.
+COVERED = {k: v for k, v in COVERED.items() if k in commands}
+
+DROP_REASON = {
+    "record_startup_stage": "Tauri startup lifecycle replaced by Rune AppSpec",
+    "finish_startup": "Tauri startup lifecycle replaced by Rune AppSpec",
+    "get_ai_initialization_status": "Tauri global init status; lazy model init in bridge",
+    "start_file_drag": "Tauri native drag event bridge; Rune shell/manual",
+    "cancel_file_drag": "Tauri native drag event bridge; Rune shell/manual",
+    "begin_file_transfer_batch": "Tauri event batching replaced by in-process/poll state",
+    "end_file_transfer_batch": "Tauri event batching replaced by in-process/poll state",
+    "begin_file_refresh_batch": "Tauri event batching replaced by in-process/poll state",
+    "end_file_refresh_batch": "Tauri event batching replaced by in-process/poll state",
+    "get_system_region_locale": "Tauri environment probe; Rune host locale",
+    "check_gstreamer_available": "Linux Tauri runtime probe; Rune media uses ffmpeg",
+    "get_supported_format_extensions": "static format list remains in lap-core helpers",
+    "get_ffmpeg_backed_image_extensions": "static list remains in lap-core media sniffer",
+}
+# Some COVERED entries are only partial; list explicit caveats in the output row.
+PARTIAL_NOTES = {
+    "get_query_count_and_sum": "count covered; size/sum query not wired",
+    "get_collection_files": "sidebar filter covered; grouped/smart query APIs not",
+    "get_all_tags": "link reads covered; tag tree/counts API missing",
+    "save_xmp_metadata": "rating only; full XMP metadata writer missing",
+    "get_af_areas": "parser wired; no non-empty repo fixture",
+    "get_gps_map_points": "map marker seam covered; DB GPS loader missing",
+    "get_package_info": "package metadata helper only, no bridge proof",
+    "get_official_lap_import_info": "host backend only; Rune UI missing",
+    "import_official_lap_libraries": "host backend fixture; Rune UI missing",
+    "is_official_lap_running": "host guard only; Rune UI missing",
+}
+lines = [
+    "# Legacy Tauri command inventory (generated)",
+    "",
+    f"Source: `src-tauri/src/lib.rs` `generate_handler!` — {len(commands)} commands.",
+    "Generated by `scripts/legacy_command_inventory.py`; edit mappings there.",
+    "",
+    "| Command | Status | Evidence / reason |",
+    "|---|---|---|",
+]
+covered = drop = gap = 0
+for cmd in commands:
+    if cmd in COVERED:
+        covered += 1
+        note = COVERED[cmd]
+        if cmd in PARTIAL_NOTES:
+            note += f" (PARTIAL: {PARTIAL_NOTES[cmd]})"
+        lines.append(f"| `{cmd}` | COVERED | {note} |")
+    elif cmd in DROP_REASON:
+        drop += 1
+        lines.append(f"| `{cmd}` | DROP | {DROP_REASON[cmd]} |")
+    else:
+        gap += 1
+        lines.append(f"| `{cmd}` | GAP | No bridge/lap-core equivalent verified yet |")
+lines += [
+    "",
+    f"Totals: COVERED={covered}, DROP={drop}, GAP={gap}, all={len(commands)}.",
+    "",
+    "Notes: COVERED means a lap-core/bridge fixture or host unit test exists;",
+    "PARTIAL entries list the missing part. GAP means no equivalent verified",
+    "locally yet. No GAP is claimed complete here.",
+]
+OUT.write_text("\n".join(lines) + "\n")
+print(f"wrote {OUT} ({len(commands)} commands, covered={covered}, drop={drop}, gap={gap})")

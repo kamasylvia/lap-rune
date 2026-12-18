@@ -21,6 +21,17 @@ unknown Lap Tauri commands are not invented here.
 | `--script`, `--tree`, `--snap`, `--bench-scroll`, `--events` | Rune headless tooling | every UI fixture script/tree/snapshot proof |
 | UI keys: `nav-*`, `search-field`, `filter-control`, `sort-control`, `view-*`, `compare-toggle`, `slideshow-toggle`, `auto-advance-toggle`, `external-open`, `viewer-*`, `video-mute/volume/fullscreen`, `open-import/metadata/delete/rename/tag/move/settings`, `info-*`, `dialog-*`, `settings-xmp/updater/thumb-size` | `apply_filters`, `sqlite_sidebar_filters`, `save_ui_state`, `spawn_external_open`, dialogs wired to lap-core | tree/script proofs in #4/#5/#6/#7 |
 
+## Full legacy command inventory
+
+Generated table of all 243 commands from `src-tauri/src/lib.rs`
+`generate_handler!`: `docs/legacy-command-inventory.md`
+(`uv run python3 scripts/legacy_command_inventory.py`). Current totals:
+COVERED=57, DROP=13, GAP=173. Top GAP groups: advanced query/grouped
+statistics, library management/metadata import UI, album indexing/relink,
+collection/tag administration, XMP import/settings, AI model download/status,
+person management, video prepare/cache, thumb maintenance/cloud checks,
+native drag/import/URL/clipboard, startup/diagnostics. No GAP claimed done.
+
 ## Known unmapped / gaps (not fabricated)
 
 - Full legacy Tauri command list (`src-tauri/src/lib.rs` `generate_handler!`) has

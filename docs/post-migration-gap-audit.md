@@ -72,6 +72,20 @@ headlessly), **OWNER ONLY** (real window / platform / credentials).
 
 ## #7 R5 — advanced tools / parity
 
+- Full legacy Tauri command inventory: **DONE table / GAP work remains** —
+  `docs/legacy-command-inventory.md` (generated from live `generate_handler!`,
+  243 commands: 57 COVERED, 13 DROP, 173 GAP; no GAP claimed complete).
+  Top GAP groups: advanced query/grouped stats, library management, album
+  indexing/relink, collection/tag admin, XMP import/settings, AI model download,
+  persons UI, video prepare/cache, thumb maintenance/cloud checks, native
+  drag/URL/clipboard, diagnostics.
+- Real AF fixture: **LOCAL GAP** — parser wired and unit tests cover mocked
+  MakerNote tags; repo fixtures have no AF tags; no exiftool binary installed
+  to synthesize vendor MakerNotes. Need a real camera JPEG/NEF with Nikon/
+  Canon/Sony/Panasonic/Fuji AF tags (e.g. Nikon DSC_0028.JPG per host test).
+- Broader all-screens a11y scan: **DONE headless on main fixture** — dialogs
+  import/metadata/delete/rename/tag/move/settings + compare + map runs all rc=0,
+  zero screen-reader warnings. Real-window screen-reader audit still OWNER ONLY.
 - Complete feature parity matrix ported/dropped: **LOCAL GAP** — `docs/parity-matrix.md`
   exists but Lap baseline cells remain `MISSING`; full command/UI flow inventory
   not signed off.
