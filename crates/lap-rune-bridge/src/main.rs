@@ -896,6 +896,10 @@ struct AppState {
     meta_rating: Cell<i64>,
     meta_title: Rc<String>,
     meta_description: Rc<String>,
+    xmp_auto_writeback: Cell<bool>,
+    settings_file: Option<Rc<PathBuf>>,
+    cache_root: Rc<Option<PathBuf>>,
+    thumb_size: Cell<u8>,
     thumb_paths: Rc<Vec<Option<PathBuf>>>,
     thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
     image_cache: Rc<ImageCache>,
@@ -1114,6 +1118,25 @@ fn run_delete_dialog(state: &mut AppState, permanent: bool) {
     state.dialog.set(0);
 }
 
+fn persist_settings(state: &AppState) {
+    let Some(path) = state.settings_file.as_ref() else {
+        return;
+    };
+    let body = format!(
+        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\"}}\n",
+        state.xmp_auto_writeback.get()
+    );
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ok = std::fs::write(path.as_ref(), body).is_ok();
+    *state.dialog_result.borrow_mut() = format!(
+        "settings xmp_auto_writeback={} persisted={}",
+        if state.xmp_auto_writeback.get() { "on" } else { "off" },
+        if ok { "yes" } else { "no" }
+    );
+}
+
 fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let selected_nav = s.selected_nav.get();
     let mut sidebar = col().px(12.0).py(24.0).gap(8.0).w(220.0).role("sidebar");
@@ -1209,6 +1232,16 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     state.dialog.set(3)
                 })
                 .child(text("Delete…")),
+        )
+        .child(
+            rune::el()
+                .key("open-settings")
+                .role("dialog-trigger")
+                .on_press(|state: &mut AppState| {
+                    state.dialog_permanent_armed.set(false);
+                    state.dialog.set(4)
+                })
+                .child(text("Settings…")),
         );
     let viewer = row()
         .key("viewer-chrome")
@@ -1344,6 +1377,19 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     s.meta_description.as_ref()
                 ),
             ),
+            4 => (
+                "Settings".to_string(),
+                format!(
+                    "theme=Official Lap default xmp_auto_writeback={} db={} cache_root={} updater=disabled_until_configured",
+                    s.xmp_auto_writeback.get(),
+                    s.db_path.display(),
+                    s.cache_root
+                        .as_ref()
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "default".to_string())
+                ),
+            ),
             _ => (
                 "Delete confirmation".to_string(),
                 format!(
@@ -1404,7 +1450,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         .on_press(|state: &mut AppState| run_metadata_dialog(state))
                         .child(text("Save metadata")),
                 );
-        } else {
+        } else if active_dialog == 3 {
             dialog = dialog
                 .child(
                     rune::el()
@@ -1431,6 +1477,53 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         .checked(s.dialog_permanent_armed.get())
                         .on_press(|state: &mut AppState| run_delete_dialog(state, true))
                         .child(text("Permanent delete")),
+                );
+        }
+        if active_dialog == 4 {
+            let thumb_sizes = [128u16, 200, 320];
+            dialog = dialog
+                .child(
+                    rune::el()
+                        .key("settings-theme")
+                        .role("dialog-field")
+                        .child(text("Theme: Official Lap default")),
+                )
+                .child(
+                    rune::el()
+                        .key("settings-xmp")
+                        .role("dialog-field")
+                        .checked(s.xmp_auto_writeback.get())
+                        .on_press(|state: &mut AppState| {
+                            state.xmp_auto_writeback.set(!state.xmp_auto_writeback.get());
+                            persist_settings(state);
+                        })
+                        .child(text(format!(
+                            "XMP auto writeback: {}",
+                            if s.xmp_auto_writeback.get() { "on" } else { "off" }
+                        ))),
+                )
+                .child(
+                    rune::el()
+                        .key("settings-updater")
+                        .role("dialog-field")
+                        .checked(false)
+                        .on_press(|state: &mut AppState| {
+                            *state.dialog_result.borrow_mut() =
+                                "updater channel disabled until configured".to_string();
+                        })
+                        .child(text("Updater: disabled (fork channel not configured)")),
+                )
+                .child(
+                    rune::el()
+                        .key("settings-thumb-size")
+                        .role("dialog-field")
+                        .on_press(|state: &mut AppState| {
+                            state.thumb_size.set((state.thumb_size.get() + 1) % 3)
+                        })
+                        .child(text(format!(
+                            "Thumbnail size: {}px",
+                            thumb_sizes[s.thumb_size.get() as usize % 3]
+                        ))),
                 );
         }
         dialog = dialog.child(
@@ -1723,11 +1816,29 @@ fn main() {
                             let image_path = Path::new(path);
                             let mut stored = 0usize;
                             let mut dims = 0usize;
+                            let mut rejected = 0usize;
+                            let mut blur = 0.0f32;
                             let mut first_bbox = String::new();
                             for face in &faces {
+                                let score = match ai::face_blur_score(image_path, face) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        eprintln!("face index unavailable: {error}");
+                                        std::process::exit(2);
+                                    }
+                                };
+                                if face.confidence < ai::MIN_FACE_CONFIDENCE
+                                    || score < ai::MIN_BLUR_SCORE
+                                {
+                                    rejected += 1;
+                                    continue;
+                                }
                                 match ai::embed_face_mobilefacenet(&emb, image_path, face) {
                                     Ok(embedding) => {
                                         dims = embedding.len();
+                                        if blur == 0.0 {
+                                            blur = score;
+                                        }
                                         let bbox_json = format!(
                                             "{{\"x\":{:.2},\"y\":{:.2},\"width\":{:.2},\"height\":{:.2},\"confidence\":{:.4}}}",
                                             face.x, face.y, face.width, face.height, face.confidence
@@ -1755,7 +1866,7 @@ fn main() {
                                 }
                             }
                             println!(
-                                "FaceIndex: file={file_id} detected={} stored={stored} dims={dims} bbox={first_bbox}",
+                                "FaceIndex: file={file_id} detected={} stored={stored} rejected={rejected} blur={blur:.2} dims={dims} bbox={first_bbox}",
                                 faces.len()
                             );
                         }
@@ -3143,6 +3254,12 @@ fn main() {
     let bench_scroll = cli.bench_scroll;
     let bench_ms: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
     let scroll_y = cli.scroll_y;
+    let settings_file_path = std::env::var_os("LAP_RUNE_SETTINGS_FILE").map(PathBuf::from);
+    let xmp_default = settings_file_path
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .is_some_and(|body| body.contains("\"xmp_auto_writeback\":true"));
+    let state_settings_file = settings_file_path.map(Rc::new);
 
     let spec = AppSpec {
         setup: Some(setup),
@@ -3201,6 +3318,10 @@ fn main() {
             meta_rating: Cell::new(cli.meta_rating.unwrap_or(0)),
             meta_title: Rc::new(cli.meta_title.clone().unwrap_or_default()),
             meta_description: Rc::new(cli.meta_description.clone().unwrap_or_default()),
+            xmp_auto_writeback: Cell::new(xmp_default),
+            settings_file: state_settings_file.clone(),
+            cache_root: Rc::new(cli.cache_root.clone()),
+            thumb_size: Cell::new(1),
             thumb_paths: state_thumb_paths.clone(),
             thumb_cache: state_thumb_cache.clone(),
             image_cache: image_cache.clone(),

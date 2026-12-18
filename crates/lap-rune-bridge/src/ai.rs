@@ -61,6 +61,48 @@ pub fn embed_text_clip(
     Ok(data.to_vec())
 }
 
+pub const MIN_FACE_CONFIDENCE: f32 = 0.65;
+pub const MIN_BLUR_SCORE: f32 = 200.0;
+
+/// Variance of Laplacian (Lap `calculate_blur_score`): Welford online variance
+/// over a grayscale image of width x height pixels.
+pub fn variance_of_laplacian(width: u32, height: u32, luma: &[u8]) -> f32 {
+    if width < 3 || height < 3 || luma.len() < (width * height) as usize {
+        return 0.0;
+    }
+    let mut count = 0usize;
+    let mut mean = 0.0f32;
+    let mut m2 = 0.0f32;
+    let at = |x: u32, y: u32| luma[(y * width + x) as usize] as i16;
+    for y in 1..(height - 1) {
+        for x in 1..(width - 1) {
+            let p = at(x, y);
+            let val = (at(x, y - 1) + at(x, y + 1) + at(x - 1, y) + at(x + 1, y) - 4 * p) as f32;
+            count += 1;
+            let delta = val - mean;
+            mean += delta / count as f32;
+            let delta2 = val - mean;
+            m2 += delta * delta2;
+        }
+    }
+    if count < 2 { 0.0 } else { m2 / count as f32 }
+}
+
+pub fn face_blur_score(image_path: &Path, bbox: &FaceBox) -> Result<f32, String> {
+    let img = image::open(image_path)
+        .map_err(|e| format!("open image {}: {}", image_path.display(), e))?;
+    let x = bbox.x.max(0.0) as u32;
+    let y = bbox.y.max(0.0) as u32;
+    let w = bbox.width.min(img.width() as f32 - bbox.x) as u32;
+    let h = bbox.height.min(img.height() as f32 - bbox.y) as u32;
+    if w < 3 || h < 3 {
+        return Ok(0.0);
+    }
+    let crop = img.crop_imm(x, y, w, h).to_luma8();
+    let (cw, ch) = crop.dimensions();
+    Ok(variance_of_laplacian(cw, ch, crop.as_raw()))
+}
+
 #[derive(Debug, Clone)]
 pub struct FaceBox {
     pub x: f32,
@@ -245,4 +287,23 @@ pub fn embed_image_clip(model_path: &Path, image_path: &Path) -> Result<Vec<f32>
         .try_extract_tensor::<f32>()
         .map_err(|e| format!("extract tensor: {e}"))?;
     Ok(data.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::variance_of_laplacian;
+
+    #[test]
+    fn blur_score_rejects_flat_and_accepts_edges() {
+        let flat = vec![128u8; 16 * 16];
+        assert_eq!(variance_of_laplacian(16, 16, &flat), 0.0);
+        let mut checker = vec![0u8; 16 * 16];
+        for y in 0..16 {
+            for x in 0..16 {
+                checker[y * 16 + x] = if (x + y) % 2 == 0 { 255 } else { 0 };
+            }
+        }
+        let score = variance_of_laplacian(16, 16, &checker);
+        assert!(score > 200.0, "checker blur score {score}");
+    }
 }
