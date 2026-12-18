@@ -51,13 +51,26 @@ awk -v c="$scrolled_img" 'BEGIN { exit !(c > 0 && c <= 500) }' || {
   echo "gate: scrolled mounted image count ${scrolled_img} outside 1..500 (virtualization regression)" >&2
   exit 1
 }
-bench_json=$(run_timed 180 "$BIN" "${common[@]}" --bench-scroll)
+if [ -x /usr/bin/time ]; then
+  run_timed 180 /usr/bin/time -l "$BIN" "${common[@]}" --bench-scroll >"$TMP/bench.out" 2>"$TMP/bench.err" || true
+  bench_json=$(cat "$TMP/bench.out")
+  bench_rss=$(awk '/maximum resident set size/ {print $1}' "$TMP/bench.err")
+else
+  bench_json=$(run_timed 180 "$BIN" "${common[@]}" --bench-scroll)
+  bench_rss=""
+fi
 bench_line=$(printf '%s\n' "$bench_json" | grep '"bench_frames"' | tail -1)
 frames=$(printf '%s' "$bench_line" | jq -r '.bench_frames')
 max_ms=$(printf '%s' "$bench_line" | jq -r '.max_ms')
-echo "gate: bench_frames=$frames bench_max_ms=$max_ms"
+echo "gate: bench_frames=$frames bench_max_ms=$max_ms bench_rss_bytes=${bench_rss:-n/a}"
 awk -v f="$frames" -v t="$max_ms" 'BEGIN { exit !(f >= 6 && t <= 2000) }' || {
   echo "gate: bench frames/max ${frames}/${max_ms} outside frames>=6 max<=2000ms" >&2
   exit 1
 }
+if [ -n "$bench_rss" ]; then
+  awk -v r="$bench_rss" 'BEGIN { exit !(r > 0 && r <= 536870912) }' || {
+    echo "gate: bench RSS ${bench_rss} bytes exceeds 512MiB" >&2
+    exit 1
+  }
+fi
 echo "gate: PASS"
