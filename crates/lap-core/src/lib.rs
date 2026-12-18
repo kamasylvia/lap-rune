@@ -668,6 +668,48 @@ pub fn project_markers(markers: &[(f64, f64)], zoom: u32) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// Stateful map viewport (R3 interaction seam): center + zoom with
+/// whole-tile pan and clamped zoom steps.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MapViewport {
+    pub center_lat: f64,
+    pub center_lng: f64,
+    pub zoom: u32,
+}
+
+impl MapViewport {
+    pub fn new(center_lat: f64, center_lng: f64, zoom: u32) -> Self {
+        Self {
+            center_lat,
+            center_lng,
+            zoom: zoom.min(22),
+        }
+    }
+
+    pub fn pan_by_tiles(&mut self, dx: i32, dy: i32) {
+        let (lat, lng) = pan_center(self.center_lat, self.center_lng, self.zoom, dx, dy);
+        self.center_lat = lat;
+        self.center_lng = lng;
+    }
+
+    pub fn zoom_in(&mut self) {
+        self.zoom = (self.zoom + 1).min(22);
+    }
+
+    pub fn zoom_out(&mut self) {
+        self.zoom = self.zoom.saturating_sub(1);
+    }
+
+    pub fn tiles(&self, cols: u32, rows: u32) -> Result<Vec<(u32, u32)>, String> {
+        viewport_tiles(self.center_lat, self.center_lng, self.zoom, cols, rows)
+    }
+
+    pub fn center_tile(&self) -> (u32, u32) {
+        latlon_to_tile(self.center_lat, self.center_lng, self.zoom)
+    }
+}
+
 /// Grid-cell clustering of slippy tiles for map markers (R3).
 /// Groups tiles by `(x/cell, y/cell)` and returns `(cell, count)` sorted by cell.
 pub fn cluster_tiles(tiles: &[(u32, u32)], cell_size: u32) -> Vec<((u32, u32), usize)> {
@@ -1872,6 +1914,20 @@ mod tests {
         let projected = project_markers(&[(48.8566, 2.3522), (48.86, 2.35)], 12);
         assert_eq!(projected[0], (2074, 1409));
         assert_eq!(cluster_tiles(&projected, 2).len(), 1);
+        let mut viewport_state = MapViewport::new(48.8566, 2.3522, 12);
+        assert_eq!(viewport_state.center_tile(), (2074, 1409));
+        viewport_state.pan_by_tiles(1, 0);
+        assert_eq!(viewport_state.center_tile().0, 2075);
+        viewport_state.zoom_in();
+        assert_eq!(viewport_state.zoom, 13);
+        assert!(viewport_state.tiles(3, 3).unwrap().len() == 9);
+        viewport_state.zoom_out();
+        viewport_state.zoom_out();
+        assert_eq!(viewport_state.zoom, 11);
+        let mut max_zoom = MapViewport::new(0.0, 0.0, 99);
+        assert_eq!(max_zoom.zoom, 22);
+        max_zoom.zoom_in();
+        assert_eq!(max_zoom.zoom, 22);
         let clusters = cluster_tiles(&[(0, 0), (1, 1), (9, 9), (10, 10)], 8);
         assert_eq!(clusters, vec![((0, 0), 2), ((1, 1), 2)]);
         assert!(cluster_tiles(&[], 8).is_empty());

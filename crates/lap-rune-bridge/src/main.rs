@@ -646,9 +646,10 @@ fn main() {
     let map_template = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
     let map_line = match (cli.map_lat, cli.map_lon) {
         (Some(lat), Some(lon)) => {
-            let (lat, lon) =
-                lap_core::pan_center(lat, lon, cli.map_zoom, cli.map_pan_x, cli.map_pan_y);
-            let (x, y) = lap_core::latlon_to_tile(lat, lon, cli.map_zoom);
+            let mut vp = lap_core::MapViewport::new(lat, lon, cli.map_zoom);
+            vp.pan_by_tiles(cli.map_pan_x, cli.map_pan_y);
+            let (lat, lon) = (vp.center_lat, vp.center_lng);
+            let (x, y) = vp.center_tile();
             match lap_core::tile_url(map_template, cli.map_zoom, x, y) {
                 Ok(url) if cli.tile_cache_dir.is_none() => {
                     format!("Map: z{} tile {}/{} {}", cli.map_zoom, x, y, url)
@@ -690,8 +691,7 @@ fn main() {
                                 Arc::from(fetch.bytes.clone().into_boxed_slice());
                             let img = cache.load_scaled(tile_bytes, 256.0, 2.0);
                             let _ = img.wait();
-                            let viewport = lap_core::viewport_tiles(lat, lon, cli.map_zoom, 3, 3)
-                                .unwrap_or_default();
+                            let viewport = vp.tiles(3, 3).unwrap_or_default();
                             let mut hits = 0usize;
                             let mut misses = 0usize;
                             let mut bytes_total = fetch.bytes.len();
@@ -907,14 +907,13 @@ fn main() {
     let state_job_status = job_status.clone();
     let state_images: Rc<Vec<Image>> = Rc::new(images);
     let mut map_images: Vec<Image> = Vec::new();
-    if let (Some(root), Some(lat), Some(lon)) = (&cli.tile_cache_dir, cli.map_lat, cli.map_lon)
-        && let Ok(viewport) = lap_core::viewport_tiles(
-            lap_core::pan_center(lat, lon, cli.map_zoom, cli.map_pan_x, cli.map_pan_y).0,
-            lap_core::pan_center(lat, lon, cli.map_zoom, cli.map_pan_x, cli.map_pan_y).1,
-            cli.map_zoom,
-            3,
-            3,
-        )
+    let map_viewport = cli.map_lat.zip(cli.map_lon).map(|(lat, lon)| {
+        let mut vp = lap_core::MapViewport::new(lat, lon, cli.map_zoom);
+        vp.pan_by_tiles(cli.map_pan_x, cli.map_pan_y);
+        vp
+    });
+    if let (Some(root), Some(vp)) = (&cli.tile_cache_dir, &map_viewport)
+        && let Ok(viewport) = vp.tiles(3, 3)
     {
         for (tx, ty) in viewport {
             let Ok(path) = lap_core::tile_cache_path(root, cli.map_zoom, tx, ty) else {
