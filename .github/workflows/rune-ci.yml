@@ -1,0 +1,56 @@
+name: Rune CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lap-core:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Unit tests (lap-core)
+        run: cargo test --manifest-path crates/lap-core/Cargo.toml
+
+  bridge-headless:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Download AI models (build script inputs)
+        run: bash scripts/download_models.sh
+      - name: Build Rune bridge
+        run: cargo build --manifest-path crates/lap-rune-bridge/Cargo.toml --locked
+      - name: Create 10k fixture DB and thumbnail
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import sqlite3, struct, zlib, os
+          p = '/tmp/lap-bridge-ci.db'
+          if os.path.exists(p): os.remove(p)
+          c = sqlite3.connect(p)
+          c.execute('CREATE TABLE afiles(id INTEGER PRIMARY KEY, name TEXT, folder_id INTEGER, file_type INTEGER, width INTEGER, height INTEGER, taken_date INTEGER)')
+          c.execute('CREATE TABLE albums(id INTEGER PRIMARY KEY, name TEXT, path TEXT, total INTEGER, display_order_id INTEGER)')
+          c.execute("INSERT INTO albums VALUES(1,'Trip','/photos/trip',10000,0)")
+          c.executemany('INSERT INTO afiles VALUES(?,?,?,?,?,?,?)', [(i, f'IMG_{i:05d}.jpg', 10, 1, 6000, 4000, 1700000000+i) for i in range(1, 10001)])
+          c.commit(); c.close()
+          def chunk(t, d):
+              body = t + d
+              return struct.pack('>I', len(d)) + body + struct.pack('>I', zlib.crc32(body) & 0xffffffff)
+          w, h = 200, 120
+          row = b'\x00' + bytes((80, 140, 220)) * w
+          png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(row * h)) + chunk(b'IEND', b'')
+          open('/tmp/lap-thumb-test.png', 'wb').write(png)
+          PY
+      - name: Headless perf/virtualization gate
+        run: scripts/rune_bridge_gate.sh crates/lap-rune-bridge/target/debug/lap-rune-bridge /tmp/lap-bridge-ci.db
