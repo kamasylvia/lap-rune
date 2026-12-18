@@ -24,7 +24,8 @@ use lap_core::{
     AdvancedStatusBackend, AlbumQueryBackend, BasicEditor, EditPlan, EditPlanBackend,
     FileInfoBackend, FileQueryBackend, FileRecord, FilesQuery, FileOpsBackend, FolderQueryBackend,
     FormatSniffer, FsFileOps, MediaProbeBackend, ReleaseManifestBackend,     CollectionQueryBackend,     SqliteAdvancedStatus, SqliteAlbumQuery, SqliteCollectionQuery, SqliteTagQuery, TagQueryBackend,
-    SqliteFileInfo, SqliteFileQuery, SqliteFolderQuery, StaticReleaseManifest,
+    PersonQueryBackend, SqliteFileInfo, SqliteFileQuery, SqliteFolderQuery, SqlitePersonQuery,
+    StaticReleaseManifest,
 };
 use lap_rune::service::LapService;
 use rune::{
@@ -403,6 +404,18 @@ fn main() {
         ),
         Err(error) => format!("Tags unavailable: {error}"),
     };
+    let people_line = match SqlitePersonQuery::new(&cli.db_path).list_people() {
+        Ok(people) => format!(
+            "People: {} ({})",
+            people.len(),
+            people
+                .iter()
+                .map(|person| format!("{}:{}", person.name, person.count))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Err(error) => format!("People unavailable: {error}"),
+    };
     let folder_line = match SqliteFolderQuery::new(&cli.db_path).list_folders(1) {
         Ok(folders) => format!("Folders: {} album(s) folders", folders.len()),
         Err(error) => format!("Folders unavailable: {error}"),
@@ -415,7 +428,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{rename_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{rename_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
