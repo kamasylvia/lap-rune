@@ -885,6 +885,17 @@ struct AppState {
     viewer_rotate: Cell<i32>,
     viewer_rating: Cell<u8>,
     viewer_favorite: Cell<bool>,
+    dialog: Cell<u8>,
+    dialog_result: RefCell<String>,
+    dialog_permanent_armed: Cell<bool>,
+    db_path: Rc<PathBuf>,
+    op_path: Rc<PathBuf>,
+    import_dest: Rc<PathBuf>,
+    import_move: Cell<bool>,
+    trash_dir: Rc<PathBuf>,
+    meta_rating: Cell<i64>,
+    meta_title: Rc<String>,
+    meta_description: Rc<String>,
     thumb_paths: Rc<Vec<Option<PathBuf>>>,
     thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
     image_cache: Rc<ImageCache>,
@@ -997,6 +1008,112 @@ fn on_bench_presented(s: &mut AppState, _outcome: PresentedOutcome, tx: &mut Tx)
     tx.quit();
 }
 
+fn selected_dialog_record(s: &AppState) -> Option<(i64, String)> {
+    if s.records.is_empty() {
+        return None;
+    }
+    let index = s.selected_file.get() % s.records.len();
+    let record = &s.records[index];
+    Some((record.id, record.name.clone()))
+}
+
+fn run_import_dialog(state: &mut AppState) {
+    let dest = state.import_dest.as_ref();
+    let mode = if state.import_move.get() {
+        lap_core::ImportMode::Move
+    } else {
+        lap_core::ImportMode::Copy
+    };
+    let result = lap_core::import_and_organize(
+        std::slice::from_ref(state.op_path.as_ref()),
+        dest,
+        mode,
+    );
+    *state.dialog_result.borrow_mut() = match result {
+        Ok(outcomes) => {
+            let imported = outcomes.iter().filter(|o| !o.skipped_duplicate).count();
+            let skipped = outcomes.iter().filter(|o| o.skipped_duplicate).count();
+            format!("import ok imported={imported} skipped={skipped}")
+        }
+        Err(error) => format!("import error: {error}"),
+    };
+    state.dialog.set(0);
+}
+
+fn run_metadata_dialog(state: &mut AppState) {
+    let Some((file_id, _)) = selected_dialog_record(state) else {
+        *state.dialog_result.borrow_mut() = "metadata error: no record".to_string();
+        state.dialog.set(0);
+        return;
+    };
+    let patch = lap_core::MetadataPatch {
+        rating: Some(state.meta_rating.get()),
+        title: Some(state.meta_title.as_ref().clone()),
+        description: Some(state.meta_description.as_ref().clone()),
+    };
+    match lap_core::update_metadata_batch(
+        state.db_path.as_ref(),
+        &[(file_id, state.op_path.as_ref().clone())],
+        &patch,
+    ) {
+        Ok(updated) => {
+            *state.dialog_result.borrow_mut() = format!("metadata ok file={file_id} updated={updated}");
+        }
+        Err(error) => {
+            *state.dialog_result.borrow_mut() = format!("metadata error: {error}");
+        }
+    }
+    state.dialog.set(0);
+}
+
+fn run_delete_dialog(state: &mut AppState, permanent: bool) {
+    let Some((file_id, name)) = selected_dialog_record(state) else {
+        *state.dialog_result.borrow_mut() = "delete error: no record".to_string();
+        state.dialog.set(0);
+        return;
+    };
+    let decision = if permanent {
+        if !state.dialog_permanent_armed.get() {
+            *state.dialog_result.borrow_mut() =
+                "delete blocked: permanent requires explicit confirmation".to_string();
+            return;
+        }
+        lap_core::DeleteDecision::Permanent { confirmed: true }
+    } else {
+        lap_core::DeleteDecision::Trash
+    };
+    let trash_dir = state.trash_dir.as_ref().clone();
+    let path = state.op_path.as_ref().clone();
+    let result = lap_core::delete_group(
+        state.db_path.as_ref(),
+        &[(file_id, path.clone())],
+        &[],
+        decision,
+        |src| {
+            std::fs::create_dir_all(&trash_dir)
+                .map_err(|e| format!("create trash {}: {e}", trash_dir.display()))?;
+            let base = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("deleted");
+            let mut dest = trash_dir.join(base);
+            let mut suffix = 1u32;
+            while dest.exists() {
+                dest = trash_dir.join(format!("{suffix}-{base}"));
+                suffix += 1;
+            }
+            std::fs::rename(src, &dest)
+                .map_err(|e| format!("trash {} -> {}: {e}", src.display(), dest.display()))
+        },
+    );
+    *state.dialog_result.borrow_mut() = match result {
+        Ok(outcome) => format!("delete ok file={file_id} name={name} deleted={}", outcome.deleted.len()),
+        Err(error) => format!("delete error: {error}"),
+    };
+    state.dialog_permanent_armed.set(false);
+    state.dialog.set(0);
+}
+
 fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let selected_nav = s.selected_nav.get();
     let mut sidebar = col().px(12.0).py(24.0).gap(8.0).w(220.0).role("sidebar");
@@ -1062,6 +1179,36 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .checked(s.list_view.get())
                 .on_press(|state: &mut AppState| state.list_view.set(true))
                 .child(text("List")),
+        )
+        .child(
+            rune::el()
+                .key("open-import")
+                .role("dialog-trigger")
+                .on_press(|state: &mut AppState| {
+                    state.dialog_permanent_armed.set(false);
+                    state.dialog.set(1)
+                })
+                .child(text("Import…")),
+        )
+        .child(
+            rune::el()
+                .key("open-metadata")
+                .role("dialog-trigger")
+                .on_press(|state: &mut AppState| {
+                    state.dialog_permanent_armed.set(false);
+                    state.dialog.set(2)
+                })
+                .child(text("Metadata…")),
+        )
+        .child(
+            rune::el()
+                .key("open-delete")
+                .role("dialog-trigger")
+                .on_press(|state: &mut AppState| {
+                    state.dialog_permanent_armed.set(false);
+                    state.dialog.set(3)
+                })
+                .child(text("Delete…")),
         );
     let viewer = row()
         .key("viewer-chrome")
@@ -1164,6 +1311,140 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             s.viewer_favorite.get(),
             if s.list_view.get() { "list" } else { "grid" }
         )));
+    let active_dialog = s.dialog.get();
+    column = column.child(text(format!(
+        "DialogState: active={active_dialog} result={}",
+        s.dialog_result.borrow()
+    )));
+    if active_dialog != 0 {
+        let record_id = selected_dialog_record(s)
+            .map(|(id, name)| format!("file={id} ({name})"))
+            .unwrap_or_else(|| "no selection".to_string());
+        let mut dialog = col()
+            .key("dialog")
+            .role("dialog")
+            .gap(8.0)
+            .w(600.0);
+        let (title, detail) = match active_dialog {
+            1 => (
+                "Import & organize".to_string(),
+                format!(
+                    "mode={} source={} dest={} (date folders YYYY/MM/DD; duplicates skipped)",
+                    if s.import_move.get() { "move" } else { "copy" },
+                    s.op_path.display(),
+                    s.import_dest.display()
+                ),
+            ),
+            2 => (
+                "Metadata edit".to_string(),
+                format!(
+                    "file={record_id} rating={} title={} description={} (DB rows + XMP sidecar)",
+                    s.meta_rating.get(),
+                    s.meta_title.as_ref(),
+                    s.meta_description.as_ref()
+                ),
+            ),
+            _ => (
+                "Delete confirmation".to_string(),
+                format!(
+                    "file={record_id} path={} trash={} permanent_armed={} (permanent blocked until armed)",
+                    s.op_path.display(),
+                    s.trash_dir.display(),
+                    s.dialog_permanent_armed.get()
+                ),
+            ),
+        };
+        dialog = dialog
+            .child(
+                rune::el()
+                    .key("dialog-title")
+                    .role("dialog-title")
+                    .child(text(title)),
+            )
+            .child(
+                rune::el()
+                    .key("dialog-detail")
+                    .role("dialog-detail")
+                    .child(text(detail)),
+            );
+        if active_dialog == 1 {
+            dialog = dialog
+                .child(
+                    rune::el()
+                        .key("dialog-import-mode")
+                        .role("dialog-field")
+                        .checked(s.import_move.get())
+                        .on_press(|state: &mut AppState| {
+                            state.import_move.set(!state.import_move.get())
+                        })
+                        .child(text(if s.import_move.get() { "Move" } else { "Copy" })),
+                )
+                .child(
+                    rune::el()
+                        .key("dialog-confirm")
+                        .role("dialog-action")
+                        .on_press(|state: &mut AppState| run_import_dialog(state))
+                        .child(text("Import")),
+                );
+        } else if active_dialog == 2 {
+            dialog = dialog
+                .child(
+                    rune::el()
+                        .key("meta-rating")
+                        .role("dialog-field")
+                        .on_press(|state: &mut AppState| {
+                            state.meta_rating.set((state.meta_rating.get() + 1) % 6)
+                        })
+                        .child(text(format!("Rating {}", s.meta_rating.get()))),
+                )
+                .child(
+                    rune::el()
+                        .key("dialog-confirm")
+                        .role("dialog-action")
+                        .on_press(|state: &mut AppState| run_metadata_dialog(state))
+                        .child(text("Save metadata")),
+                );
+        } else {
+            dialog = dialog
+                .child(
+                    rune::el()
+                        .key("dialog-trash")
+                        .role("dialog-action")
+                        .on_press(|state: &mut AppState| run_delete_dialog(state, false))
+                        .child(text("Move to trash")),
+                )
+                .child(
+                    rune::el()
+                        .key("dialog-permanent-arm")
+                        .role("dialog-field")
+                        .checked(s.dialog_permanent_armed.get())
+                        .on_press(|state: &mut AppState| {
+                            let next = !state.dialog_permanent_armed.get();
+                            state.dialog_permanent_armed.set(next)
+                        })
+                        .child(text("Confirm permanent delete")),
+                )
+                .child(
+                    rune::el()
+                        .key("dialog-permanent")
+                        .role("dialog-action")
+                        .checked(s.dialog_permanent_armed.get())
+                        .on_press(|state: &mut AppState| run_delete_dialog(state, true))
+                        .child(text("Permanent delete")),
+                );
+        }
+        dialog = dialog.child(
+            rune::el()
+                .key("dialog-cancel")
+                .role("dialog-action")
+                .on_press(|state: &mut AppState| {
+                    state.dialog_permanent_armed.set(false);
+                    state.dialog.set(0)
+                })
+                .child(text("Cancel")),
+        );
+        column = column.child(dialog);
+    }
     for line in s.lines.lines() {
         column = column.child(text(line.to_string()));
     }
@@ -2901,6 +3182,25 @@ fn main() {
             viewer_rotate: Cell::new(0),
             viewer_rating: Cell::new(0),
             viewer_favorite: Cell::new(false),
+            dialog: Cell::new(0),
+            dialog_result: RefCell::new(String::new()),
+            dialog_permanent_armed: Cell::new(false),
+            db_path: Rc::new(cli.db_path.clone()),
+            op_path: Rc::new(cli.thumb_path.clone()),
+            import_dest: Rc::new(
+                cli.import_dest
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("/tmp/lap-rune-import")),
+            ),
+            import_move: Cell::new(cli.import_move),
+            trash_dir: Rc::new(
+                cli.trash_dir
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("/tmp/lap-rune-trash")),
+            ),
+            meta_rating: Cell::new(cli.meta_rating.unwrap_or(0)),
+            meta_title: Rc::new(cli.meta_title.clone().unwrap_or_default()),
+            meta_description: Rc::new(cli.meta_description.clone().unwrap_or_default()),
             thumb_paths: state_thumb_paths.clone(),
             thumb_cache: state_thumb_cache.clone(),
             image_cache: image_cache.clone(),
