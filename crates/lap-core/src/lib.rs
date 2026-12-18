@@ -2112,6 +2112,54 @@ pub fn store_file_embedding(
     .map_err(|e| format!("store embedding {file_id}: {e}"))
 }
 
+pub fn store_face(
+    db_path: &std::path::Path,
+    file_id: i64,
+    bbox_json: &str,
+    embedding: &[f32],
+) -> Result<i64, String> {
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    conn.execute(
+        "INSERT INTO faces (file_id, bbox, embedding, created_at) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![file_id, bbox_json, embedding_to_blob(embedding), now],
+    )
+    .map_err(|e| format!("store face for file {file_id}: {e}"))?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn nearest_faces(
+    db_path: &std::path::Path,
+    query: &[f32],
+    limit: usize,
+) -> Result<Vec<(i64, i64, f32)>, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open read-only {}: {}", db_path.display(), e))?;
+    let mut stmt = conn
+        .prepare("SELECT id, file_id, embedding FROM faces WHERE embedding IS NOT NULL")
+        .map_err(|e| format!("prepare faces: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))
+        })
+        .map_err(|e| format!("query faces: {e}"))?;
+    let mut scores = Vec::new();
+    for row in rows {
+        let (face_id, file_id, blob) = row.map_err(|e| format!("face row: {e}"))?;
+        scores.push((face_id, file_id, cosine_similarity(query, &embedding_from_blob(&blob))));
+    }
+    scores.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    scores.truncate(limit);
+    Ok(scores)
+}
+
 /// Nearest existing embeddings by cosine similarity (descending).
 pub fn nearest_embeddings(
     db_path: &std::path::Path,

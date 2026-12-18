@@ -111,6 +111,10 @@ struct Cli {
     similar_scan: bool,
     similar_threshold: f32,
     similar_cancel_after: Option<usize>,
+    face_index: Option<String>,
+    face_match: Option<PathBuf>,
+    det_model: Option<PathBuf>,
+    emb_model: Option<PathBuf>,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -191,6 +195,10 @@ fn parse_args() -> Result<Cli, String> {
     let mut similar_scan = false;
     let mut similar_threshold: f32 = 0.9;
     let mut similar_cancel_after: Option<usize> = None;
+    let mut face_index: Option<String> = None;
+    let mut face_match: Option<PathBuf> = None;
+    let mut det_model: Option<PathBuf> = None;
+    let mut emb_model: Option<PathBuf> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -259,6 +267,30 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--import-move" => {
                 import_move = true;
+            }
+            "--face-index" => {
+                if let Some(value) = args.get(i + 1) {
+                    face_index = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--face-match" => {
+                if let Some(value) = args.get(i + 1) {
+                    face_match = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--det-model" => {
+                if let Some(value) = args.get(i + 1) {
+                    det_model = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--emb-model" => {
+                if let Some(value) = args.get(i + 1) {
+                    emb_model = Some(PathBuf::from(value));
+                    i += 1;
+                }
             }
             "--similar-scan" => {
                 similar_scan = true;
@@ -711,6 +743,10 @@ fn parse_args() -> Result<Cli, String> {
         similar_scan,
         similar_threshold,
         similar_cancel_after,
+        face_index,
+        face_match,
+        det_model,
+        emb_model,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -1165,6 +1201,112 @@ fn main() {
         }
     };
 
+    if cli.face_index.is_some() || cli.face_match.is_some() {
+        let det = cli
+            .det_model
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/det_500m.onnx"));
+        let emb = cli
+            .emb_model
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/w600k_mbf.onnx"));
+        if let Some(spec) = &cli.face_index {
+            match spec.split_once(':') {
+                Some((id, path)) => match id.trim().parse::<i64>() {
+                    Ok(file_id) => match ai::detect_faces_retinaface(&det, Path::new(path)) {
+                        Ok(faces) => {
+                            let image_path = Path::new(path);
+                            let mut stored = 0usize;
+                            let mut dims = 0usize;
+                            let mut first_bbox = String::new();
+                            for face in &faces {
+                                match ai::embed_face_mobilefacenet(&emb, image_path, face) {
+                                    Ok(embedding) => {
+                                        dims = embedding.len();
+                                        let bbox_json = format!(
+                                            "{{\"x\":{:.2},\"y\":{:.2},\"width\":{:.2},\"height\":{:.2},\"confidence\":{:.4}}}",
+                                            face.x, face.y, face.width, face.height, face.confidence
+                                        );
+                                        if first_bbox.is_empty() {
+                                            first_bbox = bbox_json.clone();
+                                        }
+                                        match lap_core::store_face(
+                                            &cli.db_path,
+                                            file_id,
+                                            &bbox_json,
+                                            &embedding,
+                                        ) {
+                                            Ok(_) => stored += 1,
+                                            Err(error) => {
+                                                eprintln!("face index unavailable: {error}");
+                                                std::process::exit(2);
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        eprintln!("face index unavailable: {error}");
+                                        std::process::exit(2);
+                                    }
+                                }
+                            }
+                            println!(
+                                "FaceIndex: file={file_id} detected={} stored={stored} dims={dims} bbox={first_bbox}",
+                                faces.len()
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("face index unavailable: {error}");
+                            std::process::exit(2);
+                        }
+                    },
+                    Err(_) => {
+                        eprintln!("face index unavailable: bad file id");
+                        std::process::exit(2);
+                    }
+                },
+                None => {
+                    eprintln!("face index unavailable: expected <file_id>:<image_path>");
+                    std::process::exit(2);
+                }
+            }
+        } else if let Some(query_path) = &cli.face_match {
+            match ai::detect_faces_retinaface(&det, query_path) {
+                Ok(faces) => match faces.first() {
+                    Some(face) => match ai::embed_face_mobilefacenet(&emb, query_path, face) {
+                        Ok(embedding) => match lap_core::nearest_faces(&cli.db_path, &embedding, 5) {
+                            Ok(scores) => {
+                                let items: Vec<String> = scores
+                                    .iter()
+                                    .map(|(face_id, file_id, score)| {
+                                        format!("{face_id}:{file_id}:{score:.4}")
+                                    })
+                                    .collect();
+                                println!(
+                                    "FaceMatch: query_faces={} top=[{}]",
+                                    faces.len(),
+                                    items.join(" ")
+                                );
+                            }
+                            Err(error) => {
+                                eprintln!("face match unavailable: {error}");
+                                std::process::exit(2);
+                            }
+                        },
+                        Err(error) => {
+                            eprintln!("face match unavailable: {error}");
+                            std::process::exit(2);
+                        }
+                    },
+                    None => println!("FaceMatch: query_faces=0 top=[]"),
+                },
+                Err(error) => {
+                    eprintln!("face match unavailable: {error}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        return;
+    }
     if cli.ai_embed.is_some() || cli.ai_nearest.is_some() || cli.ai_text.is_some() {
         let model = cli
             .ai_model

@@ -61,6 +61,161 @@ pub fn embed_text_clip(
     Ok(data.to_vec())
 }
 
+#[derive(Debug, Clone)]
+pub struct FaceBox {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub confidence: f32,
+}
+
+fn iou(a: &FaceBox, b: &FaceBox) -> f32 {
+    let x1 = a.x.max(b.x);
+    let y1 = a.y.max(b.y);
+    let x2 = (a.x + a.width).min(b.x + b.width);
+    let y2 = (a.y + a.height).min(b.y + b.height);
+    let inter = (x2 - x1).max(0.0) * (y2 - y1).max(0.0);
+    let union = a.width * a.height + b.width * b.height - inter;
+    if union <= 0.0 { 0.0 } else { inter / union }
+}
+
+fn nms(mut boxes: Vec<FaceBox>, threshold: f32) -> Vec<FaceBox> {
+    boxes.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
+    let mut keep: Vec<FaceBox> = Vec::new();
+    for b in boxes {
+        if keep.iter().all(|k| iou(&b, k) <= threshold) {
+            keep.push(b);
+        }
+    }
+    keep
+}
+
+pub fn detect_faces_retinaface(model_path: &Path, image_path: &Path) -> Result<Vec<FaceBox>, String> {
+    let mut session = Session::builder()
+        .map_err(|e| format!("session builder: {e}"))?
+        .commit_from_file(model_path)
+        .map_err(|e| format!("load detector {}: {}", model_path.display(), e))?;
+    let img = image::open(image_path)
+        .map_err(|e| format!("open image {}: {}", image_path.display(), e))?;
+    let original_width = img.width() as f32;
+    let original_height = img.height() as f32;
+    let max_dim = original_width.max(original_height);
+    let target_size = if max_dim < 640.0 {
+        (max_dim as u32).div_ceil(32) * 32
+    } else {
+        640
+    };
+    let scale = target_size as f32 / max_dim;
+    let new_w = (original_width * scale).round() as u32;
+    let new_h = (original_height * scale).round() as u32;
+    let rgb_buf = img
+        .resize_exact(new_w, new_h, image::imageops::FilterType::Triangle)
+        .into_rgb8();
+    let mut array: Array4<f32> = Array::zeros((1, 3, target_size as usize, target_size as usize));
+    for (x, y, pixel) in rgb_buf.enumerate_pixels() {
+        array[[0, 0, y as usize, x as usize]] = (pixel[2] as f32 - 127.5) / 128.0;
+        array[[0, 1, y as usize, x as usize]] = (pixel[1] as f32 - 127.5) / 128.0;
+        array[[0, 2, y as usize, x as usize]] = (pixel[0] as f32 - 127.5) / 128.0;
+    }
+    let input_value = Value::from_array(array).map_err(|e| format!("detector input: {e}"))?;
+    let outputs = session
+        .run(inputs!["input.1" => input_value])
+        .map_err(|e| format!("detector inference: {e}"))?;
+    let strides = [8u32, 16, 32];
+    let min_sizes = [[16u32, 32], [64, 128], [256, 512]];
+    let indices = [(0usize, 3usize), (1, 4), (2, 5)];
+    let confidence_threshold = 0.6f32;
+    let mut all = Vec::new();
+    for (i, &stride) in strides.iter().enumerate() {
+        let (score_idx, box_idx) = indices[i];
+        let (_, scores_data) = outputs[score_idx]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("scores stride {stride}: {e}"))?;
+        let (_, boxes_data) = outputs[box_idx]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("boxes stride {stride}: {e}"))?;
+        let feature = target_size / stride;
+        let mut anchors = Vec::new();
+        for y in 0..feature {
+            for x in 0..feature {
+                for _ in 0..min_sizes[i].len() {
+                    anchors.push((x as f32 * stride as f32, y as f32 * stride as f32));
+                }
+            }
+        }
+        let inv_x = original_width / new_w as f32;
+        let inv_y = original_height / new_h as f32;
+        for (j, (ax, ay)) in anchors.iter().enumerate() {
+            let score = scores_data[j];
+            if score < confidence_threshold {
+                continue;
+            }
+            let l = boxes_data[j * 4];
+            let t = boxes_data[j * 4 + 1];
+            let r = boxes_data[j * 4 + 2];
+            let b = boxes_data[j * 4 + 3];
+            let x1 = (ax - l * stride as f32) * inv_x;
+            let y1 = (ay - t * stride as f32) * inv_y;
+            let x2 = (ax + r * stride as f32) * inv_x;
+            let y2 = (ay + b * stride as f32) * inv_y;
+            all.push(FaceBox {
+                x: x1,
+                y: y1,
+                width: x2 - x1,
+                height: y2 - y1,
+                confidence: score,
+            });
+        }
+    }
+    Ok(nms(all, 0.4))
+}
+
+pub fn embed_face_mobilefacenet(
+    model_path: &Path,
+    image_path: &Path,
+    bbox: &FaceBox,
+) -> Result<Vec<f32>, String> {
+    let img = image::open(image_path)
+        .map_err(|e| format!("open image {}: {}", image_path.display(), e))?;
+    let padding = 0.2f32;
+    let x = (bbox.x - bbox.width * padding).max(0.0) as u32;
+    let y = (bbox.y - bbox.height * padding).max(0.0) as u32;
+    let w = (bbox.width * (1.0 + 2.0 * padding)) as u32;
+    let h = (bbox.height * (1.0 + 2.0 * padding)) as u32;
+    let max_x = (x + w).min(img.width());
+    let max_y = (y + h).min(img.height());
+    if max_x <= x || max_y <= y {
+        return Err("invalid face crop".to_string());
+    }
+    let crop = img
+        .crop_imm(x, y, max_x - x, max_y - y)
+        .resize_exact(112, 112, image::imageops::FilterType::Triangle)
+        .into_rgb8();
+    let mut array: Array4<f32> = Array::zeros((1, 3, 112, 112));
+    for (cx, cy, pixel) in crop.enumerate_pixels() {
+        array[[0, 0, cy as usize, cx as usize]] = (pixel[0] as f32 - 127.5) / 128.0;
+        array[[0, 1, cy as usize, cx as usize]] = (pixel[1] as f32 - 127.5) / 128.0;
+        array[[0, 2, cy as usize, cx as usize]] = (pixel[2] as f32 - 127.5) / 128.0;
+    }
+    let mut session = Session::builder()
+        .map_err(|e| format!("session builder: {e}"))?
+        .commit_from_file(model_path)
+        .map_err(|e| format!("load embedding model {}: {}", model_path.display(), e))?;
+    let input = Value::from_array(array).map_err(|e| format!("face input: {e}"))?;
+    let outputs = session
+        .run(inputs!["input.1" => input])
+        .map_err(|e| format!("face embedding inference: {e}"))?;
+    let (_, data) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| format!("face embedding tensor: {e}"))?;
+    let norm = data.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if !norm.is_finite() || norm <= f32::EPSILON {
+        return Err("invalid face embedding norm".to_string());
+    }
+    Ok(data.iter().map(|v| v / norm).collect())
+}
+
 pub fn embed_image_clip(model_path: &Path, image_path: &Path) -> Result<Vec<f32>, String> {
     let mut session = Session::builder()
         .map_err(|e| format!("session builder: {e}"))?
