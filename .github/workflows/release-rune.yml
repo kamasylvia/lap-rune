@@ -1,0 +1,56 @@
+name: Release (Rune bridge)
+
+# Draft R6 release pipeline: builds the Rune bridge on macOS and uploads it
+# as a GitHub Release asset (draft workflow_dispatch; no notarization per
+# owner decision). Enable on tags once the bridge replaces the Tauri shell.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create draft assets for (e.g. v0.5.0-r0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  bridge-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install libheif build deps
+        run: brew install nasm pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Download FFmpeg Sidecars
+        run: bash scripts/download_ffmpeg_sidecar.sh macos aarch64
+      - name: Download AI models (build script inputs)
+        run: bash scripts/download_models.sh
+      - name: Stub frontend dist for Tauri context (no Vue build; bridge doesn't serve it)
+        run: |
+          mkdir -p src-vite/dist
+          printf '<!doctype html><title>Lap Rune bridge CI stub</title>\n' > src-vite/dist/index.html
+      - name: Build Rune bridge (release)
+        run: cargo build --release --manifest-path crates/lap-rune-bridge/Cargo.toml --locked
+      - name: Package bridge asset
+        shell: bash
+        run: |
+          mkdir -p dist-assets
+          cp crates/lap-rune-bridge/target/release/lap-rune-bridge dist-assets/LapRune-macOS-arm64-bridge
+          cp LICENSE* dist-assets/ 2>/dev/null || true
+          (cd dist-assets && zip -qr ../LapRune-macOS-arm64-bridge.zip .)
+          ls -lh LapRune-macOS-arm64-bridge.zip
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LapRune-macOS-arm64-bridge
+          path: LapRune-macOS-arm64-bridge.zip
+      - name: Create draft GitHub Release with asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release create "$TAG" LapRune-macOS-arm64-bridge.zip --draft --title "Lap Rune $TAG (bridge draft)" --notes "Draft Rune bridge asset for pipeline validation. Not a user release; Tauri/Vue remains the shipping shell until R6 parity sign-off."
