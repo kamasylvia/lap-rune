@@ -72,6 +72,10 @@ struct Cli {
     edit_output: Option<PathBuf>,
     edit_rotate: i32,
     edit_hflip: bool,
+    delete_files: Vec<String>,
+    delete_companions: Vec<PathBuf>,
+    trash_dir: Option<PathBuf>,
+    delete_permanent: bool,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -115,6 +119,10 @@ fn parse_args() -> Result<Cli, String> {
     let mut edit_output: Option<PathBuf> = None;
     let mut edit_rotate: i32 = -90;
     let mut edit_hflip = false;
+    let mut delete_files: Vec<String> = Vec::new();
+    let mut delete_companions: Vec<PathBuf> = Vec::new();
+    let mut trash_dir: Option<PathBuf> = None;
+    let mut delete_permanent = false;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -183,6 +191,27 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--import-move" => {
                 import_move = true;
+            }
+            "--delete-file" => {
+                if let Some(value) = args.get(i + 1) {
+                    delete_files.push(value.clone());
+                    i += 1;
+                }
+            }
+            "--delete-companion" => {
+                if let Some(value) = args.get(i + 1) {
+                    delete_companions.push(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--trash-dir" => {
+                if let Some(value) = args.get(i + 1) {
+                    trash_dir = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--delete-permanent" => {
+                delete_permanent = true;
             }
             "--edit-output" => {
                 if let Some(value) = args.get(i + 1) {
@@ -388,6 +417,10 @@ fn parse_args() -> Result<Cli, String> {
         edit_output,
         edit_rotate,
         edit_hflip,
+        delete_files,
+        delete_companions,
+        trash_dir,
+        delete_permanent,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -1350,6 +1383,59 @@ fn main() {
             Err(error) => format!("Xmp unavailable: {error}"),
         },
     };
+    let delete_line = if cli.delete_files.is_empty() {
+        String::new()
+    } else {
+        let mut primaries = Vec::new();
+        let mut parse_err = None;
+        for spec in &cli.delete_files {
+            match spec.split_once(':') {
+                Some((id, path)) => match id.trim().parse::<i64>() {
+                    Ok(id) => primaries.push((id, PathBuf::from(path))),
+                    Err(_) => parse_err = Some(format!("bad file id {id}")),
+                },
+                None => parse_err = Some("expected <file_id>:<path>".to_string()),
+            }
+        }
+        if let Some(error) = parse_err {
+            format!("DeleteGroup unavailable: {error}")
+        } else {
+            let trash_dir = cli.trash_dir.clone().unwrap_or_else(|| std::env::temp_dir().join("lap-rune-trash"));
+            let decision = if cli.delete_permanent {
+                lap_core::DeleteDecision::Permanent { confirmed: true }
+            } else {
+                lap_core::DeleteDecision::Trash
+            };
+            let trash = |path: &std::path::Path| -> Result<(), String> {
+                std::fs::create_dir_all(&trash_dir)
+                    .map_err(|e| format!("create trash dir: {e}"))?;
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".to_string());
+                let mut target = trash_dir.join(&name);
+                if target.exists() {
+                    target = trash_dir.join(format!("{}-{}", name, std::process::id()));
+                }
+                std::fs::rename(path, &target)
+                    .map_err(|e| format!("move to trash {}: {}", target.display(), e))
+            };
+            match lap_core::delete_group(
+                &cli.db_path,
+                &primaries,
+                &cli.delete_companions,
+                decision,
+                trash,
+            ) {
+                Ok(outcome) => format!(
+                    "DeleteGroup: cancelled={} deleted={}",
+                    outcome.cancelled,
+                    outcome.deleted.len()
+                ),
+                Err(error) => format!("DeleteGroup unavailable: {error}"),
+            }
+        }
+    };
     let import_line = if let Some(dest_root) = &cli.import_dest {
         let mode = if cli.import_move {
             lap_core::ImportMode::Move
@@ -1512,7 +1598,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{tag_op_line}\n{import_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{tag_op_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
