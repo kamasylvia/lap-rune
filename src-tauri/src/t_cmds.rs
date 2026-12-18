@@ -5338,7 +5338,7 @@ pub fn get_gps_map_points(
 /// get package info
 #[tauri::command]
 pub fn get_package_info() -> t_utils::PackageInfo {
-    t_utils::PackageInfo::new(GIT_COMMIT_HASH)
+    crate::service::LapService.package_info(GIT_COMMIT_HASH)
 }
 
 /// get the build time
@@ -5743,19 +5743,19 @@ pub fn restore_databases(
 
 #[tauri::command]
 pub fn is_official_lap_running() -> Result<bool, String> {
-    t_storage::is_official_lap_running()
+    crate::service::LapService.is_official_lap_running()
 }
 
 #[tauri::command]
 pub fn get_official_lap_import_info() -> Result<t_storage::OfficialLapImportInfo, String> {
-    t_storage::get_official_lap_import_info()
+    crate::service::LapService.get_official_lap_import_info()
 }
 
 #[tauri::command]
 pub fn import_official_lap_libraries(
     library_ids: Vec<String>,
 ) -> Result<t_storage::OfficialLapImportResult, String> {
-    t_storage::import_official_lap_libraries(&library_ids)
+    crate::service::LapService.import_official_lap_libraries(&library_ids)
 }
 
 #[cfg(test)]

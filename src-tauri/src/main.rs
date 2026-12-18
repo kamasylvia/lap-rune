@@ -44,6 +44,7 @@ mod t_pasteboard;
 mod t_protocol;
 mod t_similar;
 mod t_sqlite;
+mod service;
 mod t_storage;
 mod t_cache_storage;
 mod t_startup;
