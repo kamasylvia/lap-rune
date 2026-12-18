@@ -36,6 +36,8 @@ struct Cli {
     db_path: PathBuf,
     thumb_path: PathBuf,
     thumb_dir: Option<PathBuf>,
+    cache_root: Option<PathBuf>,
+    library_id: String,
     search: Option<String>,
     scroll_y: f32,
     probe: bool,
@@ -50,6 +52,8 @@ fn parse_args() -> Result<Cli, String> {
     let mut demo_migration_count = false;
     let mut search: Option<String> = None;
     let mut scroll_y = 0.0_f32;
+    let mut cache_root: Option<PathBuf> = None;
+    let mut library_id = "default".to_string();
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -67,6 +71,18 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--thumb-dir" => {
                 i += 1;
+            }
+            "--cache-root" => {
+                if let Some(value) = args.get(i + 1) {
+                    cache_root = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--library-id" => {
+                if let Some(value) = args.get(i + 1) {
+                    library_id = value.clone();
+                    i += 1;
+                }
             }
             "--search" => {
                 if let Some(value) = args.get(i + 1) {
@@ -110,6 +126,8 @@ fn parse_args() -> Result<Cli, String> {
         db_path,
         thumb_path,
         thumb_dir,
+        cache_root,
+        library_id,
         search,
         scroll_y,
         probe,
@@ -123,6 +141,7 @@ struct AppState {
     job_status: Rc<RefCell<String>>,
     finished: Cell<bool>,
     images: Rc<Vec<Image>>,
+    thumb_images: Rc<Vec<Option<Image>>>,
     sidebar: Rc<str>,
     records: Rc<Vec<FileRecord>>,
     scroll_y: f32,
@@ -141,13 +160,14 @@ fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
     s.finished.set(true);
     let mut payload = String::new();
     payload.push_str(&format!(
-        "{{\"status\":\"ok\",\"lines\":{},\"albums\":{},\"files\":{}}}\n",
+        "{{\"status\":\"ok\",\"lines\":{},\"albums\":{},\"files\":{},\"thumbs\":{}}}\n",
         s.lines.lines().count(),
         s.lines
             .lines()
             .filter(|line| line.starts_with("Album "))
             .count(),
-        s.records.len()
+        s.records.len(),
+        s.thumb_images.iter().filter(|image| image.is_some()).count()
     ));
     payload.push_str(&format!(
         "{{\"job\":\"{}\"}}\n",
@@ -182,8 +202,18 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .padding(4.0)
                     .gap(4.0)
                     .child(text(format!("#{} {}", record.id, record.name)));
-                if !s.images.is_empty() {
-                    let image = &s.images[(record.id.max(0) as usize) % s.images.len()];
+                let chosen = s
+                    .thumb_images
+                    .get(i)
+                    .and_then(|image| image.as_ref())
+                    .or_else(|| {
+                        if s.images.is_empty() {
+                            None
+                        } else {
+                            Some(&s.images[(record.id.max(0) as usize) % s.images.len()])
+                        }
+                    });
+                if let Some(image) = chosen {
                     let mut preview = rune::el().w(148.0).h(100.0).role("img");
                     preview = preview.pixels_fit(image.pixels(), SurfaceFit::Fit);
                     cell_el = cell_el.child(preview);
@@ -402,6 +432,30 @@ fn main() {
     let state_lines: Rc<str> = Rc::from(lines);
     let state_job_status = job_status.clone();
     let state_images: Rc<Vec<Image>> = Rc::new(images);
+    let mut thumb_images: Vec<Option<Image>> = vec![None; records.len()];
+    if let Some(root) = &cli.cache_root {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        for (index, record) in records.iter().enumerate().take(256) {
+            let (Some(key), Some(album_id)) = (&record.thumb_key, record.album_id) else {
+                continue;
+            };
+            for ext in ["jpg", "png"] {
+                let Ok(path) =
+                    lap_core::thumb_cache_path(root, &cli.library_id, album_id, key, ext)
+                else {
+                    continue;
+                };
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+                    let image = cache.load_scaled(bytes, 200.0, 2.0);
+                    let _ = image.wait();
+                    thumb_images[index] = Some(image);
+                    break;
+                }
+            }
+        }
+    }
+    let state_thumb_images: Rc<Vec<Option<Image>>> = Rc::new(thumb_images);
     let state_records: Rc<Vec<FileRecord>> = Rc::new(records);
     let scroll_y = cli.scroll_y;
 
@@ -422,6 +476,7 @@ fn main() {
             job_status: state_job_status.clone(),
             finished: Cell::new(false),
             images: state_images.clone(),
+            thumb_images: state_thumb_images.clone(),
             sidebar: sidebar_lines_init.clone(),
             records: state_records.clone(),
             scroll_y,
