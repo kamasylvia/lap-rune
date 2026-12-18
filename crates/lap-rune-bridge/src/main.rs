@@ -21,7 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lap_core::{
-    AdvancedStatusBackend, AlbumQueryBackend, FileInfoBackend, FileQueryBackend, FilesQuery,
+    AdvancedStatusBackend, AlbumQueryBackend, BasicEditor, EditPlan, EditPlanBackend,
+    FileInfoBackend, FileQueryBackend, FilesQuery,
     FileOpsBackend, FormatSniffer, FsFileOps, MediaProbeBackend, ReleaseManifestBackend,
     SqliteAdvancedStatus,
     SqliteAlbumQuery, SqliteFileInfo, SqliteFileQuery, StaticReleaseManifest,
@@ -269,6 +270,18 @@ fn main() {
         ),
         Err(error) => format!("Rename unavailable: {error}"),
     };
+    let edit_line = match BasicEditor.normalize_edit(&EditPlan {
+        rotate_degrees: -90,
+        flip_horizontal: true,
+        flip_vertical: false,
+        crop: Some([0, 0, 800, 600]),
+    }) {
+        Ok(plan) => format!(
+            "Edit: rotate={}° flipH={} crop={:?}",
+            plan.rotate_degrees, plan.flip_horizontal, plan.crop
+        ),
+        Err(error) => format!("Edit unavailable: {error}"),
+    };
     let mut lines = format!(
         "Lap Rune bridge POC — {} ({} record(s), offset {}, limit {})",
         cli.db_path.display(),
@@ -277,7 +290,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{rename_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{rename_line}\n{edit_line}"
     ));
     for record in &records {
         lines.push_str(&format!(

@@ -464,6 +464,41 @@ impl FileOpsBackend for FsFileOps {
     }
 }
 
+/// Declarative image-edit plan (R5 editor seam; no pixel mutation).
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EditPlan {
+    pub rotate_degrees: i32,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+    pub crop: Option<[u32; 4]>,
+}
+
+/// Pure edit-plan normalization for the editor seam.
+pub trait EditPlanBackend {
+    fn normalize_edit(&self, plan: &EditPlan) -> Result<EditPlan, String>;
+}
+
+/// Normalizes rotation into `[0, 360)` and validates crop rectangles.
+pub struct BasicEditor;
+
+impl EditPlanBackend for BasicEditor {
+    fn normalize_edit(&self, plan: &EditPlan) -> Result<EditPlan, String> {
+        let rotate_degrees = plan.rotate_degrees.rem_euclid(360);
+        if let Some([_x, _y, w, h]) = plan.crop
+            && (w == 0 || h == 0)
+        {
+            return Err("invalid crop: zero width/height".to_string());
+        }
+        Ok(EditPlan {
+            rotate_degrees,
+            flip_horizontal: plan.flip_horizontal,
+            flip_vertical: plan.flip_vertical,
+            crop: plan.crop,
+        })
+    }
+}
+
 /// One release asset descriptor for the `gh release` manifest (R6).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -666,6 +701,22 @@ mod tests {
         let clash = FsFileOps.preview_rename(&from, "taken.jpg").unwrap();
         assert!(clash.would_overwrite);
         assert!(FsFileOps.preview_rename(&from, "../evil.jpg").is_err());
+        let normalized = BasicEditor
+            .normalize_edit(&EditPlan {
+                rotate_degrees: -90,
+                flip_horizontal: true,
+                flip_vertical: false,
+                crop: Some([0, 0, 100, 50]),
+            })
+            .unwrap();
+        assert_eq!(normalized.rotate_degrees, 270);
+        assert!(normalized.flip_horizontal);
+        assert!(BasicEditor
+            .normalize_edit(&EditPlan {
+                crop: Some([0, 0, 0, 10]),
+                ..EditPlan::default()
+            })
+            .is_err());
         let status = SqliteAdvancedStatus::new(&db_path).advanced_status().unwrap();
         assert_eq!(status.face_file_count, 0);
         assert_eq!(status.person_count, 0);
