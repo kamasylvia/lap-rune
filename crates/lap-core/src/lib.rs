@@ -3252,15 +3252,16 @@ where
     F: Fn() -> bool,
     G: FnMut(u64, u64),
 {
-    index_album_cached(db_path, album_id, None, "", cancel, progress)
+    index_album_cached(db_path, album_id, None, "", None, cancel, progress)
 }
 
-#[allow(clippy::collapsible_if, clippy::collapsible_match)]
+#[allow(clippy::collapsible_if, clippy::collapsible_match, clippy::type_complexity)]
 pub fn index_album_cached<F, G>(
     db_path: &std::path::Path,
     album_id: i64,
     cache_root: Option<&std::path::Path>,
     library_id: &str,
+    mut fallback_thumb: Option<&mut dyn FnMut(&std::path::Path, &std::path::Path) -> Result<u64, String>>,
     cancel: F,
     mut progress: G,
 ) -> Result<AlbumIndexOutcome, String>
@@ -3365,7 +3366,7 @@ where
         let meta = std::fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
         let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
         let is_video = matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "avi" | "mkv" | "mts" | "m2ts");
-        let content_hash = if is_video { String::new() } else { sha256_hex(&path).unwrap_or_default() };
+        let content_hash = sha256_hex(&path).unwrap_or_default();
         let thumb_key = if content_hash.len() >= 2 { content_hash.clone() } else { String::new() };
         let (width, height) = if is_video {
             (None, None)
@@ -3455,24 +3456,40 @@ where
         let file_id = conn.last_insert_rowid();
         let mut thumb_done = false;
         if let Some(root) = cache_root {
-            if !is_video && thumb_key.len() >= 2 {
+            if thumb_key.len() >= 2 {
                 if let Ok(thumb_path) = thumb_cache_path(root, library_id, album_id, &thumb_key, "jpg") {
-                    let result = (|| -> Result<u64, String> {
-                        if let Some(parent) = thumb_path.parent() {
-                            std::fs::create_dir_all(parent).map_err(|e| format!("thumb dir: {e}"))?;
+                    let mut thumb_size_res: Option<u64> = None;
+                    if !is_video {
+                        let result = (|| -> Result<u64, String> {
+                            if let Some(parent) = thumb_path.parent() {
+                                std::fs::create_dir_all(parent).map_err(|e| format!("thumb dir: {e}"))?;
+                            }
+                            let img = image::open(&path).map_err(|e| format!("decode thumb: {e}"))?;
+                            let scaled = img.thumbnail(256, 256);
+                            let mut bytes = Vec::new();
+                            let mut cursor = std::io::Cursor::new(&mut bytes);
+                            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 80);
+                            scaled.write_with_encoder(encoder).map_err(|e| format!("encode thumb: {e}"))?;
+                            let tmp = thumb_path.with_extension(format!("jpg.tmp-{}", std::process::id()));
+                            std::fs::write(&tmp, &bytes).map_err(|e| format!("write thumb: {e}"))?;
+                            std::fs::rename(&tmp, &thumb_path).map_err(|e| format!("install thumb: {e}"))?;
+                            Ok(bytes.len() as u64)
+                        })();
+                        if let Ok(size) = result {
+                            thumb_size_res = Some(size);
                         }
-                        let img = image::open(&path).map_err(|e| format!("decode thumb: {e}"))?;
-                        let scaled = img.thumbnail(256, 256);
-                        let mut bytes = Vec::new();
-                        let mut cursor = std::io::Cursor::new(&mut bytes);
-                        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 80);
-                        scaled.write_with_encoder(encoder).map_err(|e| format!("encode thumb: {e}"))?;
-                        let tmp = thumb_path.with_extension(format!("jpg.tmp-{}", std::process::id()));
-                        std::fs::write(&tmp, &bytes).map_err(|e| format!("write thumb: {e}"))?;
-                        std::fs::rename(&tmp, &thumb_path).map_err(|e| format!("install thumb: {e}"))?;
-                        Ok(bytes.len() as u64)
-                    })();
-                    if let Ok(thumb_size) = result {
+                    }
+                    if thumb_size_res.is_none() {
+                        if let Some(callback) = fallback_thumb.as_deref_mut() {
+                            if let Some(parent) = thumb_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if let Ok(size) = callback(&path, &thumb_path) {
+                                thumb_size_res = Some(size);
+                            }
+                        }
+                    }
+                    if let Some(thumb_size) = thumb_size_res {
                         if has_column(&conn, "athumbs", "file_id") {
                             let mut tcols = vec!["file_id"];
                             let mut tvals: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(file_id)];

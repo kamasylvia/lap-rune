@@ -2626,11 +2626,73 @@ fn main() {
         let count = std::cell::Cell::new(0u64);
         let cancel_after = cli.index_cancel_after;
         let mut last_progress = 0u64;
+        let ffmpeg = format!(
+            "src-tauri/resources/ffmpeg/ffmpeg-{}-apple-darwin",
+            std::env::consts::ARCH
+        );
+        let mut fallback = |src: &Path, out: &Path| -> Result<u64, String> {
+            let ext = src
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_video = matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "avi" | "mkv" | "mts" | "m2ts");
+            let is_heic = matches!(ext.as_str(), "heic" | "heif");
+            let is_raw = matches!(ext.as_str(), "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2" | "pef" | "srw");
+            if is_heic {
+                let bytes = lap_rune::t_heif::get_heif_thumbnail(
+                    &src.to_string_lossy(),
+                    1,
+                    256,
+                )?
+                .ok_or_else(|| format!("heif thumbnail unavailable: {}", src.display()))?;
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("thumb dir: {e}"))?;
+                }
+                let tmp = out.with_extension(format!("jpg.tmp-{}", std::process::id()));
+                std::fs::write(&tmp, &bytes).map_err(|e| format!("write heif thumb: {e}"))?;
+                std::fs::rename(&tmp, out).map_err(|e| format!("install heif thumb: {e}"))?;
+                return Ok(bytes.len() as u64);
+            }
+            if is_raw {
+                let bytes = lap_rune::t_libraw::get_raw_thumbnail(
+                    &src.to_string_lossy(),
+                    256,
+                    lap_rune::t_raw_display::RawDisplayOptions::rendered_bright(),
+                )?
+                .ok_or_else(|| format!("raw thumbnail unavailable: {}", src.display()))?;
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("thumb dir: {e}"))?;
+                }
+                let tmp = out.with_extension(format!("jpg.tmp-{}", std::process::id()));
+                std::fs::write(&tmp, &bytes).map_err(|e| format!("write raw thumb: {e}"))?;
+                std::fs::rename(&tmp, out).map_err(|e| format!("install raw thumb: {e}"))?;
+                return Ok(bytes.len() as u64);
+            }
+            if is_video {
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("thumb dir: {e}"))?;
+                }
+                let status = std::process::Command::new(&ffmpeg)
+                    .args(["-y", "-loglevel", "error", "-i"])
+                    .arg(src)
+                    .args(["-frames:v", "1", "-vf", "scale=256:256:force_original_aspect_ratio=decrease"])
+                    .arg(out)
+                    .status()
+                    .map_err(|e| format!("ffmpeg poster: {e}"))?;
+                if !status.success() || !out.exists() {
+                    return Err(format!("ffmpeg poster failed for {}", src.display()));
+                }
+                return Ok(std::fs::metadata(out).map(|m| m.len()).unwrap_or(0));
+            }
+            Err(format!("unsupported fallback thumb: {}", src.display()))
+        };
         let result = lap_core::index_album_cached(
             &cli.db_path,
             album_id,
             cli.cache_root.as_deref(),
             &cli.library_id,
+            Some(&mut fallback),
             || cancel_after.is_some_and(|limit| count.get() >= limit),
             |scanned, total| {
                 count.set(scanned);
