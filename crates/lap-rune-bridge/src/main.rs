@@ -88,6 +88,7 @@ struct Cli {
     ai_download: Option<String>,
     ai_base_url: Option<String>,
     ai_cancel_after: Option<u64>,
+    ai_manifest: Option<PathBuf>,
     drop_paths: Option<String>,
     drop_dest: Option<PathBuf>,
     handle_arg: Option<String>,
@@ -220,6 +221,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut ai_download: Option<String> = None;
     let mut ai_base_url: Option<String> = None;
     let mut ai_cancel_after: Option<u64> = None;
+    let mut ai_manifest: Option<PathBuf> = None;
     let mut drop_paths: Option<String> = None;
     let mut drop_dest: Option<PathBuf> = None;
     let mut handle_arg: Option<String> = None;
@@ -810,6 +812,9 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--ai-manifest" => {
+                if let Some(value) = args.get(i + 1) { ai_manifest = Some(PathBuf::from(value)); i += 1; }
+            }
             "--ai-cancel-after" => {
                 if let Some(value) = args.get(i + 1) {
                     ai_cancel_after = value.parse().ok();
@@ -1023,6 +1028,7 @@ fn parse_args() -> Result<Cli, String> {
         ai_download,
         ai_base_url,
         ai_cancel_after,
+        ai_manifest,
         drop_paths,
         drop_dest,
         handle_arg,
@@ -4416,7 +4422,25 @@ fn main() {
         let parts: Vec<&str> = spec.splitn(3, ':').collect();
         if parts.len() >= 2 {
             let size = parts.get(2).and_then(|v| v.parse::<u32>().ok()).unwrap_or(256);
-            match lap_core::generate_directory_thumbnails(Path::new(parts[0]), Path::new(parts[1]), size) {
+            let mut dir_fallback = |src: &Path, out: &Path, ext: &str| -> Result<u64, String> {
+                let bytes = if matches!(ext, "heic" | "heif") {
+                    lap_rune::t_heif::get_heif_thumbnail(&src.to_string_lossy(), 1, size)?
+                        .ok_or_else(|| format!("heif thumbnail unavailable: {}", src.display()))?
+                } else if matches!(ext, "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2" | "pef" | "srw") {
+                    lap_rune::t_libraw::get_raw_thumbnail(
+                        &src.to_string_lossy(), size,
+                        lap_rune::t_raw_display::RawDisplayOptions::rendered_bright(),
+                    )?.ok_or_else(|| format!("raw thumbnail unavailable: {}", src.display()))?
+                } else {
+                    return Err(format!("no directory thumbnail fallback for {ext}"));
+                };
+                if let Some(parent) = out.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("thumb dir: {e}"))?; }
+                let tmp = out.with_extension(format!("jpg.tmp-{}", std::process::id()));
+                std::fs::write(&tmp, &bytes).map_err(|e| format!("write dir thumb: {e}"))?;
+                std::fs::rename(&tmp, out).map_err(|e| format!("install dir thumb: {e}"))?;
+                Ok(bytes.len() as u64)
+            };
+            match lap_core::generate_directory_thumbnails(Path::new(parts[0]), Path::new(parts[1]), size, Some(&mut dir_fallback)) {
                 Ok(s) => format!("DirThumbs: src={} out={} size={size} visited={} written={} skipped={}", parts[0], parts[1], s.visited, s.written, s.skipped),
                 Err(error) => format!("DirThumbs unavailable: {error}"),
             }
@@ -4515,13 +4539,18 @@ fn main() {
         "NativeSeam: not requested".to_string()
     };
     let ai_download_line = if let Some(spec) = &cli.ai_download {
+        let manifest_expected = cli.ai_manifest.as_ref().and_then(|path| {
+            std::fs::read_to_string(path).ok()
+                .and_then(|text| lap_core::manifest_checksum_for_name(&text, spec.split_once(':').map(|(n, _)| n).unwrap_or(spec.as_str())))
+        });
         let (name, url_spec) = match spec.split_once(':') {
             Some((name, rest)) => (name, rest.strip_prefix("//").map(|r| format!("http://{r}")).unwrap_or_else(|| rest.to_string())),
             None => (spec.as_str(), cli.ai_base_url.clone().unwrap_or_default()),
         };
         let model_dir = cli.model_dir.clone().unwrap_or_else(|| PathBuf::from("src-tauri/resources/models"));
         let cancel_after = cli.ai_cancel_after;
-        match lap_core::ai_download_model_url(&url_spec, &model_dir, name, None, |written| {
+        let expected = manifest_expected.as_deref();
+        match lap_core::ai_download_model_url(&url_spec, &model_dir, name, expected, |written| {
             cancel_after.is_some_and(|limit| written >= limit)
         }) {
             Ok(bytes) => format!("AiDownload: name={name} bytes={bytes} dir={}", model_dir.display()),
@@ -5149,6 +5178,7 @@ fn main() {
         || cli.ai_status
         || cli.ai_install.is_some()
         || cli.ai_download.is_some()
+        || cli.ai_manifest.is_some()
         || cli.drop_paths.is_some()
         || cli.handle_arg.is_some()
         || cli.paste_text.is_some()

@@ -3006,6 +3006,23 @@ pub fn update_metadata_batch(
     Ok(updated)
 }
 
+/// Parse a `sha256sums.txt` manifest (`<64hex>  [*]models/name`) and select
+/// the checksum whose basename/name matches the requested model file.
+pub fn manifest_checksum_for_name(manifest: &str, name: &str) -> Option<String> {
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let mut parts = line.split_whitespace();
+        let sum = parts.next()?;
+        let file = parts.next()?.trim_start_matches('*');
+        let base = file.rsplit('/').next().unwrap_or(file);
+        if base == name && sum.len() == 64 && sum.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(sum.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
 /// 16-bin luminance histogram from packed RGB8 bytes (R5 viewer histogram).
 pub fn luminance_histogram(rgb: &[u8]) -> [u32; 16] {
     let mut bins = [0u32; 16];
@@ -4377,7 +4394,9 @@ where
     std::fs::create_dir_all(model_dir)
         .map_err(|e| format!("create model dir {}: {e}", model_dir.display()))?;
     let suffix = format!("/{name}");
-    let is_full = (base_or_url.starts_with("http://") || base_or_url.starts_with("file://"))
+    let is_full = (base_or_url.starts_with("http://")
+        || base_or_url.starts_with("https://")
+        || base_or_url.starts_with("file://"))
         && base_or_url.ends_with(&suffix);
     let url = if is_full {
         base_or_url.to_string()
@@ -4410,45 +4429,19 @@ where
                 if n == 0 { break; }
                 write_chunk(&mut file, &buf[..n], &mut written)?;
             }
-        } else {
-            let rest = url.strip_prefix("http://")
-                .ok_or_else(|| format!("unsupported model URL for {name}; use http:// or file:// test seam"))?;
-            let (host_port, path) = rest.split_once('/').ok_or_else(|| format!("bad model URL: {url}"))?;
-            let mut stream = std::net::TcpStream::connect(host_port)
-                .map_err(|e| format!("connect {host_port}: {e}"))?;
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-            write!(stream, "GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
-                .map_err(|e| format!("write HTTP request: {e}"))?;
+        } else if url.starts_with("http://") || url.starts_with("https://") {
+            let mut response = ureq::get(&url)
+                .call()
+                .map_err(|e| format!("HTTP request {url}: {e}"))?;
+            let expected_len = response
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            let mut reader = response.body_mut().as_reader();
             let mut buf = [0u8; 8192];
-            let mut pending = Vec::new();
-            let mut expected_len: Option<u64> = None;
             loop {
-                let n = stream.read(&mut buf).map_err(|e| format!("read HTTP headers: {e}"))?;
-                if n == 0 { return Err("empty HTTP response".to_string()); }
-                pending.extend_from_slice(&buf[..n]);
-                if let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&pending[..pos]).to_string();
-                    let first = headers.lines().next().unwrap_or("");
-                    if !first.contains(" 200") {
-                        return Err(format!("HTTP status: {first}"));
-                    }
-                    for line in headers.lines() {
-                        let lower = line.to_ascii_lowercase();
-                        if let Some(v) = lower.strip_prefix("content-length:") {
-                            expected_len = v.trim().parse().ok();
-                        }
-                    }
-                    let body_start = pos + 4;
-                    let body: Vec<u8> = pending[body_start..].to_vec();
-                    pending.clear();
-                    if !body.is_empty() {
-                        write_chunk(&mut file, &body, &mut written)?;
-                    }
-                    break;
-                }
-            }
-            loop {
-                let n = stream.read(&mut buf).map_err(|e| format!("read HTTP body: {e}"))?;
+                let n = reader.read(&mut buf).map_err(|e| format!("read HTTP body: {e}"))?;
                 if n == 0 { break; }
                 write_chunk(&mut file, &buf[..n], &mut written)?;
             }
@@ -4457,6 +4450,8 @@ where
             {
                 return Err(format!("size mismatch: expected {len}, got {written}"));
             }
+        } else {
+            return Err(format!("unsupported model URL for {name}; use https://, http:// or file://"));
         }
         file.flush().map_err(|e| format!("flush model temp: {e}"))?;
         if written == 0 {
@@ -4644,16 +4639,19 @@ pub struct DirThumbStats {
 
 /// Recursive visible-image directory thumbnail generation (Lap semantics:
 /// preserve relative path with `.jpg` extension under output_dir).
+#[allow(clippy::type_complexity)]
 pub fn generate_directory_thumbnails(
     dir: &std::path::Path,
     output_dir: &std::path::Path,
     size: u32,
+    mut fallback: Option<&mut dyn FnMut(&std::path::Path, &std::path::Path, &str) -> Result<u64, String>>,
 ) -> Result<DirThumbStats, String> {
     if !dir.is_dir() {
         return Err(format!("directory not found: {}", dir.display()));
     }
     std::fs::create_dir_all(output_dir).map_err(|e| format!("create dir thumbs: {e}"))?;
-    fn walk(src: &std::path::Path, root: &std::path::Path, out_root: &std::path::Path, size: u32, stats: &mut DirThumbStats) -> Result<(), String> {
+    #[allow(clippy::type_complexity)]
+    fn walk(src: &std::path::Path, root: &std::path::Path, out_root: &std::path::Path, size: u32, stats: &mut DirThumbStats, fallback: &mut Option<&mut dyn FnMut(&std::path::Path, &std::path::Path, &str) -> Result<u64, String>>) -> Result<(), String> {
         let entries = std::fs::read_dir(src).map_err(|e| format!("read dir {}: {e}", src.display()))?;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -4661,19 +4659,24 @@ pub fn generate_directory_thumbnails(
             if name.starts_with('.') { continue; }
             let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
             if meta.is_dir() {
-                walk(&path, root, out_root, size, stats)?;
+                walk(&path, root, out_root, size, stats, fallback)?;
                 continue;
             }
             if !meta.is_file() { continue; }
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif") {
+            if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2" | "pef" | "srw") {
                 continue;
             }
             stats.visited += 1;
-            let Ok(img) = image::open(&path) else { stats.skipped += 1; continue };
-            let scaled = img.thumbnail(size, size);
             let rel = path.strip_prefix(root).unwrap_or(&path);
             let target = out_root.join(rel).with_extension("jpg");
+            let Ok(img) = image::open(&path) else {
+                if let Some(cb) = fallback.as_deref_mut() {
+                    if cb(&path, &target, &ext).is_ok() { stats.written += 1; } else { stats.skipped += 1; }
+                } else { stats.skipped += 1; }
+                continue;
+            };
+            let scaled = img.thumbnail(size, size);
             if let Some(parent) = target.parent() { let _ = std::fs::create_dir_all(parent); }
             let tmp = target.with_extension(format!("jpg.tmp-{}", std::process::id()));
             let mut bytes = Vec::new();
@@ -4688,7 +4691,7 @@ pub fn generate_directory_thumbnails(
         Ok(())
     }
     let mut stats = DirThumbStats::default();
-    walk(dir, dir, output_dir, size, &mut stats)?;
+    walk(dir, dir, output_dir, size, &mut stats, &mut fallback)?;
     Ok(stats)
 }
 
