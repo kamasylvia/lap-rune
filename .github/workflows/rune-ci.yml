@@ -35,6 +35,10 @@ jobs:
         run: bash scripts/download_ffmpeg_sidecar.sh macos aarch64
       - name: Download AI models (build script inputs)
         run: bash scripts/download_models.sh
+      - name: Stub frontend dist for Tauri context (no Vue build; bridge doesn't serve it)
+        run: |
+          mkdir -p src-vite/dist
+          printf '<!doctype html><title>Lap Rune bridge CI stub</title>\n' > src-vite/dist/index.html
       - name: Build Rune bridge
         run: cargo build --manifest-path crates/lap-rune-bridge/Cargo.toml --locked
       - name: Create 10k fixture DB and thumbnail
