@@ -35,6 +35,7 @@ use rune::{
 struct Cli {
     db_path: PathBuf,
     thumb_path: PathBuf,
+    search: Option<String>,
     probe: bool,
     demo_migration_count: bool,
     passthrough: Vec<String>,
@@ -45,6 +46,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut db_path: Option<PathBuf> = None;
     let mut probe = false;
     let mut demo_migration_count = false;
+    let mut search: Option<String> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -59,6 +61,12 @@ fn parse_args() -> Result<Cli, String> {
             "--probe" => probe = true,
             "--thumb" => {
                 i += 1;
+            }
+            "--search" => {
+                if let Some(value) = args.get(i + 1) {
+                    search = Some(value.clone());
+                    i += 1;
+                }
             }
             "--demo-migration-count" => demo_migration_count = true,
             other => {
@@ -84,6 +92,7 @@ fn parse_args() -> Result<Cli, String> {
     Ok(Cli {
         db_path,
         thumb_path,
+        search,
         probe,
         demo_migration_count,
         passthrough,
@@ -243,7 +252,7 @@ fn main() {
     let query = FilesQuery {
         offset: 0,
         limit: 10_000,
-        name_contains: None,
+        name_contains: cli.search.clone(),
     };
     let records = match backend.query_files(&query) {
         Ok(records) => records,
