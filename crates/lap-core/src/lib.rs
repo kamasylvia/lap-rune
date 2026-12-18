@@ -778,6 +778,14 @@ impl MediaProbeBackend for FormatSniffer {
                 detail,
             });
         }
+        if let Some((w, h, bit_depth, color_type)) = png_header(&bytes) {
+            return Ok(MediaProbe {
+                path: name,
+                byte_len,
+                kind: "png".to_string(),
+                detail: format!("{}x{}+bits={}+color={}", w, h, bit_depth, color_type),
+            });
+        }
         if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
             let brand = String::from_utf8_lossy(&bytes[8..12]).into_owned();
             return Ok(MediaProbe {
@@ -794,6 +802,23 @@ impl MediaProbeBackend for FormatSniffer {
             detail: String::new(),
         })
     }
+}
+
+/// PNG IHDR fields: `(width, height, bit_depth, color_type)` (no pixel decode).
+pub fn png_header(bytes: &[u8]) -> Option<(u32, u32, u8, u8)> {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 26 || &bytes[0..8] != SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((width, height, bytes[24], bytes[25]))
+}
+
+/// Linear 10-bit (0..1023) → SDR 8-bit tone-map helper for HDR render path.
+pub fn tone_map_10bit(sample: u16) -> u8 {
+    let clamped = sample.min(1023) as u32;
+    ((clamped * 255 + 511) / 1023) as u8
 }
 
 /// Offset of an embedded MP4 (`ftyp` box) appended after JPEG EOI, used by
@@ -1818,6 +1843,15 @@ mod tests {
         assert_eq!(probe.detail, "12288x16384");
         let hdr_sof = [0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 10, 0x40, 0x00, 0x30, 0x00, 3];
         assert_eq!(jpeg_sof(&hdr_sof), Some((12288, 16384, 10, 3)));
+        let png_hdr = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0x20, 0, 0, 0, 0x10, 0, 16, 2, 0, 0, 0,
+        ];
+        assert_eq!(png_header(&png_hdr), Some((8192, 4096, 16, 2)));
+        assert_eq!(tone_map_10bit(0), 0);
+        assert_eq!(tone_map_10bit(1023), 255);
+        assert_eq!(tone_map_10bit(1024), 255);
+        assert_eq!(tone_map_10bit(512), 128);
         let motion_path = dir.join("motion.jpg");
         let mut motion_bytes = vec![
             0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0x40, 0x00, 0x30, 0x00,
