@@ -232,6 +232,8 @@ pub fn clean_unused_thumbnail_cache(
     cache_root: &std::path::Path,
     library_id: &str,
 ) -> Result<ThumbCleanupOutcome, String> {
+    fs_mutation_guard(cache_root)?;
+    fs_mutation_guard(&cache_root.join(library_id))?;
     let conn = rusqlite::Connection::open(db_path)
         .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
     let expected = expected_thumb_rows(&conn, cache_root, library_id, None)?;
@@ -258,6 +260,8 @@ pub fn regenerate_missing_thumbnails(
     library_id: &str,
     album_filter: Option<i64>,
 ) -> Result<ThumbRegenOutcome, String> {
+    fs_mutation_guard(cache_root)?;
+    fs_mutation_guard(&cache_root.join(library_id))?;
     let conn = rusqlite::Connection::open(db_path)
         .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
     let expected = expected_thumb_rows(&conn, cache_root, library_id, album_filter)?;
@@ -286,6 +290,10 @@ pub fn regenerate_missing_thumbnails(
 }
 pub fn clear_thumbnail_cache(cache_root: &std::path::Path, library_id: &str) -> ThumbCacheStats {
     let dir = cache_root.join(library_id);
+    if let Err(e) = fs_mutation_guard(cache_root).and_then(|_| fs_mutation_guard(&dir)) {
+        eprintln!("{e}");
+        return ThumbCacheStats::default();
+    }
     let mut files = Vec::new();
     walk_cache_files(&dir, &mut files);
     let mut removed = ThumbCacheStats::default();
@@ -340,6 +348,60 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
         is_favorite: row.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
         culling_flag: row.get(11)?,
     })
+}
+
+/// Filesystem mutation guard. Headless/scripted callers MUST set
+/// `LAP_RUNE_FS_SANDBOX_ROOT` to a temp root; the desktop app must opt in
+/// explicitly with `LAP_RUNE_ALLOW_LIVE_FS=1`. Every path is canonicalized
+/// through its longest existing ancestor and must lie inside the root.
+static FS_MUTATION_DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn fs_mutation_denied() -> bool {
+    FS_MUTATION_DENIED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn fs_mutation_guard(path: &std::path::Path) -> Result<(), String> {
+    let deny = |message: String| {
+        FS_MUTATION_DENIED.store(true, std::sync::atomic::Ordering::SeqCst);
+        Err(message)
+    };
+    let root = if let Some(root) = std::env::var_os("LAP_RUNE_FS_SANDBOX_ROOT") {
+        let root = PathBuf::from(root);
+        std::fs::canonicalize(&root).map_err(|e| format!("FS sandbox root {} invalid: {e}", root.display()))?
+    } else if std::env::var("LAP_RUNE_ALLOW_LIVE_FS").ok().as_deref() == Some("1") {
+        return Ok(());
+    } else {
+        return deny("FS mutation refused: set LAP_RUNE_FS_SANDBOX_ROOT to a temp root (headless/tests) or LAP_RUNE_ALLOW_LIVE_FS=1 (desktop app)".to_string());
+    };
+    let abs = if path.is_absolute() { path.to_path_buf() } else {
+        std::env::current_dir().map_err(|e| format!("cwd: {e}"))?.join(path)
+    };
+    let mut existing = abs.clone();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else { break };
+        suffix.push(name);
+        let Some(parent) = existing.parent() else { break };
+        existing = parent.to_path_buf();
+    }
+    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for part in suffix.into_iter().rev() { resolved.push(part); }
+    let mut norm = PathBuf::new();
+    for comp in resolved.components() {
+        use std::path::Component;
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => { norm.pop(); }
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    if !norm.starts_with(&root) {
+        return deny(format!(
+            "FS mutation refused outside sandbox root: path={} resolved={} root={}",
+            path.display(), norm.display(), root.display()
+        ));
+    }
+    Ok(())
 }
 
 fn table_exists(conn: &rusqlite::Connection, name: &str) -> Result<bool, String> {
@@ -2012,6 +2074,12 @@ pub fn apply_batch_rename(
         }
         planned.push((*file_id, from.clone(), target, skipped));
     }
+    for (_, from, target, skipped) in &planned {
+        if !skipped {
+            fs_mutation_guard(from)?;
+            fs_mutation_guard(target)?;
+        }
+    }
     let mut conn = rusqlite::Connection::open(db_path)
         .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
     let tx = conn
@@ -2105,6 +2173,7 @@ pub fn import_and_organize(
     dest_root: &std::path::Path,
     mode: ImportMode,
 ) -> Result<Vec<ImportOutcome>, String> {
+    fs_mutation_guard(dest_root)?;
     let mut outcomes = Vec::with_capacity(sources.len());
     for src in sources {
         if !src.is_file() {
@@ -2118,6 +2187,7 @@ pub fn import_and_organize(
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let dir = dest_root.join(date_folder_for_unix(secs));
+        fs_mutation_guard(&dir)?;
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("create {}: {}", dir.display(), e))?;
         let file_name = src
@@ -2245,6 +2315,7 @@ pub fn backup_library(
     if dest_db.exists() {
         return Err(format!("backup destination exists: {}", dest_db.display()));
     }
+    fs_mutation_guard(dest_dir)?;
     std::fs::create_dir_all(dest_dir)
         .map_err(|e| format!("create {}: {}", dest_dir.display(), e))?;
     let src = rusqlite::Connection::open_with_flags(
@@ -2281,6 +2352,8 @@ pub fn restore_library(
     dest_db: &std::path::Path,
     dest_thumb_root: &std::path::Path,
 ) -> Result<BackupStats, String> {
+    fs_mutation_guard(dest_db)?;
+    fs_mutation_guard(dest_thumb_root)?;
     let src_db = backup_dir.join("library.db");
     if !src_db.is_file() {
         return Err(format!("backup missing: {}", src_db.display()));
@@ -2360,6 +2433,7 @@ where
     paths.extend(companions.iter().cloned());
     let mut deleted = Vec::new();
     for path in &paths {
+        fs_mutation_guard(path)?;
         if !path.exists() {
             continue;
         }
@@ -2836,6 +2910,8 @@ impl FolderOps {
     ) -> Result<i64, String> {
         let name = Self::validate_name(name)?;
         let path = PathBuf::from(parent_path).join(name);
+        fs_mutation_guard(std::path::Path::new(parent_path))?;
+        fs_mutation_guard(&path)?;
         std::fs::create_dir(&path)
             .map_err(|e| format!("create folder {}: {}", path.display(), e))?;
         let now = Self::now_secs();
@@ -2895,6 +2971,8 @@ impl FolderOps {
         let old_path_buf = PathBuf::from(&old_path);
         let parent = old_path_buf.parent().ok_or_else(|| "folder has no parent".to_string())?;
         let new_path = parent.join(new_name);
+        fs_mutation_guard(&old_path_buf)?;
+        fs_mutation_guard(&new_path)?;
         if new_path.exists() {
             return Err(format!("destination exists: {}", new_path.display()));
         }
@@ -2936,6 +3014,8 @@ impl FolderOps {
         };
         let old_path_buf = PathBuf::from(&old_path);
         let new_path = PathBuf::from(new_parent_path).join(&album_name);
+        fs_mutation_guard(&old_path_buf)?;
+        fs_mutation_guard(&new_path)?;
         if new_path.starts_with(&old_path_buf) {
             return Err("cannot move folder into itself".to_string());
         }
@@ -2989,6 +3069,8 @@ impl FolderOps {
                 .map_err(|e| format!("folder not found {folder_id}: {e}"))?
         };
         let path_buf = PathBuf::from(&path);
+        fs_mutation_guard(&path_buf)?;
+        fs_mutation_guard(trash_dir)?;
         let non_empty = std::fs::read_dir(&path_buf)
             .map_err(|e| format!("read folder: {e}"))?
             .next()
@@ -3272,7 +3354,9 @@ pub fn remove_album_cache(
     library_id: &str,
     album_id: i64,
 ) -> Result<(u64, u64), String> {
+    fs_mutation_guard(cache_root)?;
     let dir = cache_root.join(library_id).join(album_id.to_string());
+    fs_mutation_guard(&dir)?;
     if !dir.exists() { return Ok((0, 0)); }
     let mut files = Vec::new();
     walk_cache_files(&dir, &mut files);
@@ -3580,6 +3664,8 @@ pub fn move_file_to_folder(
     if !source.is_file() {
         return Err(format!("source not a file: {}", source.display()));
     }
+    fs_mutation_guard(source)?;
+    fs_mutation_guard(dest_dir)?;
     std::fs::create_dir_all(dest_dir)
         .map_err(|e| format!("create folder {}: {e}", dest_dir.display()))?;
     let name = source
@@ -3587,6 +3673,7 @@ pub fn move_file_to_folder(
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("invalid file name: {}", source.display()))?;
     let dest = dest_dir.join(name);
+    fs_mutation_guard(&dest)?;
     if dest.exists() {
         return Err(format!("destination exists: {}", dest.display()));
     }
@@ -3779,6 +3866,7 @@ impl XmpSidecar {
 <?xpacket end=\"w\"?>"
         );
         let path = Self::path_for(image);
+        fs_mutation_guard(&path)?;
         let tmp = path.with_file_name(format!(
             ".{}.tmp-{}",
             path.file_name().map(|n| n.to_string_lossy().into_owned())
@@ -4779,6 +4867,8 @@ pub fn ai_install_model(
     ) {
         return Err(format!("unsupported model file: {name}"));
     }
+    fs_mutation_guard(model_dir)?;
+    fs_mutation_guard(&model_dir.join(name))?;
     std::fs::create_dir_all(model_dir)
         .map_err(|e| format!("create model dir {}: {e}", model_dir.display()))?;
     let bytes = std::fs::read(source)
@@ -4809,6 +4899,8 @@ where
     ) {
         return Err(format!("unsupported model file: {name}"));
     }
+    fs_mutation_guard(model_dir)?;
+    fs_mutation_guard(&model_dir.join(name))?;
     std::fs::create_dir_all(model_dir)
         .map_err(|e| format!("create model dir {}: {e}", model_dir.display()))?;
     let suffix = format!("/{name}");
@@ -4980,6 +5072,7 @@ where
     if cancel() {
         return Err("cancelled before prepare".to_string());
     }
+    fs_mutation_guard(cache_dir)?;
     std::fs::create_dir_all(cache_dir)
         .map_err(|e| format!("create video cache {}: {e}", cache_dir.display()))?;
     let name = video_cache_name(input);
@@ -5035,6 +5128,10 @@ where
 }
 
 pub fn clear_video_cache(cache_dir: &std::path::Path) -> (u64, u64) {
+    if let Err(e) = fs_mutation_guard(cache_dir) {
+        eprintln!("{e}");
+        return (0, 0);
+    }
     let mut files = Vec::new();
     walk_cache_files(cache_dir, &mut files);
     let mut removed = 0u64;
@@ -5067,6 +5164,7 @@ pub fn generate_directory_thumbnails(
     if !dir.is_dir() {
         return Err(format!("directory not found: {}", dir.display()));
     }
+    fs_mutation_guard(output_dir)?;
     std::fs::create_dir_all(output_dir).map_err(|e| format!("create dir thumbs: {e}"))?;
     #[allow(clippy::type_complexity)]
     fn walk(src: &std::path::Path, root: &std::path::Path, out_root: &std::path::Path, size: u32, stats: &mut DirThumbStats, fallback: &mut Option<&mut dyn FnMut(&std::path::Path, &std::path::Path, &str) -> Result<u64, String>>) -> Result<(), String> {
@@ -5142,6 +5240,8 @@ where
     if source == target || source.starts_with(target) || target.starts_with(source) {
         return Err("cache migration target overlaps source".to_string());
     }
+    fs_mutation_guard(source)?;
+    fs_mutation_guard(target)?;
     if !source.exists() {
         if allow_missing_source {
             std::fs::create_dir_all(target).map_err(|e| format!("create target: {e}"))?;

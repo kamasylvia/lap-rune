@@ -3382,6 +3382,33 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let mutating_cli = !cli.import_files.is_empty()
+        || cli.import_dest.is_some()
+        || !cli.delete_files.is_empty()
+        || !cli.delete_companions.is_empty()
+        || cli.backup_to.is_some()
+        || cli.restore_from.is_some()
+        || cli.edit_output.is_some()
+        || !cli.meta_files.is_empty()
+        || cli.folder_create.is_some()
+        || cli.folder_rename.is_some()
+        || cli.folder_move.is_some()
+        || cli.folder_delete.is_some()
+        || cli.thumb_cache_root.is_some()
+        || cli.cache_migration.is_some()
+        || cli.dir_thumbs.is_some()
+        || cli.thumb_maint.is_some()
+        || cli.montage_output.is_some()
+        || cli.freeform_output.is_some()
+        || cli.album_admin.as_deref().is_some_and(|v| v.starts_with("delete:"))
+        || cli.db_rename.is_some();
+    if mutating_cli
+        && std::env::var_os("LAP_RUNE_FS_SANDBOX_ROOT").is_none()
+        && std::env::var("LAP_RUNE_ALLOW_LIVE_FS").ok().as_deref() != Some("1")
+    {
+        eprintln!("FS mutation refused: set LAP_RUNE_FS_SANDBOX_ROOT to a temp root (headless/tests) or LAP_RUNE_ALLOW_LIVE_FS=1 (desktop app)");
+        std::process::exit(2);
+    }
 
     if !cli.ignore_saved_library
         && let Some(settings_path) = std::env::var_os("LAP_RUNE_SETTINGS_FILE").map(PathBuf::from)
@@ -6144,4 +6171,8 @@ fn main() {
         },
     )
     .run();
+    if lap_core::fs_mutation_denied() {
+        eprintln!("FS mutation refused in headless/scripted mode: set LAP_RUNE_FS_SANDBOX_ROOT to a temp root");
+        std::process::exit(2);
+    }
 }
