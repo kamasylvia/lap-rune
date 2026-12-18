@@ -1980,6 +1980,91 @@ pub fn restore_library(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteDecision {
+    Cancel,
+    Trash,
+    Permanent { confirmed: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeleteOutcome {
+    pub cancelled: bool,
+    pub deleted: Vec<String>,
+}
+
+/// Delete primary files + companion group (RAW/HEIC/Live sidecars) with an
+/// explicit decision seam. Trash failure never falls back to permanent delete;
+/// DB rows are removed only after all file operations succeed.
+pub fn delete_group<F>(
+    db_path: &std::path::Path,
+    primaries: &[(i64, PathBuf)],
+    companions: &[PathBuf],
+    decision: DeleteDecision,
+    trash: F,
+) -> Result<DeleteOutcome, String>
+where
+    F: Fn(&std::path::Path) -> Result<(), String>,
+{
+    if decision == DeleteDecision::Cancel {
+        return Ok(DeleteOutcome {
+            cancelled: true,
+            deleted: Vec::new(),
+        });
+    }
+    if matches!(decision, DeleteDecision::Permanent { confirmed: false }) {
+        return Err("permanent delete requires explicit confirmation".to_string());
+    }
+    let mut paths: Vec<PathBuf> = primaries.iter().map(|(_, path)| path.clone()).collect();
+    paths.extend(companions.iter().cloned());
+    let mut deleted = Vec::new();
+    for path in &paths {
+        if !path.exists() {
+            continue;
+        }
+        match decision {
+            DeleteDecision::Trash => trash(path)
+                .map_err(|e| format!("trash {}: {e}", path.display()))?,
+            DeleteDecision::Permanent { confirmed: true } => {
+                std::fs::remove_file(path)
+                    .map_err(|e| format!("delete {}: {}", path.display(), e))?;
+            }
+            _ => unreachable!(),
+        }
+        deleted.push(path.to_string_lossy().into_owned());
+    }
+    let mut conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("begin delete tx: {e}"))?;
+    for (file_id, _) in primaries {
+        for table in ["athumbs", "afile_tags"] {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("inspect {table}: {e}"))?;
+            if exists {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE file_id = ?1"),
+                    [file_id],
+                )
+                .map_err(|e| format!("clean {table}: {e}"))?;
+            }
+        }
+        tx.execute("DELETE FROM afiles WHERE id = ?1", [file_id])
+            .map_err(|e| format!("delete afiles {file_id}: {e}"))?;
+    }
+    tx.commit().map_err(|e| format!("commit delete tx: {e}"))?;
+    Ok(DeleteOutcome {
+        cancelled: false,
+        deleted,
+    })
+}
+
 /// XMP sidecar writeback (R4 metadata seam): `<image>.xmp`, atomic write.
 pub struct XmpSidecar;
 
@@ -2746,6 +2831,60 @@ mod tests {
         assert!(restore_library(&backup_dir, &restored_db, &restored_thumbs).is_err());
         let missing = restore_library(&dir.join("missing-backup"), &dir.join("x.db"), &dir.join("x-thumbs"));
         assert!(missing.is_err());
+        let delete_dir = dir.join("delete-fixtures");
+        std::fs::create_dir_all(&delete_dir).unwrap();
+        let primary = delete_dir.join("delete-me.jpg");
+        let raw = delete_dir.join("delete-me.dng");
+        std::fs::write(&primary, b"p").unwrap();
+        std::fs::write(&raw, b"r").unwrap();
+        let canc = delete_group(
+            &db_path,
+            &[(2, primary.clone())],
+            std::slice::from_ref(&raw),
+            DeleteDecision::Cancel,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(canc.cancelled);
+        assert!(primary.exists());
+        assert!(delete_group(
+            &db_path,
+            &[(2, primary.clone())],
+            std::slice::from_ref(&raw),
+            DeleteDecision::Permanent { confirmed: false },
+            |_| Ok(()),
+        )
+        .is_err());
+        let trash_fail = delete_group(
+            &db_path,
+            &[(2, primary.clone())],
+            std::slice::from_ref(&raw),
+            DeleteDecision::Trash,
+            |path| {
+                if path == primary {
+                    Ok(())
+                } else {
+                    Err("trash unavailable".to_string())
+                }
+            },
+        );
+        assert!(trash_fail.is_err());
+        assert!(primary.exists() && raw.exists());
+        let trashed = delete_group(
+            &db_path,
+            &[(2, primary.clone())],
+            std::slice::from_ref(&raw),
+            DeleteDecision::Trash,
+            |path| std::fs::remove_file(path).map_err(|e| e.to_string()),
+        )
+        .unwrap();
+        assert_eq!(trashed.deleted.len(), 2);
+        assert!(!primary.exists() && !raw.exists());
+        let conn_after = rusqlite::Connection::open(&db_path).unwrap();
+        let remaining: i64 = conn_after
+            .query_row("SELECT count(*) FROM afiles WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

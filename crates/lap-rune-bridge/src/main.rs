@@ -69,6 +69,9 @@ struct Cli {
     restore_from: Option<PathBuf>,
     restore_db_dest: Option<PathBuf>,
     restore_thumb_dest: Option<PathBuf>,
+    edit_output: Option<PathBuf>,
+    edit_rotate: i32,
+    edit_hflip: bool,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -109,6 +112,9 @@ fn parse_args() -> Result<Cli, String> {
     let mut restore_from: Option<PathBuf> = None;
     let mut restore_db_dest: Option<PathBuf> = None;
     let mut restore_thumb_dest: Option<PathBuf> = None;
+    let mut edit_output: Option<PathBuf> = None;
+    let mut edit_rotate: i32 = -90;
+    let mut edit_hflip = false;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -177,6 +183,21 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--import-move" => {
                 import_move = true;
+            }
+            "--edit-output" => {
+                if let Some(value) = args.get(i + 1) {
+                    edit_output = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--edit-rotate" => {
+                if let Some(value) = args.get(i + 1) {
+                    edit_rotate = value.parse().unwrap_or(-90);
+                    i += 1;
+                }
+            }
+            "--edit-hflip" => {
+                edit_hflip = true;
             }
             "--backup-to" => {
                 if let Some(value) = args.get(i + 1) {
@@ -364,6 +385,9 @@ fn parse_args() -> Result<Cli, String> {
         restore_from,
         restore_db_dest,
         restore_thumb_dest,
+        edit_output,
+        edit_rotate,
+        edit_hflip,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -818,6 +842,97 @@ fn main() {
         }
     };
 
+    if let Some(output) = &cli.edit_output {
+        if output.exists() {
+            eprintln!("edit apply unavailable: destination exists: {}", output.display());
+            std::process::exit(2);
+        }
+        let plan = BasicEditor.normalize_edit(&EditPlan {
+            rotate_degrees: cli.edit_rotate,
+            flip_horizontal: cli.edit_hflip,
+            flip_vertical: false,
+            crop: None,
+        });
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                eprintln!("edit apply unavailable: {error}");
+                std::process::exit(2);
+            }
+        };
+        let mut filters: Vec<&str> = Vec::new();
+        if plan.flip_horizontal {
+            filters.push("hflip");
+        }
+        if plan.flip_vertical {
+            filters.push("vflip");
+        }
+        match plan.rotate_degrees {
+            90 => filters.push("transpose=1"),
+            180 => {
+                filters.push("hflip");
+                filters.push("vflip");
+            }
+            270 => filters.push("transpose=2"),
+            _ => {}
+        }
+        let ffmpeg = format!(
+            "src-tauri/resources/ffmpeg/ffmpeg-{}-apple-darwin",
+            if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
+        );
+        let tmp_out = output.with_file_name(format!(
+            ".{}.tmp-apply.png",
+            output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "edit".to_string())
+        ));
+        let mut cmd = std::process::Command::new(&ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]);
+        cmd.arg(&cli.thumb_path);
+        if !filters.is_empty() {
+            cmd.args(["-vf", &filters.join(",")]);
+        }
+        cmd.args(["-frames:v", "1"]).arg(&tmp_out);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                if let Some(parent) = output.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::rename(&tmp_out, output) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&tmp_out);
+                        eprintln!("edit apply unavailable: install {}: {error}", output.display());
+                        std::process::exit(2);
+                    }
+                }
+                let dims = std::fs::read(output)
+                    .ok()
+                    .and_then(|bytes| lap_core::png_header(&bytes))
+                    .map(|(w, h, bits, _)| format!("{w}x{h}+bits={bits}"))
+                    .unwrap_or_else(|| "unknown".to_string());
+                println!(
+                    "EditApply: rotate={} hflip={} filters=[{}] out={} dims={}",
+                    plan.rotate_degrees,
+                    plan.flip_horizontal,
+                    filters.join(","),
+                    output.display(),
+                    dims
+                );
+                return;
+            }
+            Ok(out) => {
+                let _ = std::fs::remove_file(&tmp_out);
+                eprintln!(
+                    "edit apply unavailable: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                std::process::exit(2);
+            }
+            Err(error) => {
+                eprintln!("edit apply unavailable: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
     if let Some(backup_to) = &cli.backup_to {
         let cache_root = cli
             .backup_cache_root
