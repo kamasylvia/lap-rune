@@ -4480,6 +4480,167 @@ where
     Ok(written)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoProbeInfo {
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub codec: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoPrepareOutcome {
+    pub cache_path: PathBuf,
+    pub bytes: u64,
+    pub valid: bool,
+    pub reused: bool,
+    pub probe: VideoProbeInfo,
+}
+
+/// Lap video cache filename: FNV-1a of source path + size + mtime seconds.
+pub fn video_cache_name(path: &std::path::Path) -> String {
+    let meta = std::fs::metadata(path).ok();
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in path.to_string_lossy().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:x}_{size}_{mtime}.mp4")
+}
+
+pub fn probe_video_basic(
+    ffprobe: &std::path::Path,
+    input: &std::path::Path,
+) -> Result<VideoProbeInfo, String> {
+    let out = std::process::Command::new(ffprobe)
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries",
+               "stream=width,height,codec_name:format=duration", "-of",
+               "default=noprint_wrappers=1"])
+        .arg(input)
+        .output()
+        .map_err(|e| format!("ffprobe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("ffprobe failed for {}", input.display()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut codec = String::new();
+    let mut duration_ms = 0u64;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("width=") { width = v.parse().unwrap_or(0); }
+        if let Some(v) = line.strip_prefix("height=") { height = v.parse().unwrap_or(0); }
+        if let Some(v) = line.strip_prefix("codec_name=") { codec = v.to_string(); }
+        if let Some(v) = line.strip_prefix("duration=") {
+            duration_ms = v.parse::<f64>().map(|s| (s * 1000.0) as u64).unwrap_or(0);
+        }
+    }
+    if width == 0 || height == 0 {
+        return Err("ffprobe returned no video stream dimensions".to_string());
+    }
+    Ok(VideoProbeInfo { width, height, duration_ms, codec })
+}
+
+/// Prepare/remux a video into Lap's video cache semantics: prepared MP4 must
+/// exceed 32KB to be considered valid; existing valid cache is reused.
+pub fn prepare_video_cache<F>(
+    ffmpeg: &std::path::Path,
+    ffprobe: &std::path::Path,
+    input: &std::path::Path,
+    cache_dir: &std::path::Path,
+    cancel: F,
+) -> Result<VideoPrepareOutcome, String>
+where
+    F: Fn() -> bool,
+{
+    if !input.is_file() {
+        return Err(format!("video input not found: {}", input.display()));
+    }
+    if cancel() {
+        return Err("cancelled before prepare".to_string());
+    }
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("create video cache {}: {e}", cache_dir.display()))?;
+    let name = video_cache_name(input);
+    let dest = cache_dir.join(&name);
+    let probe = probe_video_basic(ffprobe, input)?;
+    if let Ok(meta) = std::fs::metadata(&dest) {
+        if meta.len() > 32 * 1024 {
+            return Ok(VideoPrepareOutcome {
+                cache_path: dest, bytes: meta.len(), valid: true, reused: true, probe,
+            });
+        }
+        let _ = std::fs::remove_file(&dest);
+    }
+    let tmp = cache_dir.join(format!("{name}.{}.tmp", std::process::id()));
+    let status = std::process::Command::new(ffmpeg)
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(input)
+        .args(["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart", "-f", "mp4"])
+        .arg(&tmp)
+        .status()
+        .map_err(|e| format!("ffmpeg prepare: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("ffmpeg prepare failed for {}", input.display()));
+    }
+    if cancel() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("cancelled during prepare".to_string());
+    }
+    let bytes = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    if bytes <= 32 * 1024 {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("prepared video below 32KB validation: {bytes} bytes"));
+    }
+    std::fs::rename(&tmp, &dest).map_err(|e| format!("install video cache: {e}"))?;
+    Ok(VideoPrepareOutcome { cache_path: dest, bytes, valid: true, reused: false, probe })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbHealth {
+    pub quick_check: String,
+    pub corrupted: bool,
+    pub user_version: i64,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+pub fn database_health(db_path: &std::path::Path) -> Result<DbHealth, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ).map_err(|e| format!("open db: {e}"))?;
+    let quick_check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|e| format!("quick_check: {e}"))?;
+    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+    let files: i64 = conn.query_row("SELECT COUNT(*) FROM afiles", [], |r| r.get(0)).unwrap_or(0);
+    let bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+    Ok(DbHealth {
+        corrupted: !quick_check.eq_ignore_ascii_case("ok"),
+        quick_check, user_version, files: files.max(0) as u64, bytes,
+    })
+}
+
+pub fn path_accessibility(path: &std::path::Path) -> Result<(bool, bool, bool, bool), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let is_dir = meta.is_dir();
+    let readable = std::fs::File::open(path).is_ok();
+    let writable = if is_dir {
+        std::fs::metadata(path).map(|m| !m.permissions().readonly()).unwrap_or(false)
+    } else {
+        std::fs::OpenOptions::new().write(true).open(path).is_ok()
+    };
+    Ok((true, is_dir, readable, writable))
+}
+
 pub struct TagStore;
 
 impl TagStore {

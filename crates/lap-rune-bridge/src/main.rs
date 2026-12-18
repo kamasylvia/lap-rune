@@ -93,6 +93,10 @@ struct Cli {
     handle_arg: Option<String>,
     paste_text: Option<String>,
     open_url: Option<String>,
+    video_prepare: Option<PathBuf>,
+    video_cache_dir: Option<PathBuf>,
+    diagnostics: bool,
+    check_access: Option<PathBuf>,
     index_album: Option<i64>,
     index_cancel_after: Option<u64>,
     thumb_maint: Option<String>,
@@ -215,6 +219,10 @@ fn parse_args() -> Result<Cli, String> {
     let mut handle_arg: Option<String> = None;
     let mut paste_text: Option<String> = None;
     let mut open_url: Option<String> = None;
+    let mut video_prepare: Option<PathBuf> = None;
+    let mut video_cache_dir: Option<PathBuf> = None;
+    let mut diagnostics = false;
+    let mut check_access: Option<PathBuf> = None;
     let mut index_album: Option<i64> = None;
     let mut index_cancel_after: Option<u64> = None;
     let mut thumb_maint: Option<String> = None;
@@ -817,6 +825,16 @@ fn parse_args() -> Result<Cli, String> {
             "--open-url" => {
                 if let Some(value) = args.get(i + 1) { open_url = Some(value.clone()); i += 1; }
             }
+            "--video-prepare" => {
+                if let Some(value) = args.get(i + 1) { video_prepare = Some(PathBuf::from(value)); i += 1; }
+            }
+            "--video-cache-dir" => {
+                if let Some(value) = args.get(i + 1) { video_cache_dir = Some(PathBuf::from(value)); i += 1; }
+            }
+            "--diagnostics" => diagnostics = true,
+            "--check-access" => {
+                if let Some(value) = args.get(i + 1) { check_access = Some(PathBuf::from(value)); i += 1; }
+            }
             "--index-album" => {
                 if let Some(value) = args.get(i + 1) {
                     index_album = value.parse().ok();
@@ -982,6 +1000,10 @@ fn parse_args() -> Result<Cli, String> {
         handle_arg,
         paste_text,
         open_url,
+        video_prepare,
+        video_cache_dir,
+        diagnostics,
+        check_access,
         index_album,
         index_cancel_after,
         thumb_maint,
@@ -4341,6 +4363,37 @@ fn main() {
     } else {
         "AiStatus: not requested".to_string()
     };
+    let video_prepare_line = if let Some(input) = &cli.video_prepare {
+        let ffmpeg = format!("src-tauri/resources/ffmpeg/ffmpeg-{}-apple-darwin", std::env::consts::ARCH);
+        let ffprobe = ffmpeg.replace("ffmpeg-", "ffprobe-");
+        let cache_dir = cli.video_cache_dir.clone().or_else(|| cli.cache_root.as_ref().map(|r| r.join("video_cache"))).unwrap_or_else(|| PathBuf::from("video_cache"));
+        match lap_core::prepare_video_cache(Path::new(&ffmpeg), Path::new(&ffprobe), input, &cache_dir, || false) {
+            Ok(o) => format!(
+                "VideoPrepare: cache={} bytes={} valid={} reused={} width={} height={} duration_ms={} codec={} poster_layout=thumb_cache_path",
+                o.cache_path.display(), o.bytes, o.valid, o.reused, o.probe.width, o.probe.height, o.probe.duration_ms, o.probe.codec
+            ),
+            Err(error) => format!("VideoPrepare unavailable: {error}"),
+        }
+    } else { "VideoPrepare: not requested".to_string() };
+    let diagnostics_line = if cli.diagnostics {
+        match lap_core::database_health(&cli.db_path) {
+            Ok(h) => format!(
+                "Diagnostics: db_quick_check={} corrupted={} user_version={} files={} bytes={} package={} target={} profile={}",
+                h.quick_check, h.corrupted, h.user_version, h.files, h.bytes,
+                env!("CARGO_PKG_VERSION"), std::env::consts::ARCH, if cfg!(debug_assertions) { "debug" } else { "release" }
+            ),
+            Err(error) => format!("Diagnostics unavailable: {error}"),
+        }
+    } else { "Diagnostics: not requested".to_string() };
+    let access_line = if let Some(path) = &cli.check_access {
+        match lap_core::path_accessibility(path) {
+            Ok((exists, is_dir, readable, writable)) => format!(
+                "AccessCheck: path={} exists={exists} dir={is_dir} readable={readable} writable={writable}",
+                path.display()
+            ),
+            Err(error) => format!("AccessCheck: path={} exists=false error={error}", path.display()),
+        }
+    } else { "AccessCheck: not requested".to_string() };
     let native_line = if let Some(paths) = &cli.drop_paths {
         let list: Vec<PathBuf> = paths.split(';').filter(|p| !p.trim().is_empty()).map(PathBuf::from).collect();
         match &cli.drop_dest {
@@ -4726,7 +4779,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{native_line}\n{thumb_maint_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{ai_download_line}\n{video_prepare_line}\n{diagnostics_line}\n{access_line}\n{native_line}\n{thumb_maint_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
@@ -5034,6 +5087,9 @@ fn main() {
         || cli.handle_arg.is_some()
         || cli.paste_text.is_some()
         || cli.open_url.is_some()
+        || cli.video_prepare.is_some()
+        || cli.diagnostics
+        || cli.check_access.is_some()
         || cli.thumb_maint.is_some()
         || cli.index_album.is_some()
         || !cli.import_files.is_empty()

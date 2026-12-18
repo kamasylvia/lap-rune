@@ -85,12 +85,14 @@ headlessly), **OWNER ONLY** (real window / platform / credentials).
 - XMP full metadata: **PARTIAL/DONE fields** — `XmpFields {favorite,rating,culling_flag,tags,description}` deterministic full sidecar write + read; `import_xmp_fields` maps to afiles.is_favorite/rating/culling_flag/comments/e_description + TagStore tags. Fixture write bytes=691 sha 06d95356… roundtrip_equal=true; import fields → DB `(1,4,1,'Caption <roundtrip>','Caption <roundtrip>')`, tags `Family`,`Trip & Fun`. Existing rating-only import retained; culling label/lightroom hierarchy/preserve unknown XMP props beyond modeled fields not implemented; title/date not XMP model fields.
 - AI HTTP model download/cancel: **PARTIAL/DONE seam** — `ai_download_model_url` supports configurable http:// (and file://) base/URL; streaming chunk cancel closure; Content-Length/size + optional SHA-256 validation; atomic temp+rename; cancels/fail removes temp and preserves existing dest. Local Python HTTP server fixture: success tokenizer.json bytes=2224041 matching sha; cancel-after 1024 -> cancelled after 8192 bytes, temp removed, sentinel preserved. Lap t_ai URLs recorded in #7 (julyx10/lap-binaries models release text_model.onnx/tokenizer.json/sha256sums.txt; SHA-256 verification); no dead endpoint hardcoded, HTTPS fetch via full Lap runtime/downloader remains GAP.
 - Native drag/URL/clipboard seams: **PARTIAL/DONE headless** — DropImport uses import_and_organize (fixture dropped2 accepted1 rejected1 imported1); HandleArg file/dir/url classification (URL validation only); PastePath validates pasted newline/semicolon list (accepted1 rejected1); OpenUrl scheme validation only, no browser spawn; real GUI drag/drop/IME/clipboard owner-at-machine remains.
-- Legacy totals 98 COVERED/13 DROP/132 GAP; next priority remaining GAP groups (video prepare/cache, diagnostics, directory thumbnails/migration, HTTPS AI downloader, real native GUI actions).
+- Video prepare/cache: **PARTIAL/DONE core** — `video_cache_name` FNV-1a path + size + mtime `.mp4` matches Lap naming; `probe_video_basic` ffprobe width/height/duration/codec; `prepare_video_cache` validates >32KB, reuses valid cache, remux copy `-c copy -movflags +faststart -f mp4` atomic temp+rename. Fixture 320x240 h264 3000ms MP4 52995B: `valid=true reused=false`, rerun `reused=true`; small d.mp4 10984B rejected below 32KB. Cancel-video/clear-video-cache/transcode fallback GAP; poster layout remains scan thumb_cache_path.
+- Diagnostics/access checks: **PARTIAL/DONE** — `database_health` PRAGMA quick_check + user_version + files + bytes (official copy ok/corrupted=false/24/15678/76816384); `path_accessibility` file/dir/read/writable (motion-photo.jpg true/false/true/true); bridge `--diagnostics`, `--check-access`. Build-time/full app config/log diagnostics GAP.
+- Legacy totals 103 COVERED/13 DROP/127 GAP; next GAP groups (HTTPS downloader/manifest, directory thumbnails/migration, real GUI actions, remaining query/folder/config inventory).
 - Full legacy Tauri command inventory: **DONE table / GAP work remains** - `docs/legacy-command-inventory.md` (generated from live `generate_handler!`,
-  243 commands: 98 COVERED, 13 DROP, 132 GAP; no GAP claimed complete).
-  Top GAP groups: full XMP metadata import/writeback, HTTP model download/cancel,
-  native drag/URL/clipboard, video prepare/cache, smart/collection query groups,
-  library switch/UI, thumbnail migration/location + video/HEIC regen, diagnostics.
+  243 commands: 103 COVERED, 13 DROP, 127 GAP; no GAP claimed complete).
+  Top GAP groups: directory thumbnails/migration, HTTPS model downloader/manifest,
+  smart/collection query groups, library switch/UI, video cancel/clear/transcode,
+  native GUI actions, diagnostics extras.
 - Real AF fixture: **LOCAL GAP** — parser wired and unit tests cover mocked
   MakerNote tags; repo fixtures have no AF tags; no exiftool binary installed
   to synthesize vendor MakerNotes. Need a real camera JPEG/NEF with Nikon/
