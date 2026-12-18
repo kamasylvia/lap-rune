@@ -98,9 +98,36 @@ pub struct FilesQuery {
     pub limit: i64,
     #[serde(default)]
     pub name_contains: Option<String>,
+    #[serde(default)]
+    pub filter: FileFilter,
+    #[serde(default)]
+    pub sort: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileFilter {
+    #[serde(default)]
+    pub min_rating: Option<i64>,
+    #[serde(default)]
+    pub favorites_only: bool,
+    #[serde(default)]
+    pub culling_flag: Option<i64>,
+    #[serde(default)]
+    pub date_from: Option<i64>,
+    #[serde(default)]
+    pub date_to: Option<i64>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub collection_id: Option<i64>,
+    #[serde(default)]
+    pub album_id: Option<i64>,
+    #[serde(default)]
+    pub file_ids: Option<Vec<i64>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FileRecord {
     pub id: i64,
@@ -114,6 +141,12 @@ pub struct FileRecord {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub taken_date: Option<i64>,
+    #[serde(default)]
+    pub rating: Option<i64>,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub culling_flag: Option<i64>,
 }
 
 /// Read-only file query backend. Implemented by the host crate over rusqlite.
@@ -303,6 +336,9 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
         width: row.get(6)?,
         height: row.get(7)?,
         taken_date: row.get(8)?,
+        rating: row.get(9)?,
+        is_favorite: row.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
+        culling_flag: row.get(11)?,
     })
 }
 
@@ -340,25 +376,96 @@ impl FileQueryBackend for SqliteFileQuery {
             "LEFT JOIN (SELECT NULL AS thumb_key, NULL AS file_id WHERE 0) t ON t.file_id = a.id"
                 .to_string()
         };
-        let columns = "SELECT a.id, a.name, a.folder_id, f.album_id, t.thumb_key, \
-                       a.file_type, a.width, a.height, a.taken_date";
-        let (where_clause, params): (String, Vec<Box<dyn rusqlite::ToSql>>) = match search {
-            Some(pattern) => (
-                "WHERE a.name LIKE ?3".to_string(),
-                vec![
-                    Box::new(query.limit),
-                    Box::new(query.offset),
-                    Box::new(format!("%{}%", pattern)),
-                ],
-            ),
-            None => (
-                String::new(),
-                vec![Box::new(query.limit), Box::new(query.offset)],
-            ),
+        let a_cols = table_columns(&conn, "afiles");
+        let col_or = |name: &str, fallback: &str| if a_cols.iter().any(|c| c == name) { format!("a.{name}") } else { fallback.to_string() };
+        let rating_expr = col_or("rating", "NULL");
+        let favorite_expr = col_or("is_favorite", "NULL");
+        let culling_expr = col_or("culling_flag", "NULL");
+        let columns = format!(
+            "SELECT a.id, a.name, a.folder_id, f.album_id, t.thumb_key, a.file_type, a.width, a.height, a.taken_date, {rating_expr}, {favorite_expr}, {culling_expr}"
+        );
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(pattern) = search {
+            clauses.push("a.name LIKE ?".to_string());
+            params.push(Box::new(format!("%{}%", pattern)));
+        }
+        let f = &query.filter;
+        if let Some(min_rating) = f.min_rating {
+            if a_cols.iter().any(|c| c == "rating") {
+                clauses.push("COALESCE(a.rating,0) >= ?".to_string());
+                params.push(Box::new(min_rating));
+            } else {
+                clauses.push("0".to_string());
+            }
+        }
+        if f.favorites_only {
+            if a_cols.iter().any(|c| c == "is_favorite") {
+                clauses.push("COALESCE(a.is_favorite,0) != 0".to_string());
+            } else {
+                clauses.push("0".to_string());
+            }
+        }
+        if let Some(flag) = f.culling_flag {
+            if a_cols.iter().any(|c| c == "culling_flag") {
+                clauses.push("a.culling_flag = ?".to_string());
+                params.push(Box::new(flag));
+            } else {
+                clauses.push("0".to_string());
+            }
+        }
+        if let Some(from) = f.date_from {
+            clauses.push("a.taken_date >= ?".to_string());
+            params.push(Box::new(from));
+        }
+        if let Some(to) = f.date_to {
+            clauses.push("a.taken_date <= ?".to_string());
+            params.push(Box::new(to));
+        }
+        if let Some(tag) = f.tag.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            if table_exists(&conn, "afile_tags")? && table_exists(&conn, "atags")? {
+                clauses.push("EXISTS (SELECT 1 FROM afile_tags ft JOIN atags ta ON ta.id = ft.tag_id WHERE ft.file_id = a.id AND ta.name LIKE ?)".to_string());
+                params.push(Box::new(format!("%{tag}%")));
+            } else {
+                clauses.push("0".to_string());
+            }
+        }
+        if let Some(collection_id) = f.collection_id {
+            if table_exists(&conn, "acollections_files")? {
+                clauses.push("EXISTS (SELECT 1 FROM acollections_files cf WHERE cf.file_id = a.id AND cf.collection_id = ?)".to_string());
+                params.push(Box::new(collection_id));
+            } else {
+                clauses.push("0".to_string());
+            }
+        }
+        if let Some(album_id) = f.album_id {
+            if has_folders {
+                clauses.push("f.album_id = ?".to_string());
+                params.push(Box::new(album_id));
+            } else {
+                clauses.push("0".to_string());
+            }
+        }
+        if let Some(ids) = &f.file_ids {
+            if ids.is_empty() {
+                clauses.push("0".to_string());
+            } else {
+                let marks = (0..ids.len()).map(|_| "?").collect::<Vec<_>>().join(",");
+                clauses.push(format!("a.id IN ({marks})"));
+                for id in ids { params.push(Box::new(*id)); }
+            }
+        }
+        let where_clause = if clauses.is_empty() { String::new() } else { format!("WHERE {}", clauses.join(" AND ")) };
+        let order = match query.sort.as_deref().unwrap_or("name") {
+            "date" => "a.taken_date DESC, a.id".to_string(),
+            "rating" => format!("{rating_expr} DESC, a.id"),
+            "id" => "a.id".to_string(),
+            _ => "a.name COLLATE NOCASE, a.id".to_string(),
         };
+        params.push(Box::new(query.limit));
+        params.push(Box::new(query.offset));
         let sql = format!(
-            "{columns} FROM afiles a {album_join} {thumb_join} {where_clause} \
-             ORDER BY a.id LIMIT ?1 OFFSET ?2"
+            "{columns} FROM afiles a {album_join} {thumb_join} {where_clause} ORDER BY {order} LIMIT ? OFFSET ?"
         );
         let mut stmt = conn
             .prepare(&sql)
@@ -5604,6 +5711,7 @@ mod tests {
                     width: Some(800),
                     height: Some(600),
                     taken_date: Some(123),
+                    ..Default::default()
                 }])
             }
         }
@@ -5612,6 +5720,7 @@ mod tests {
                 offset: 0,
                 limit: 2,
                 name_contains: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(records[0].name, "a.jpg");
@@ -5656,6 +5765,7 @@ mod tests {
                 offset: 1,
                 limit: 1,
                 name_contains: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(page.len(), 1);
@@ -5665,6 +5775,7 @@ mod tests {
                 offset: 0,
                 limit: 10,
                 name_contains: Some("a.".to_string()),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(filtered.len(), 1);

@@ -1378,6 +1378,10 @@ struct AppState {
     selected_file: Cell<usize>,
     filter_index: Cell<u8>,
     sort_index: Cell<u8>,
+    flag_index: Cell<u8>,
+    date_index: Cell<u8>,
+    tag_filter_edit: TextEdit,
+    collection_filter_edit: TextEdit,
     list_view: Cell<bool>,
     viewer_fit: Cell<bool>,
     viewer_zoom: Cell<f32>,
@@ -1442,6 +1446,9 @@ struct AppState {
     tag_rename_edit: TextEdit,
     collection_name_edit: TextEdit,
     collection_rename_edit: TextEdit,
+    folder_name_edit: TextEdit,
+    folder_parent_edit: TextEdit,
+    folder_rename_edit: TextEdit,
     records: Rc<RefCell<Vec<FileRecord>>>,
     all_records: Rc<RefCell<Vec<FileRecord>>>,
     search_edit: TextEdit,
@@ -1559,7 +1566,6 @@ fn album_id_from_sidebar_line(line: &str) -> Option<i64> {
 
 fn apply_filters(s: &AppState) {
     let all = s.all_records.borrow();
-    let records = all.as_slice();
     let nav = s.selected_nav.get();
     let album = s
         .sidebar
@@ -1570,13 +1576,50 @@ fn apply_filters(s: &AppState) {
     let query = s.search_edit.text.to_lowercase();
     let selected_ids_ref = s.sidebar_filter_ids.borrow();
     let selected_ids = selected_ids_ref.get(nav).and_then(|ids| ids.as_ref());
-    let visible: Vec<FileRecord> = records
+    let mut filter = lap_core::FileFilter::default();
+    match s.filter_index.get() % 3 {
+        1 => filter.min_rating = Some(1),
+        2 => filter.favorites_only = true,
+        _ => {}
+    }
+    match s.flag_index.get() % 3 {
+        1 => filter.culling_flag = Some(1),
+        2 => filter.culling_flag = Some(0),
+        _ => {}
+    }
+    match s.date_index.get() % 3 {
+        1 => filter.date_from = Some(1_704_067_200), // 2024-01-01 UTC
+        2 => filter.date_to = Some(1_704_067_199),
+        _ => {}
+    }
+    let tag = s.tag_filter_edit.text.trim().to_string();
+    if !tag.is_empty() { filter.tag = Some(tag); }
+    if let Ok(id) = s.collection_filter_edit.text.trim().parse::<i64>() { filter.collection_id = Some(id); }
+    if let Some(ids) = selected_ids {
+        filter.file_ids = Some(ids.clone());
+    } else if let Some(id) = album {
+        filter.album_id = Some(id);
+    }
+    let sort = match s.sort_index.get() % 3 {
+        1 => "date",
+        2 => "rating",
+        _ => "name",
+    };
+    let q = FilesQuery {
+        offset: 0,
+        limit: 10_000,
+        name_contains: if query.is_empty() { None } else { Some(query) },
+        filter,
+        sort: Some(sort.to_string()),
+    };
+    let db = s.db_path.borrow().clone();
+    let queried = SqliteFileQuery::new(&db).query_files(&q).unwrap_or_else(|_| all.clone());
+    let visible: Vec<FileRecord> = queried
         .iter()
         .filter(|record| match selected_ids {
             Some(ids) => ids.contains(&record.id),
             None => album.is_none_or(|id| record.album_id == Some(id)),
         })
-        .filter(|record| query.is_empty() || record.name.to_lowercase().contains(&query))
         .cloned()
         .collect();
     *s.records.borrow_mut() = visible;
@@ -1845,6 +1888,46 @@ fn env_id(name: &str, default: i64) -> i64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+fn typed_tag_id(state: &AppState, db: &std::path::Path) -> i64 {
+    let typed = state.tag_name_edit.text.trim();
+    if !typed.is_empty()
+        && let Ok(list) = lap_core::TagStore::list(db, false)
+        && let Some((id, _, _)) = list.into_iter().find(|(_, name, _)| name == typed || name.ends_with(&format!("/{typed}")))
+    {
+        return id;
+    }
+    env_id("LAP_RUNE_TAG_ID", 1)
+}
+
+fn selected_record_for_ui(s: &AppState) -> Option<FileRecord> {
+    let records = s.records.borrow();
+    if !records.is_empty() { return Some(records[s.selected_file.get() % records.len()].clone()); }
+    let all = s.all_records.borrow();
+    if all.is_empty() { None } else { Some(all[s.selected_file.get() % all.len()].clone()) }
+}
+
+fn selected_album_or_env(s: &AppState) -> Option<i64> {
+    let nav = s.selected_nav.get();
+    let text = s.sidebar.borrow();
+    text.lines().nth(nav).and_then(album_id_from_sidebar_line)
+}
+
+fn typed_collection_id(state: &AppState) -> i64 {
+    let typed = state.collection_name_edit.text.trim();
+    if !typed.is_empty() {
+        for line in state.sidebar.borrow().lines() {
+            if let Some(rest) = line.strip_prefix("Collection [")
+                && let Some((id, name)) = rest.split_once(']')
+                && name.trim() == typed
+                && let Ok(id) = id.parse::<i64>()
+            {
+                return id;
+            }
+        }
+    }
+    env_id("LAP_RUNE_COLLECTION_ID", 1)
+}
+
 fn quick_new_dialog(s: &AppState) -> El {
     let active = s.dialog.get();
     let title = match active {
@@ -1854,7 +1937,8 @@ fn quick_new_dialog(s: &AppState) -> El {
         11 => "Thumbnail maintenance",
         12 => "Album admin",
         13 => "Tag admin",
-        _ => "Collection admin",
+        14 => "Collection admin",
+        _ => "Folder admin",
     };
     let detail = match active {
         8 => format!("album={} root={} db={}", s.relink_album.get(), s.relink_root, s.db_path.borrow().display()),
@@ -1863,7 +1947,8 @@ fn quick_new_dialog(s: &AppState) -> El {
         11 => format!("root={} status={}", s.cache_root.as_ref().as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()), s.thumb_status.borrow()),
         12 => format!("selected_album={} name_input={} path_input={}", selected_album_id(s), s.album_name_edit.text, s.album_path_edit.text),
         13 => format!("tag_id={} name_input={} rename_input={}", env_id("LAP_RUNE_TAG_ID", 1), s.tag_name_edit.text, s.tag_rename_edit.text),
-        _ => format!("collection_id={} name_input={} rename_input={}", env_id("LAP_RUNE_COLLECTION_ID", 1), s.collection_name_edit.text, s.collection_rename_edit.text),
+        14 => format!("collection_id={} name_input={} rename_input={}", env_id("LAP_RUNE_COLLECTION_ID", 1), s.collection_name_edit.text, s.collection_rename_edit.text),
+        _ => format!("selected_folder={:?} name_input={} parent_input={} rename_input={}", selected_record_for_ui(s).map(|r| r.folder_id), s.folder_name_edit.text, s.folder_parent_edit.text, s.folder_rename_edit.text),
     };
     let mut d = col().key("new-dialog").role("dialog").gap(4.0).w(600.0)
         .child(rune::el().key("new-dialog-title").role("dialog-title").child(text(title)))
@@ -1894,7 +1979,7 @@ fn quick_new_dialog(s: &AppState) -> El {
                 if !db.is_file() {
                     *state.dialog_result.borrow_mut() = format!("library switch error: no library.db at {}", db.display());
                 } else {
-                    let query = FilesQuery { offset: 0, limit: 10_000, name_contains: None };
+                    let query = FilesQuery { offset: 0, limit: 10_000, name_contains: None, ..Default::default() };
                     match SqliteFileQuery::new(&db).query_files(&query) {
                         Ok(records) => {
                             let snapshot = lap_core::sqlite_sidebar_snapshot(&db);
@@ -1993,7 +2078,6 @@ fn quick_new_dialog(s: &AppState) -> El {
                 }
             }).child(text("Delete selected album")));
     } else if active == 13 {
-        let tag_id = env_id("LAP_RUNE_TAG_ID", 1);
         d = d
             .child(text_input(&s.tag_name_edit, TextStyle::new(14.0, 400.0)).key("tag-name-input").label("Tag name").w(300.0).on_edit(|state: &mut AppState| &mut state.tag_name_edit))
             .child(rune::el().key("tag-create-form").role("dialog-action").on_press(|state: &mut AppState| {
@@ -2017,16 +2101,16 @@ fn quick_new_dialog(s: &AppState) -> El {
                 };
             }).child(text("Attach typed tag to selected")))
             .child(text_input(&s.tag_rename_edit, TextStyle::new(14.0, 400.0)).key("tag-rename-input").label("Tag new name").w(300.0).on_edit(|state: &mut AppState| &mut state.tag_rename_edit))
-            .child(rune::el().key("tag-rename-form").role("dialog-action").on_press(move |state: &mut AppState| {
+            .child(rune::el().key("tag-rename-form").role("dialog-action").on_press(|state: &mut AppState| {
                 let name = state.tag_rename_edit.text.trim().to_string();
                 let db = state.db_path.borrow().clone();
+                let tag_id = typed_tag_id(state, &db);
                 *state.dialog_result.borrow_mut() = match lap_core::TagStore::rename(&db, tag_id, &name) {
                     Ok(changed) => format!("tag form rename id={tag_id} name={name} changed={changed}"),
                     Err(e) => format!("tag form rename error: {e}"),
                 };
             }).child(text("Rename tag")));
     } else if active == 14 {
-        let collection_id = env_id("LAP_RUNE_COLLECTION_ID", 1);
         d = d
             .child(text_input(&s.collection_name_edit, TextStyle::new(14.0, 400.0)).key("collection-name-input").label("Collection name").w(300.0).on_edit(|state: &mut AppState| &mut state.collection_name_edit))
             .child(rune::el().key("collection-create-form").role("dialog-action").on_press(|state: &mut AppState| {
@@ -2039,9 +2123,10 @@ fn quick_new_dialog(s: &AppState) -> El {
                     Err(e) => format!("collection form create error: {e}"),
                 };
             }).child(text("Create collection")))
-            .child(rune::el().key("collection-add-selected").role("dialog-action").on_press(move |state: &mut AppState| {
+            .child(rune::el().key("collection-add-selected").role("dialog-action").on_press(|state: &mut AppState| {
                 let db = state.db_path.borrow().clone();
                 let file_id = selected_file_id(state);
+                let collection_id = typed_collection_id(state);
                 *state.dialog_result.borrow_mut() = match file_id {
                     Some(file_id) => match lap_core::collection_add_files(&db, collection_id, &[file_id]) {
                         Ok(n) => format!("collection form add id={collection_id} file={file_id} changed={n}"),
@@ -2051,9 +2136,10 @@ fn quick_new_dialog(s: &AppState) -> El {
                 };
             }).child(text("Add selected file")))
             .child(text_input(&s.collection_rename_edit, TextStyle::new(14.0, 400.0)).key("collection-rename-input").label("Collection new name").w(300.0).on_edit(|state: &mut AppState| &mut state.collection_rename_edit))
-            .child(rune::el().key("collection-rename-form").role("dialog-action").on_press(move |state: &mut AppState| {
+            .child(rune::el().key("collection-rename-form").role("dialog-action").on_press(|state: &mut AppState| {
                 let name = state.collection_rename_edit.text.trim().to_string();
                 let db = state.db_path.borrow().clone();
+                let collection_id = typed_collection_id(state);
                 let result = lap_core::collection_rename(&db, collection_id, &name);
                 if result.is_ok() { refresh_ui_sidebar(state); }
                 *state.dialog_result.borrow_mut() = match result {
@@ -2061,6 +2147,51 @@ fn quick_new_dialog(s: &AppState) -> El {
                     Err(e) => format!("collection form rename error: {e}"),
                 };
             }).child(text("Rename collection")));
+    } else if active == 15 {
+        d = d
+            .child(text_input(&s.folder_name_edit, TextStyle::new(14.0, 400.0)).key("folder-name-input").label("Folder name").w(300.0).on_edit(|state: &mut AppState| &mut state.folder_name_edit))
+            .child(text_input(&s.folder_parent_edit, TextStyle::new(14.0, 400.0)).key("folder-parent-input").label("Folder parent path").w(300.0).on_edit(|state: &mut AppState| &mut state.folder_parent_edit))
+            .child(rune::el().key("folder-create-form").role("dialog-action").on_press(|state: &mut AppState| {
+                let name = state.folder_name_edit.text.trim().to_string();
+                let parent = state.folder_parent_edit.text.trim().to_string();
+                let db = state.db_path.borrow().clone();
+                let album_id = match selected_album_or_env(state) {
+                    Some(id) => id,
+                    None => selected_record_for_ui(state).and_then(|r| r.album_id).unwrap_or(1),
+                };
+                *state.dialog_result.borrow_mut() = match lap_core::FolderOps::create(&db, album_id, &parent, &name) {
+                    Ok(id) => format!("folder form create id={id} album={album_id} parent={parent} name={name}"),
+                    Err(e) => format!("folder form create error: {e}"),
+                };
+            }).child(text("Create folder")))
+            .child(text_input(&s.folder_rename_edit, TextStyle::new(14.0, 400.0)).key("folder-rename-input").label("Folder new name").w(300.0).on_edit(|state: &mut AppState| &mut state.folder_rename_edit))
+            .child(rune::el().key("folder-rename-form").role("dialog-action").on_press(|state: &mut AppState| {
+                let name = state.folder_rename_edit.text.trim().to_string();
+                let db = state.db_path.borrow().clone();
+                let Some(record) = selected_record_for_ui(state) else {
+                    *state.dialog_result.borrow_mut() = "folder form rename error: no file selected".to_string();
+                    return;
+                };
+                *state.dialog_result.borrow_mut() = match lap_core::FolderOps::rename(&db, record.folder_id, &name) {
+                    Ok(path) => format!("folder form rename id={} path={path}", record.folder_id),
+                    Err(e) => format!("folder form rename error: {e}"),
+                };
+            }).child(text("Rename selected folder")))
+            .child(rune::el().key("folder-move-form").role("dialog-action").on_press(|state: &mut AppState| {
+                let parent = state.folder_parent_edit.text.trim().to_string();
+                let db = state.db_path.borrow().clone();
+                let Some(record) = selected_record_for_ui(state) else {
+                    *state.dialog_result.borrow_mut() = "folder form move error: no file selected".to_string();
+                    return;
+                };
+                let target_album = selected_album_or_env(state)
+                    .or_else(|| lap_core::folder_album_id(&db, record.folder_id).ok())
+                    .unwrap_or(1);
+                *state.dialog_result.borrow_mut() = match lap_core::FolderOps::move_to(&db, record.folder_id, target_album, &parent) {
+                    Ok(path) => format!("folder form move id={} album={target_album} path={path}", record.folder_id),
+                    Err(e) => format!("folder form move error: {e}"),
+                };
+            }).child(text("Move selected folder")));
     } else {
         d = d.child(rune::el().key("thumbs-size").role("dialog-action").on_press(|state: &mut AppState| {
             *state.thumb_status.borrow_mut() = match state.cache_root.as_ref().as_ref() {
@@ -2105,6 +2236,40 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let selected_file = s.selected_file.get();
     let filter_labels = ["Filter: all", "Filter: rated", "Filter: favorites"];
     let sort_labels = ["Sort: name", "Sort: date", "Sort: rating"];
+    let flag_labels = ["Flag: any", "Flag: picked", "Flag: rejected"];
+    let date_labels = ["Date: any", "Date: 2024+", "Date: before 2024"];
+    let filter_bar = row()
+        .key("filter-bar")
+        .role("toolbar")
+        .gap(4.0)
+        .child(
+            rune::el().key("flag-filter").role("filter-control")
+                .on_press(|state: &mut AppState| {
+                    state.flag_index.set((state.flag_index.get() + 1) % 3);
+                    apply_filters(state);
+                })
+                .child(text(flag_labels[s.flag_index.get() as usize % 3])),
+        )
+        .child(
+            rune::el().key("date-filter").role("filter-control")
+                .on_press(|state: &mut AppState| {
+                    state.date_index.set((state.date_index.get() + 1) % 3);
+                    apply_filters(state);
+                })
+                .child(text(date_labels[s.date_index.get() as usize % 3])),
+        )
+        .child(
+            text_input(&s.tag_filter_edit, TextStyle::new(13.0, 400.0))
+                .key("tag-filter-input").label("Tag filter").w(140.0)
+                .on_edit(|state: &mut AppState| &mut state.tag_filter_edit)
+                .on_input_change(|state: &mut AppState, _tx| apply_filters(state)),
+        )
+        .child(
+            text_input(&s.collection_filter_edit, TextStyle::new(13.0, 400.0))
+                .key("collection-filter-input").label("Collection ID filter").w(100.0)
+                .on_edit(|state: &mut AppState| &mut state.collection_filter_edit)
+                .on_input_change(|state: &mut AppState, _tx| apply_filters(state)),
+        );
     let toolbar = col()
         .key("top-toolbar")
         .role("toolbar")
@@ -2293,6 +2458,11 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             rune::el().key("open-collection-admin").role("dialog-trigger")
                 .on_press(|state: &mut AppState| state.dialog.set(14))
                 .child(text("Collections admin")),
+        )
+        .child(
+            rune::el().key("open-folder-admin").role("dialog-trigger")
+                .on_press(|state: &mut AppState| state.dialog.set(15))
+                .child(text("Folders admin")),
         )
         .child(
             rune::el()
@@ -2501,6 +2671,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         column = column.child(quick_new_dialog(s));
     }
     column = column
+        .child(filter_bar)
         .child(toolbar)
         .child(text(format!("Results: {visible_count}")))
         .child(viewer);
@@ -3334,6 +3505,7 @@ fn main() {
             offset: 0,
             limit: 10_000,
             name_contains: cli.search.clone(),
+            ..Default::default()
         }) {
             Ok(records) => records,
             Err(error) => {
@@ -3962,6 +4134,7 @@ fn main() {
         offset: 0,
         limit: 10_000,
         name_contains: cli.search.clone(),
+        ..Default::default()
     };
     let records = match backend.query_files(&query) {
         Ok(records) => records,
@@ -5255,6 +5428,7 @@ fn main() {
             offset: 0,
             limit: 100_000,
             name_contains: cli.search.clone(),
+            ..Default::default()
         }) {
             Ok(rows) => format!(
                 "QueryIds: count={} first=[{}]",
@@ -5867,6 +6041,10 @@ fn main() {
             selected_file: Cell::new(saved_selected),
             filter_index: Cell::new(saved_filter as u8),
             sort_index: Cell::new(saved_sort as u8),
+            flag_index: Cell::new(0),
+            date_index: Cell::new(0),
+            tag_filter_edit: TextEdit::new(String::new()),
+            collection_filter_edit: TextEdit::new(String::new()),
             list_view: Cell::new(saved_view_list),
             viewer_fit: Cell::new(true),
             viewer_zoom: Cell::new(saved_zoom),
@@ -5950,6 +6128,9 @@ fn main() {
             tag_rename_edit: TextEdit::new(String::new()),
             collection_name_edit: TextEdit::new(String::new()),
             collection_rename_edit: TextEdit::new(String::new()),
+            folder_name_edit: TextEdit::new(String::new()),
+            folder_parent_edit: TextEdit::new(String::new()),
+            folder_rename_edit: TextEdit::new(String::new()),
             records: state_records.clone(),
             all_records: all_records.clone(),
             search_edit: TextEdit::new(initial_search),

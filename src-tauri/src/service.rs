@@ -96,6 +96,7 @@ impl LapService {
                 width: file.width,
                 height: file.height,
                 taken_date: file.taken_date,
+                ..Default::default()
             })
             .collect())
     }
