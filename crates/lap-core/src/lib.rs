@@ -688,6 +688,9 @@ impl MapViewport {
     }
 
     pub fn pan_by_tiles(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
         let (lat, lng) = pan_center(self.center_lat, self.center_lng, self.zoom, dx, dy);
         self.center_lat = lat;
         self.center_lng = lng;
@@ -1915,6 +1918,8 @@ mod tests {
         assert_eq!(projected[0], (2074, 1409));
         assert_eq!(cluster_tiles(&projected, 2).len(), 1);
         let mut viewport_state = MapViewport::new(48.8566, 2.3522, 12);
+        assert_eq!(viewport_state.center_tile(), (2074, 1409));
+        viewport_state.pan_by_tiles(0, 0);
         assert_eq!(viewport_state.center_tile(), (2074, 1409));
         viewport_state.pan_by_tiles(1, 0);
         assert_eq!(viewport_state.center_tile().0, 2075);

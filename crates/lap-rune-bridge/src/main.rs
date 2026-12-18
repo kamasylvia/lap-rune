@@ -50,6 +50,7 @@ struct Cli {
     map_pan_x: i32,
     map_pan_y: i32,
     markers: Vec<(f64, f64)>,
+    events: Vec<String>,
     tile_cache_dir: Option<PathBuf>,
     bench_scroll: bool,
     probe: bool,
@@ -73,6 +74,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut map_pan_x: i32 = 0;
     let mut map_pan_y: i32 = 0;
     let mut markers: Vec<(f64, f64)> = Vec::new();
+    let mut events: Vec<String> = Vec::new();
     let mut tile_cache_dir: Option<PathBuf> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
@@ -156,6 +158,12 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--events" => {
+                if let Some(value) = args.get(i + 1) {
+                    events = value.split(',').map(|s| s.trim().to_string()).collect();
+                    i += 1;
+                }
+            }
             "--map-zoom" => {
                 if let Some(value) = args.get(i + 1) {
                     map_zoom = value.parse().unwrap_or(12);
@@ -203,12 +211,29 @@ fn parse_args() -> Result<Cli, String> {
         map_pan_x,
         map_pan_y,
         markers,
+        events,
         tile_cache_dir,
         bench_scroll,
         probe,
         demo_migration_count,
         passthrough,
     })
+}
+
+/// Apply synthetic headless input events to a map viewport (R3 seam):
+/// right/left/up/down pan one tile; zoomin/zoomout step zoom (clamped).
+fn apply_map_events(vp: &mut lap_core::MapViewport, events: &[String]) {
+    for event in events {
+        match event.as_str() {
+            "right" => vp.pan_by_tiles(1, 0),
+            "left" => vp.pan_by_tiles(-1, 0),
+            "up" => vp.pan_by_tiles(0, -1),
+            "down" => vp.pan_by_tiles(0, 1),
+            "zoomin" | "zoom-in" => vp.zoom_in(),
+            "zoomout" | "zoom-out" => vp.zoom_out(),
+            _ => {}
+        }
+    }
 }
 
 struct AppState {
@@ -648,6 +673,7 @@ fn main() {
         (Some(lat), Some(lon)) => {
             let mut vp = lap_core::MapViewport::new(lat, lon, cli.map_zoom);
             vp.pan_by_tiles(cli.map_pan_x, cli.map_pan_y);
+            apply_map_events(&mut vp, &cli.events);
             let (lat, lon) = (vp.center_lat, vp.center_lng);
             let (x, y) = vp.center_tile();
             match lap_core::tile_url(map_template, cli.map_zoom, x, y) {
@@ -910,6 +936,7 @@ fn main() {
     let map_viewport = cli.map_lat.zip(cli.map_lon).map(|(lat, lon)| {
         let mut vp = lap_core::MapViewport::new(lat, lon, cli.map_zoom);
         vp.pan_by_tiles(cli.map_pan_x, cli.map_pan_y);
+        apply_map_events(&mut vp, &cli.events);
         vp
     });
     if let (Some(root), Some(vp)) = (&cli.tile_cache_dir, &map_viewport)
@@ -930,8 +957,11 @@ fn main() {
     let state_map_images: Rc<Vec<Image>> = Rc::new(map_images);
     let marker_labels: Vec<String> =
         if let (Some(lat), Some(lon)) = (cli.map_lat, cli.map_lon) {
-            let (plat, plon) =
-                lap_core::pan_center(lat, lon, cli.map_zoom, cli.map_pan_x, cli.map_pan_y);
+            let mut default_vp =
+                lap_core::MapViewport::new(lat, lon, cli.map_zoom);
+            default_vp.pan_by_tiles(cli.map_pan_x, cli.map_pan_y);
+            apply_map_events(&mut default_vp, &cli.events);
+            let (plat, plon) = (default_vp.center_lat, default_vp.center_lng);
             let inputs: Vec<(f64, f64)> = if cli.markers.is_empty() {
                 vec![(plat, plon)]
             } else {
