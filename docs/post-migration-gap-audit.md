@@ -75,10 +75,16 @@ headlessly), **OWNER ONLY** (real window / platform / credentials).
 - Complete feature parity matrix ported/dropped: **LOCAL GAP** — `docs/parity-matrix.md`
   exists but Lap baseline cells remain `MISSING`; full command/UI flow inventory
   not signed off.
-- AI/face/dedup/similar jobs cancel/progress/non-blocking UI: **PARTIAL** —
-  dedup/similar cancellation unit/fixture proved; CLIP/face indexing run
-  synchronously (CLI) and lack cancellation/progress; UI off-main-thread
-  (`rune::Latest`) **LOCAL GAP**.
+- AI/face/dedup/similar jobs cancel/progress/non-blocking UI: **PARTIAL/DONE
+  headless** — dedup/similar cancellation proved; new `jobs.rs` background
+  worker for face indexing + AI embed reports `JobProgress` via poll wake 50ms,
+  `job-cancel` button cancels between per-file ONNX inferences, stages rows and
+  commits all-or-nothing (`store_faces_batch`/`store_file_embeddings_batch`).
+  Observed cancel: done=44/100, stored=0, discarded=44, cancelled=true,
+  elapsed_ms=2223, DB faces unchanged 3; mid-run capture done=90/100
+  finished=false (frames presented while job runs); debug RSS 151748608.
+  ONNX inference mid-call is not preempted; legacy one-shot CLI paths remain
+  synchronous; real training/face-cluster person cleanup still open.
 - Editor/montage output + metadata + large batch memory: **DONE fixture**
   (edit rotate/flip PNG, horizontal + freeform montage dims/pixels, batch
   rename/montage; large-batch memory budget not measured).
@@ -101,7 +107,9 @@ headlessly), **OWNER ONLY** (real window / platform / credentials).
 
 1. Command/event inventory table checked into docs.
 2. Map visible offline-degrade banner + filter-aware clustering.
-3. AI/face indexing off-main-thread + cancellation/progress instrumentation.
+3. AI/face indexing off-main-thread + cancellation/progress instrumentation —
+   DONE headless in `jobs.rs` (see #7 above); owner real-window responsiveness
+   confirmation still optional.
 4. R0/phase budget comparison table + #14 scoring table; re-measure Lap Tauri
    baseline only when legacy app can be built/run (owner/machine capacity).
 5. Re-run legacy Tauri cargo test/check before marking #3/#4 reference build.

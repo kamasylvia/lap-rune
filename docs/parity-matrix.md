@@ -54,5 +54,5 @@ same fixtures, then replacing `MISSING` with observed numbers.
 | Release artifact size | no formal cap; budget script MAX_BINARY_BYTES 256MiB | before strip 92631088 bytes (61.4MB prior to AF parser); strip release measured in #8/#13 | monitor exiftool_rs link cost |
 | Official DB backup/restore | preserve DB size/rows/version | 76816384 bytes, 15678 rows, user_version 24; cache empty smoke | PASS copy-only |
 | Synthetic 50MP / 96MP soak | decode within 2s memory budget | p50 8.72ms / 16.64ms; RSS ~17MB | synthetic only; real RAW/50MP viewer OWNER ONLY |
-| AI/face latency/RSS | not yet budgeted | dims/norm/top recorded; latency/RSS MISSING | LOCAL GAP |
+| AI/face latency/RSS | not yet budgeted | face job debug: 44 faces in 2223ms (~50ms/file), RSS 151748608; cancel leaves DB untouched | background jobs landed; real-window responsiveness owner-only |
 | Lap Tauri baseline | 0.8GB RSS / 1.3GB physical / 2.6GB peak (investigation narrative) | not re-measured on this machine | MISSING; needs legacy app run |

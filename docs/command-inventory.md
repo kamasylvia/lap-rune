@@ -11,6 +11,7 @@ unknown Lap Tauri commands are not invented here.
 | `--image-soak`, `--image-soak-frames`, `--workspace-media` edit/montage flags | image decode soak, `BasicEditor`, ffmpeg montage/freeform | 50MP/96MP synthetic soak, edit/montage PNG proofs |
 | `--ai-embed`, `--ai-nearest`, `--ai-text`, `--ai-model`, `--ai-text-model`, `--ai-tokenizer` | `embed_image_clip`, `embed_text_clip`, `nearest_embeddings` | CLIP image/text nearest outputs (#7) |
 | `--face-index`, `--face-match`, `--det-model`, `--emb-model` | `detect_faces_retinaface`, `embed_face_mobilefacenet`, `store_face`, `nearest_faces`; host `t_af_area::read_af_areas` | face fixture proofs; AF repo fixtures absent → fallback |
+| `--job-ai-embed`, `--job-face-index`, `--job-cancel-after` + `job-cancel` button / `JobProgress:` | background worker thread (`jobs.rs`) computes embeddings/faces; commits via `store_file_embeddings_batch` / `store_faces_batch` all-or-nothing; poll wake 50ms | cancel audit: `done=44/100 stored=0 discarded=44 cancelled=true finished=true elapsed_ms=2223`, DB faces stays 3; running capture `done=90/100 finished=false`; debug RSS 151748608 |
 | `--dedup-scan`, `--dedup-cancel-after`, `--similar-scan`, `--similar-cancel-after`, `--similar-threshold` | `scan_duplicates`, `scan_similar_images` | cancel/scan proofs (#7) |
 | `--xmp-rating`, `--meta-file/rating/title/description`, `--attach-tag`, `--detach-tag` | `XmpSidecar`, `update_metadata_batch`, `TagStore` | XMP/DB/tag fixtures; typed input save proof |
 | `--import-file/dest/move`, `--apply-rename`, `--db-rename`, `--rename-policy` | `import_and_organize`, `apply_batch_rename`, `FileOpsBackend` | copy/move/duplicate skip, typed rename proof |
@@ -28,5 +29,8 @@ unknown Lap Tauri commands are not invented here.
   non-empty EXIF AF fixture absent in repo.
 - Real external-open on macOS uses injected `LAP_RUNE_OPEN_PROGRAM`; default
   headless remains plan-only.
-- AI/face background job progress/cancel and off-main-thread scheduling remain
-  open (`face_index`/`ai_embed` are synchronous before Rune start).
+- Legacy one-shot `--face-index`/`--ai-embed` remain synchronous CLI paths; the
+  in-app job path is `--job-face-index`/`--job-ai-embed` + `JobProgress`/`job-cancel`.
+  ONNX inference itself is not preempted mid-call; cancellation is observed
+  between per-file inferences, and cancellation discards staged rows (no partial
+  DB writes).

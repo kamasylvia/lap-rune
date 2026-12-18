@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 mod ai;
+mod jobs;
 
 use std::cell::{Cell, RefCell};
 use std::io::Write as _;
@@ -114,6 +115,9 @@ struct Cli {
     similar_cancel_after: Option<usize>,
     face_index: Option<String>,
     face_match: Option<PathBuf>,
+    job_ai_embed: Vec<String>,
+    job_face_index: Vec<String>,
+    job_cancel_after: Option<usize>,
     det_model: Option<PathBuf>,
     emb_model: Option<PathBuf>,
     bench_scroll: bool,
@@ -198,6 +202,9 @@ fn parse_args() -> Result<Cli, String> {
     let mut similar_cancel_after: Option<usize> = None;
     let mut face_index: Option<String> = None;
     let mut face_match: Option<PathBuf> = None;
+    let mut job_ai_embed: Vec<String> = Vec::new();
+    let mut job_face_index: Vec<String> = Vec::new();
+    let mut job_cancel_after: Option<usize> = None;
     let mut det_model: Option<PathBuf> = None;
     let mut emb_model: Option<PathBuf> = None;
     let mut passthrough: Vec<String> = Vec::new();
@@ -278,6 +285,24 @@ fn parse_args() -> Result<Cli, String> {
             "--face-match" => {
                 if let Some(value) = args.get(i + 1) {
                     face_match = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--job-ai-embed" => {
+                if let Some(value) = args.get(i + 1) {
+                    job_ai_embed.push(value.clone());
+                    i += 1;
+                }
+            }
+            "--job-face-index" => {
+                if let Some(value) = args.get(i + 1) {
+                    job_face_index.push(value.clone());
+                    i += 1;
+                }
+            }
+            "--job-cancel-after" => {
+                if let Some(value) = args.get(i + 1) {
+                    job_cancel_after = value.parse().ok();
                     i += 1;
                 }
             }
@@ -747,6 +772,9 @@ fn parse_args() -> Result<Cli, String> {
         similar_cancel_after,
         face_index,
         face_match,
+        job_ai_embed,
+        job_face_index,
+        job_cancel_after,
         det_model,
         emb_model,
         bench_scroll,
@@ -914,6 +942,7 @@ struct AppState {
     map_vp: RefCell<Option<lap_core::MapViewport>>,
     map_markers: Rc<Vec<(f64, f64, Option<i64>)>>,
     map_offline_msg: Rc<str>,
+    job: Option<jobs::JobHandle>,
     selected_nav: Cell<usize>,
     selected_file: Cell<usize>,
     filter_index: Cell<u8>,
@@ -1511,6 +1540,17 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         )
         .child(
             rune::el()
+                .key("job-cancel")
+                .role("viewer-button")
+                .on_press(|state: &mut AppState| {
+                    if let Some(job) = &state.job {
+                        job.cancel();
+                    }
+                })
+                .child(text("Cancel job")),
+        )
+        .child(
+            rune::el()
                 .key("external-open")
                 .role("viewer-button")
                 .on_press(|state: &mut AppState| {
@@ -1738,6 +1778,9 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             s.video.is_some()
         )))
         .child(text(s.external_open_status.borrow().clone()));
+    if let Some(job) = &s.job {
+        column = column.child(text(format!("JobProgress: {}", job.summary())));
+    }
     if !s.af_points.is_empty() {
         let mut overlay = row().key("af-overlay").role("af-overlay").gap(4.0);
         for (index, (x, y)) in s.af_points.iter().enumerate() {
@@ -2322,6 +2365,11 @@ fn run_migration_job(service: LapService, status: Rc<RefCell<String>>) {
 }
 
 fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
+    if let Some(job) = &s.job
+        && !job.is_finished()
+    {
+        tx.wake_after(Duration::from_millis(50));
+    }
     poll_slideshow(s, clock, tx);
     if s.bench_scroll {
         if !s.finished.get() && clock > 120.0 {
@@ -3910,6 +3958,51 @@ fn main() {
         .unwrap_or(0);
     let saved_compare = initial_settings_body.contains("\"compare\":true");
     let state_settings_file = settings_file_path.map(Rc::new);
+    fn job_items(specs: &[String]) -> Vec<(i64, PathBuf)> {
+        specs
+            .iter()
+            .filter_map(|spec| {
+                let (id, path) = spec.split_once(':')?;
+                Some((id.trim().parse().ok()?, PathBuf::from(path)))
+            })
+            .collect()
+    }
+    let vision_model = cli
+        .ai_model
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/vision_model.onnx"));
+    let det_model = cli
+        .det_model
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/det_500m.onnx"));
+    let emb_model = cli
+        .emb_model
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/w600k_mbf.onnx"));
+    let job_handle = if !cli.job_ai_embed.is_empty() {
+        Some(jobs::spawn(jobs::JobSpec {
+            kind: jobs::JobKind::AiEmbed,
+            db_path: cli.db_path.clone(),
+            items: job_items(&cli.job_ai_embed),
+            cancel_after: cli.job_cancel_after,
+            vision_model,
+            det_model,
+            emb_model,
+        }))
+    } else if !cli.job_face_index.is_empty() {
+        Some(jobs::spawn(jobs::JobSpec {
+            kind: jobs::JobKind::FaceIndex,
+            db_path: cli.db_path.clone(),
+            items: job_items(&cli.job_face_index),
+            cancel_after: cli.job_cancel_after,
+            vision_model,
+            det_model,
+            emb_model,
+        }))
+    } else {
+        None
+    };
+    let state_job = job_handle.clone();
 
     let spec = AppSpec {
         setup: Some(setup),
@@ -3939,6 +4032,7 @@ fn main() {
             map_vp: RefCell::new(map_viewport.clone()),
             map_markers: state_map_markers.clone(),
             map_offline_msg: map_offline_msg.clone(),
+            job: state_job.clone(),
             selected_nav: Cell::new(saved_nav),
             selected_file: Cell::new(saved_selected),
             filter_index: Cell::new(saved_filter as u8),
