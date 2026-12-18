@@ -521,6 +521,24 @@ pub fn latlon_to_tile(lat: f64, lon: f64, zoom: u32) -> (u32, u32) {
     (x as u32, y as u32)
 }
 
+/// Slippy-map tile URL from a `{z}/{x}/{y}` template (R3 map fetch seam).
+pub fn tile_url(template: &str, zoom: u32, x: u32, y: u32) -> Result<String, String> {
+    if zoom > 22 {
+        return Err(format!("invalid zoom: {zoom}"));
+    }
+    let n = 1u32 << zoom;
+    if x >= n || y >= n {
+        return Err(format!("tile {x},{y} out of range for zoom {zoom}"));
+    }
+    if !template.contains("{z}") || !template.contains("{x}") || !template.contains("{y}") {
+        return Err("template must contain {z}, {x} and {y}".to_string());
+    }
+    Ok(template
+        .replace("{z}", &zoom.to_string())
+        .replace("{x}", &x.to_string())
+        .replace("{y}", &y.to_string()))
+}
+
 /// Grid-cell clustering of slippy tiles for map markers (R3).
 /// Groups tiles by `(x/cell, y/cell)` and returns `(cell, count)` sorted by cell.
 pub fn cluster_tiles(tiles: &[(u32, u32)], cell_size: u32) -> Vec<((u32, u32), usize)> {
@@ -1496,6 +1514,13 @@ mod tests {
         assert_eq!(latlon_to_tile(85.05112878, -180.0, 10), (0, 0));
         assert_eq!(latlon_to_tile(-85.05112878, 179.999, 10), (1023, 1023));
         assert_eq!(latlon_to_tile(48.8566, 2.3522, 10).0, 518);
+        assert_eq!(
+            tile_url("https://tile.openstreetmap.org/{z}/{x}/{y}.png", 1, 1, 1).unwrap(),
+            "https://tile.openstreetmap.org/1/1/1.png"
+        );
+        assert!(tile_url("https://example.com/{z}/{x}.png", 1, 0, 0).is_err());
+        assert!(tile_url("https://example.com/{z}/{x}/{y}.png", 1, 2, 0).is_err());
+        assert!(tile_url("https://example.com/{z}/{x}/{y}.png", 23, 0, 0).is_err());
         let clusters = cluster_tiles(&[(0, 0), (1, 1), (9, 9), (10, 10)], 8);
         assert_eq!(clusters, vec![((0, 0), 2), ((1, 1), 2)]);
         assert!(cluster_tiles(&[], 8).is_empty());

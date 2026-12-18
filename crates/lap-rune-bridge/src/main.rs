@@ -23,7 +23,9 @@ use std::time::Duration;
 use lap_core::{
     AdvancedStatusBackend, AlbumQueryBackend, BasicEditor, EditPlan, EditPlanBackend,
     FileInfoBackend, FileQueryBackend, FileRecord, FilesQuery, FileOpsBackend, FolderQueryBackend,
-    FormatSniffer, FsFileOps, MediaProbeBackend, ReleaseManifestBackend,     CollectionQueryBackend,     SqliteAdvancedStatus, SqliteAlbumQuery, SqliteCollectionQuery, SqliteTagQuery, TagQueryBackend,
+    FormatSniffer, FsFileOps, MediaProbeBackend, MotionPhotoReader, ReleaseManifestBackend,
+    CollectionQueryBackend, SqliteAdvancedStatus, SqliteAlbumQuery, SqliteCollectionQuery,
+    SqliteTagQuery, TagQueryBackend,
     CalendarQueryBackend, PersonQueryBackend, SqliteCalendarQuery, SqliteFileInfo,
     SqliteFileQuery, SqliteFolderQuery, SqlitePersonQuery,
     StaticReleaseManifest,
@@ -42,6 +44,9 @@ struct Cli {
     library_id: String,
     search: Option<String>,
     scroll_y: f32,
+    map_lat: Option<f64>,
+    map_lon: Option<f64>,
+    map_zoom: u32,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -58,6 +63,9 @@ fn parse_args() -> Result<Cli, String> {
     let mut cache_root: Option<PathBuf> = None;
     let mut library_id = "default".to_string();
     let mut bench_scroll = false;
+    let mut map_lat: Option<f64> = None;
+    let mut map_lon: Option<f64> = None;
+    let mut map_zoom: u32 = 12;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -100,6 +108,24 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--map-lat" => {
+                if let Some(value) = args.get(i + 1) {
+                    map_lat = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--map-lon" => {
+                if let Some(value) = args.get(i + 1) {
+                    map_lon = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--map-zoom" => {
+                if let Some(value) = args.get(i + 1) {
+                    map_zoom = value.parse().unwrap_or(12);
+                    i += 1;
+                }
+            }
             "--bench-scroll" => bench_scroll = true,
             "--demo-migration-count" => demo_migration_count = true,
             other => {
@@ -135,6 +161,9 @@ fn parse_args() -> Result<Cli, String> {
         library_id,
         search,
         scroll_y,
+        map_lat,
+        map_lon,
+        map_zoom,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -472,6 +501,33 @@ fn main() {
         ),
         Err(error) => format!("Media unavailable: {error}"),
     };
+    let motion_line = match std::fs::read(&cli.thumb_path) {
+        Ok(bytes) => {
+            let out = PathBuf::from("/tmp/lap-motion-clip.mp4");
+            let _ = std::fs::remove_file(&out);
+            match MotionPhotoReader.extract_to_file(&bytes, &out) {
+                Ok(len) => format!("Motion: extracted {len} bytes -> {}", out.display()),
+                Err(error) if error.contains("no embedded") => "Motion: none".to_string(),
+                Err(error) => format!("Motion unavailable: {error}"),
+            }
+        }
+        Err(error) => format!("Motion unavailable: {error}"),
+    };
+    let map_line = match (cli.map_lat, cli.map_lon) {
+        (Some(lat), Some(lon)) => {
+            let (x, y) = lap_core::latlon_to_tile(lat, lon, cli.map_zoom);
+            match lap_core::tile_url(
+                "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+                cli.map_zoom,
+                x,
+                y,
+            ) {
+                Ok(url) => format!("Map: z{} tile {}/{} {}", cli.map_zoom, x, y, url),
+                Err(error) => format!("Map unavailable: {error}"),
+            }
+        }
+        _ => "Map: (no coordinate)".to_string(),
+    };
     let rename_line = match FsFileOps.preview_rename(&cli.thumb_path, "renamed.jpg") {
         Ok(preview) => format!(
             "Rename: {} -> {} overwrite={}",
@@ -550,7 +606,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{rename_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{motion_line}\n{map_line}\n{rename_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
