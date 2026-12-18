@@ -432,11 +432,15 @@ impl MediaProbeBackend for FormatSniffer {
             .unwrap_or_default();
         if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
             let (w, h) = jpeg_dimensions(&bytes).unwrap_or((0, 0));
+            let detail = match embedded_mp4_offset(&bytes) {
+                Some(offset) => format!("{}x{}+motion@{}", w, h, offset),
+                None => format!("{}x{}", w, h),
+            };
             return Ok(MediaProbe {
                 path: name,
                 byte_len,
                 kind: "jpeg".to_string(),
-                detail: format!("{}x{}", w, h),
+                detail,
             });
         }
         if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
@@ -455,6 +459,32 @@ impl MediaProbeBackend for FormatSniffer {
             detail: String::new(),
         })
     }
+}
+
+/// Offset of an embedded MP4 (`ftyp` box) appended after JPEG EOI, used by
+/// Motion Photo files. Returns `None` for plain JPEGs.
+pub fn embedded_mp4_offset(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let eoi = bytes
+        .windows(2)
+        .position(|pair| pair == [0xFF, 0xD9])
+        .map(|pos| pos + 2)?;
+    let start = eoi;
+    if start + 8 <= bytes.len() && &bytes[start + 4..start + 8] == b"ftyp" {
+        return Some(start);
+    }
+    bytes[start..]
+        .windows(4)
+        .position(|quad| quad == b"ftyp")
+        .map(|pos| start + pos - 4)
+        .filter(|offset| *offset >= start)
+}
+
+/// Slice of the embedded MP4 in a Motion Photo JPEG, if present.
+pub fn embedded_mp4(bytes: &[u8]) -> Option<&[u8]> {
+    embedded_mp4_offset(bytes).map(|offset| &bytes[offset..])
 }
 
 fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -845,6 +875,19 @@ mod tests {
         let probe = FormatSniffer.probe_media(&manifest_probe_dir).unwrap();
         assert_eq!(probe.kind, "jpeg");
         assert_eq!(probe.detail, "12288x16384");
+        let motion_path = dir.join("motion.jpg");
+        let mut motion_bytes = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0x40, 0x00, 0x30, 0x00,
+        ];
+        motion_bytes.extend_from_slice(&[0xFF, 0xD9]);
+        motion_bytes.extend_from_slice(&[0, 0, 0, 24]);
+        motion_bytes.extend_from_slice(b"ftyp");
+        motion_bytes.extend_from_slice(b"isom");
+        std::fs::write(&motion_path, &motion_bytes).unwrap();
+        let motion_probe = FormatSniffer.probe_media(&motion_path).unwrap();
+        assert!(motion_probe.detail.contains("+motion@"));
+        let video = embedded_mp4(&motion_bytes).unwrap();
+        assert_eq!(&video[4..8], b"ftyp");
         let rename_dir = dir.join("rename-fixtures");
         std::fs::create_dir_all(&rename_dir).unwrap();
         let from = rename_dir.join("old.jpg");
