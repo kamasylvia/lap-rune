@@ -910,6 +910,7 @@ struct AppState {
     thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
     image_cache: Rc<ImageCache>,
     sidebar: Rc<str>,
+    sidebar_filter_ids: Rc<Vec<Option<Vec<i64>>>>,
     records: Rc<RefCell<Vec<FileRecord>>>,
     all_records: Rc<RefCell<Vec<FileRecord>>>,
     search_query: RefCell<String>,
@@ -1036,9 +1037,13 @@ fn apply_filters(s: &AppState) {
         .nth(nav)
         .and_then(album_id_from_sidebar_line);
     let query = s.search_query.borrow().to_lowercase();
+    let selected_ids = s.sidebar_filter_ids.get(nav).and_then(|ids| ids.as_ref());
     let visible: Vec<FileRecord> = records
         .iter()
-        .filter(|record| album.is_none_or(|id| record.album_id == Some(id)))
+        .filter(|record| match selected_ids {
+            Some(ids) => ids.contains(&record.id),
+            None => album.is_none_or(|id| record.album_id == Some(id)),
+        })
         .filter(|record| query.is_empty() || record.name.to_lowercase().contains(&query))
         .cloned()
         .collect();
@@ -1512,7 +1517,26 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     column = column
         .child(toolbar)
         .child(text(format!("Results: {visible_count}")))
-        .child(viewer)
+        .child(viewer);
+    if !s.images.is_empty() {
+        let image_index = selected_file % s.images.len();
+        let viewer_image = rune::el()
+            .key("viewer-image")
+            .role("viewer-image")
+            .w(220.0)
+            .h(150.0)
+            .scale(s.viewer_zoom.get())
+            .rotate((s.viewer_rotate.get() as f32).to_radians())
+            .pixels_fit(s.images[image_index].pixels(), SurfaceFit::Fit);
+        column = column
+            .child(viewer_image)
+            .child(text(format!(
+                "ViewerImage: index={image_index} scale={:.2} rotate={}",
+                s.viewer_zoom.get(),
+                s.viewer_rotate.get()
+            )));
+    }
+    column = column
         .child(text(format!(
             "ViewerState: index={} fit={} zoom={:.2} rotate={} rating={} favorite={} view={}",
             selected_file,
@@ -1789,9 +1813,6 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         );
         column = column.child(dialog);
     }
-    for line in s.lines.lines() {
-        column = column.child(text(line.to_string()));
-    }
     let mut info_panel = col().key("info-panel").role("info-panel").gap(2.0);
     let records_borrow = s.records.borrow();
     if let Some(record) = records_borrow.get(selected_file % records_borrow.len().max(1)) {
@@ -1819,10 +1840,41 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .key("info-folder")
                     .role("info-row")
                     .child(text(format!("Folder: {:?}", record.folder_id))),
+            )
+            .child(
+                rune::el()
+                    .key("info-rating")
+                    .role("info-field")
+                    .on_press(|state: &mut AppState| {
+                        state.meta_rating.set((state.meta_rating.get() + 1) % 6)
+                    })
+                    .child(text(format!("Rating: {}", s.meta_rating.get()))),
+            )
+            .child(
+                rune::el()
+                    .key("info-title")
+                    .role("info-field")
+                    .child(text(format!("Title: {}", s.meta_title))),
+            )
+            .child(
+                rune::el()
+                    .key("info-description")
+                    .role("info-field")
+                    .child(text(format!("Description: {}", s.meta_description))),
+            )
+            .child(
+                rune::el()
+                    .key("info-save")
+                    .role("dialog-action")
+                    .on_press(|state: &mut AppState| run_metadata_dialog(state))
+                    .child(text("Save metadata")),
             );
     }
     drop(records_borrow);
     column = column.child(info_panel);
+    for line in s.lines.lines() {
+        column = column.child(text(line.to_string()));
+    }
     if !s.map_images.is_empty() {
         let mut tile_grid = col().gap(2.0);
         for chunk in s.map_images.chunks(3) {
@@ -2704,7 +2756,21 @@ fn main() {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let sidebar_lines: Rc<str> = Rc::from(album_lines.clone());
+    let supplemental = lap_core::sqlite_sidebar_filters(&cli.db_path);
+    let mut sidebar_filter_ids: Vec<Option<Vec<i64>>> = album_lines
+        .lines()
+        .map(|_| None)
+        .collect();
+    let mut sidebar_builder = album_lines.clone();
+    for (label, ids) in &supplemental {
+        if !sidebar_builder.is_empty() {
+            sidebar_builder.push('\n');
+        }
+        sidebar_builder.push_str(label);
+        sidebar_filter_ids.push(Some(ids.clone()));
+    }
+    let sidebar_lines: Rc<str> = Rc::from(sidebar_builder);
+    let state_sidebar_filter_ids: Rc<Vec<Option<Vec<i64>>>> = Rc::new(sidebar_filter_ids);
     let media_line = match FormatSniffer.probe_media(&cli.thumb_path) {
         Ok(probe) => format!(
             "Media: {} {} {}B {}",
@@ -3426,6 +3492,7 @@ fn main() {
         }
     }
     let sidebar_lines_init = sidebar_lines.clone();
+    let sidebar_filter_ids_init = state_sidebar_filter_ids.clone();
     let state_lines: Rc<str> = Rc::from(lines);
     let state_job_status = job_status.clone();
     let state_images: Rc<Vec<Image>> = Rc::new(images);
@@ -3603,6 +3670,7 @@ fn main() {
             thumb_cache: state_thumb_cache.clone(),
             image_cache: image_cache.clone(),
             sidebar: sidebar_lines_init.clone(),
+            sidebar_filter_ids: sidebar_filter_ids_init.clone(),
             records: state_records.clone(),
             all_records: all_records.clone(),
             search_query: RefCell::new(initial_search),

@@ -2726,6 +2726,77 @@ pub fn update_metadata_batch(
     Ok(updated)
 }
 
+/// Supplemental sidebar entries (R4/R5 GUI shell): collections, people, calendar
+/// months as (label, file_ids), tolerating absent optional tables.
+#[allow(clippy::collapsible_if)]
+pub fn sqlite_sidebar_filters(db_path: &std::path::Path) -> Vec<(String, Vec<i64>)> {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let has_table = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [name],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    };
+    let mut out = Vec::new();
+    if has_table("acollections") && has_table("acollections_files") {
+        if let Ok(mut stmt) = conn.prepare("SELECT id, name FROM acollections ORDER BY id") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                for row in rows.flatten() {
+                    let mut ids = Vec::new();
+                    if let Ok(mut fs) = conn.prepare("SELECT file_id FROM acollections_files WHERE collection_id=?1 ORDER BY file_id") {
+                        if let Ok(frows) = fs.query_map([row.0], |r| r.get::<_, i64>(0)) {
+                            ids = frows.flatten().collect();
+                        }
+                    }
+                    out.push((format!("Collection [{}] {}", row.0, row.1), ids));
+                }
+            }
+        }
+    }
+    if has_table("persons") && has_table("faces") {
+        if let Ok(mut stmt) = conn.prepare("SELECT id, name FROM persons ORDER BY id") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                for row in rows.flatten() {
+                    let mut ids = Vec::new();
+                    if let Ok(mut fs) = conn.prepare("SELECT DISTINCT file_id FROM faces WHERE person_id=?1 ORDER BY file_id") {
+                        if let Ok(frows) = fs.query_map([row.0], |r| r.get::<_, i64>(0)) {
+                            ids = frows.flatten().collect();
+                        }
+                    }
+                    out.push((format!("Person [{}] {}", row.0, row.1), ids));
+                }
+            }
+        }
+    }
+    if has_table("afiles") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT strftime('%Y-%m', taken_date, 'unixepoch') AS m, file_id FROM (SELECT id AS file_id, taken_date FROM afiles WHERE taken_date IS NOT NULL) WHERE m IS NOT NULL GROUP BY m, file_id ORDER BY m, file_id",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                let mut grouped: Vec<(String, Vec<i64>)> = Vec::new();
+                for (month, id) in rows.flatten() {
+                    if let Some(last) = grouped.last_mut().filter(|(m, _)| *m == month) {
+                        last.1.push(id);
+                    } else {
+                        grouped.push((month, vec![id]));
+                    }
+                }
+                for (month, ids) in grouped {
+                    out.push((format!("Calendar [{}] {}", month, ids.len()), ids));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Move one file into a destination folder directory and update afiles.folder_id/name.
 pub fn move_file_to_folder(
     db_path: &std::path::Path,
