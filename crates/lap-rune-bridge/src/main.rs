@@ -37,6 +37,7 @@ struct Cli {
     thumb_path: PathBuf,
     thumb_dir: Option<PathBuf>,
     search: Option<String>,
+    scroll_y: f32,
     probe: bool,
     demo_migration_count: bool,
     passthrough: Vec<String>,
@@ -48,6 +49,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut probe = false;
     let mut demo_migration_count = false;
     let mut search: Option<String> = None;
+    let mut scroll_y = 0.0_f32;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -69,6 +71,12 @@ fn parse_args() -> Result<Cli, String> {
             "--search" => {
                 if let Some(value) = args.get(i + 1) {
                     search = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--scroll-y" => {
+                if let Some(value) = args.get(i + 1) {
+                    scroll_y = value.parse().unwrap_or(0.0);
                     i += 1;
                 }
             }
@@ -103,6 +111,7 @@ fn parse_args() -> Result<Cli, String> {
         thumb_path,
         thumb_dir,
         search,
+        scroll_y,
         probe,
         demo_migration_count,
         passthrough,
@@ -116,6 +125,8 @@ struct AppState {
     images: Rc<Vec<Image>>,
     sidebar: Rc<str>,
     records: Rc<Vec<FileRecord>>,
+    scroll_y: f32,
+    scrolled: Cell<bool>,
 }
 
 fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
@@ -227,6 +238,10 @@ fn run_migration_job(service: LapService, status: Rc<RefCell<String>>) {
 
 fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
     if !s.finished.get() {
+        if s.scroll_y > 0.0 && !s.scrolled.get() {
+            s.scrolled.set(true);
+            tx.scroll_to_instant("file-scroll", 0.0, s.scroll_y);
+        }
         tx.after_presented(on_presented);
         tx.wake_after(Duration::ZERO);
         false
@@ -388,6 +403,7 @@ fn main() {
     let state_job_status = job_status.clone();
     let state_images: Rc<Vec<Image>> = Rc::new(images);
     let state_records: Rc<Vec<FileRecord>> = Rc::new(records);
+    let scroll_y = cli.scroll_y;
 
     let spec = AppSpec {
         poll: Some(poll),
@@ -408,6 +424,8 @@ fn main() {
             images: state_images.clone(),
             sidebar: sidebar_lines_init.clone(),
             records: state_records.clone(),
+            scroll_y,
+            scrolled: Cell::new(false),
         },
     )
     .run();
