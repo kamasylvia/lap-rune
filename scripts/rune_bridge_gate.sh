@@ -37,4 +37,13 @@ awk -v c="$img_count" 'BEGIN { exit !(c > 0 && c <= 500) }' || {
   echo "gate: mounted image count ${img_count} outside 1..500 (virtualization regression)" >&2
   exit 1
 }
+
+# Scrolled window must stay virtualized too (programmatic scroll proof).
+"$BIN" "${common[@]}" --scroll-y 50000 --tree "$TMP/scrolled.txt" >/dev/null 2>&1
+scrolled_img=$(grep -c '"role": "img"' "$TMP/scrolled.txt" || true)
+echo "gate: scrolled_mounted_img=$scrolled_img"
+awk -v c="$scrolled_img" 'BEGIN { exit !(c > 0 && c <= 500) }' || {
+  echo "gate: scrolled mounted image count ${scrolled_img} outside 1..500 (virtualization regression)" >&2
+  exit 1
+}
 echo "gate: PASS"
