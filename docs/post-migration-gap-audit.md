@@ -81,12 +81,13 @@ headlessly), **OWNER ONLY** (real window / platform / credentials).
 - Person management: **DONE fixture** — PersonStore list/stats/rename/delete/merge/faces_for_person/faces_for_file; fixture Alice/Bob (2/1 faces) list, stats 2/3/3, rename Alicia, merge 2->1 moved=1 -> 3 faces/2 files, delete -> 0 persons/3 faces/0 assigned. Paging/thumbnail GAP.
 - AI model status/install seam: **PARTIAL** — default five models present with observed sizes; injected local-copy install tokenizer 2224041; HTTP download/cancel not wired.
 - Album index scan engine: **PARTIAL/DONE core** — `index_album_cached` inserts afolders/afiles incrementally, skips duplicates/hidden/symlinks, counts XMP sidecars + RAW/JPEG pairs, progress + cancel; extracts width/height, basic EXIF Make/Model/DateTimeOriginal -> taken_date, sidecar rating, SHA-256 content_identifier/thumb_key; generates 256px thumbnails into Lap layout `thumb_cache_path` + athumbs rows with fallback callback. Fallback wired in bridge: MP4 poster via bundled ffmpeg (first frame frame-1 scale 256), HEIC via exposed `lap_rune::t_heif::get_heif_thumbnail` (libheif), RAW via exposed `lap_rune::t_libraw::get_raw_thumbnail`. Fixture album 905 (6 media jpg/png/mp4/heic/exif): `scanned=6 added=6 folders=2 sidecars=1 raw_jpeg_pairs=0 thumbs_generated=6 thumbs_pending=0`; athumbs rows=6; thumb files 256x192 jpg/mp4, 256x154 png, 256x171 heic; EXIF taken=1714979289. Cancel-after=2 consistent. Still GAP: real RAW fixture (libraw path unexercised), full EXIF set, video source dims (poster dims measured), RAW+JPEG DB link (no column in Lap afiles; pair count only).
-- Legacy totals 89 COVERED/13 DROP/141 GAP; next priority remaining GAP groups (video prepare/cache, thumbnail maintenance/cloud, native drag/URL/clipboard, XMP full import, AI HTTP download).
+- Thumbnail maintenance/cloud checks: **PARTIAL/DONE fixtures** — `thumbnail_cache_stats`, `clean_unused_thumbnail_cache`, `regenerate_missing_thumbnails(album_filter)`, `clear_thumbnail_cache`, `folder_thumb_count`, `is_cloud_only_file`; bridge `--thumb-maint`. Album 906 fixture: deleted png thumb + orphan cache file + orphan athumbs row(999999) → clean removed 1 file/7B + 1 orphan row, kept 4; regen:906 regenerated=1 failed=0 missing file restored; clear removed 5 files/29042B → size 0/0; folder rows 3; cloud:1 Some(false). Regen currently image decode only (video/HEIC missing regeneration not retried); thumbnail cache location migration engine remains existing trait/unwired.
+- Legacy totals 93 COVERED/13 DROP/137 GAP; next priority remaining GAP groups (XMP full metadata import/writeback, AI HTTP model download/cancel, native drag/URL/clipboard, video prepare/cache, diagnostics).
 - Full legacy Tauri command inventory: **DONE table / GAP work remains** - `docs/legacy-command-inventory.md` (generated from live `generate_handler!`,
-  243 commands: 89 COVERED, 13 DROP, 141 GAP; no GAP claimed complete).
-  Top GAP groups: video prepare/cache, thumbnail pixel generation/maintenance/
-  cloud checks, native drag/URL/clipboard, full XMP metadata import, HTTP model
-  download/cancel, smart/collection query groups, library switch/UI, diagnostics.
+  243 commands: 93 COVERED, 13 DROP, 137 GAP; no GAP claimed complete).
+  Top GAP groups: full XMP metadata import/writeback, HTTP model download/cancel,
+  native drag/URL/clipboard, video prepare/cache, smart/collection query groups,
+  library switch/UI, thumbnail migration/location + video/HEIC regen, diagnostics.
 - Real AF fixture: **LOCAL GAP** — parser wired and unit tests cover mocked
   MakerNote tags; repo fixtures have no AF tags; no exiftool binary installed
   to synthesize vendor MakerNotes. Need a real camera JPEG/NEF with Nikon/

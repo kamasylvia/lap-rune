@@ -87,6 +87,7 @@ struct Cli {
     ai_install: Option<String>,
     index_album: Option<i64>,
     index_cancel_after: Option<u64>,
+    thumb_maint: Option<String>,
     import_files: Vec<PathBuf>,
     import_dest: Option<PathBuf>,
     import_move: bool,
@@ -200,6 +201,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut ai_install: Option<String> = None;
     let mut index_album: Option<i64> = None;
     let mut index_cancel_after: Option<u64> = None;
+    let mut thumb_maint: Option<String> = None;
     let mut import_files: Vec<PathBuf> = Vec::new();
     let mut import_dest: Option<PathBuf> = None;
     let mut import_move = false;
@@ -760,6 +762,12 @@ fn parse_args() -> Result<Cli, String> {
                     i += 1;
                 }
             }
+            "--thumb-maint" => {
+                if let Some(value) = args.get(i + 1) {
+                    thumb_maint = Some(value.clone());
+                    i += 1;
+                }
+            }
             "--index-album" => {
                 if let Some(value) = args.get(i + 1) {
                     index_album = value.parse().ok();
@@ -919,6 +927,7 @@ fn parse_args() -> Result<Cli, String> {
         ai_install,
         index_album,
         index_cancel_after,
+        thumb_maint,
         import_files,
         import_dest,
         import_move,
@@ -4241,6 +4250,74 @@ fn main() {
     } else {
         "AiStatus: not requested".to_string()
     };
+    let thumb_maint_line = if let Some(spec) = &cli.thumb_maint {
+        match spec.as_str() {
+            "size" => match &cli.cache_root {
+                Some(root) => {
+                    let stats = lap_core::thumbnail_cache_stats(root, &cli.library_id);
+                    format!("ThumbMaint: size files={} bytes={}", stats.files, stats.bytes)
+                }
+                None => "ThumbMaint unavailable: missing --cache-root".to_string(),
+            },
+            "clean" => match &cli.cache_root {
+                Some(root) => match lap_core::clean_unused_thumbnail_cache(
+                    &cli.db_path, root, &cli.library_id,
+                ) {
+                    Ok(o) => format!(
+                        "ThumbMaint: clean removed_files={} removed_bytes={} removed_orphan_rows={} kept_files={}",
+                        o.removed_cache_files, o.removed_cache_bytes, o.removed_orphan_rows, o.kept_files
+                    ),
+                    Err(error) => format!("ThumbMaint unavailable: {error}"),
+                },
+                None => "ThumbMaint unavailable: missing --cache-root".to_string(),
+            },
+            spec if spec == "regen" || spec.starts_with("regen:") => match &cli.cache_root {
+                Some(root) => {
+                    let album = spec.strip_prefix("regen:").and_then(|v| v.parse::<i64>().ok());
+                    match lap_core::regenerate_missing_thumbnails(
+                        &cli.db_path, root, &cli.library_id, album,
+                    ) {
+                        Ok(o) => format!(
+                            "ThumbMaint: regen album={album:?} regenerated={} failed={}",
+                            o.regenerated, o.failed
+                        ),
+                        Err(error) => format!("ThumbMaint unavailable: {error}"),
+                    }
+                }
+                None => "ThumbMaint unavailable: missing --cache-root".to_string(),
+            },
+            "clear" => match &cli.cache_root {
+                Some(root) => {
+                    let o = lap_core::clear_thumbnail_cache(root, &cli.library_id);
+                    format!("ThumbMaint: clear removed_files={} removed_bytes={}", o.files, o.bytes)
+                }
+                None => "ThumbMaint unavailable: missing --cache-root".to_string(),
+            },
+            other if other.starts_with("folder-count:") => {
+                let id = other.trim_start_matches("folder-count:").parse::<i64>();
+                match id {
+                    Ok(folder_id) => match lap_core::folder_thumb_count(&cli.db_path, folder_id) {
+                        Ok(count) => format!("ThumbMaint: folder={folder_id} thumb_rows={count}"),
+                        Err(error) => format!("ThumbMaint unavailable: {error}"),
+                    },
+                    Err(_) => "ThumbMaint unavailable: bad folder id".to_string(),
+                }
+            }
+            other if other.starts_with("cloud:") => {
+                let id = other.trim_start_matches("cloud:").parse::<i64>();
+                match id {
+                    Ok(file_id) => match lap_core::is_cloud_only_file(&cli.db_path, file_id) {
+                        Ok(value) => format!("ThumbMaint: cloud file={file_id} cloud_only={value:?}"),
+                        Err(error) => format!("ThumbMaint unavailable: {error}"),
+                    },
+                    Err(_) => "ThumbMaint unavailable: bad file id".to_string(),
+                }
+            }
+            _ => "ThumbMaint unavailable: expected size|clean|regen|clear|folder-count:<id>|cloud:<id>".to_string(),
+        }
+    } else {
+        "ThumbMaint: not requested".to_string()
+    };
     let query_stats_line = if cli.query_stats {
         match lap_core::query_count_and_sum(&cli.db_path, cli.search.as_deref()) {
             Ok(stats) => format!(
@@ -4488,7 +4565,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{person_op_line}\n{ai_status_line}\n{thumb_maint_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
@@ -4791,6 +4868,7 @@ fn main() {
         || cli.person_op.is_some()
         || cli.ai_status
         || cli.ai_install.is_some()
+        || cli.thumb_maint.is_some()
         || cli.index_album.is_some()
         || !cli.import_files.is_empty()
         || cli.import_dest.is_some()

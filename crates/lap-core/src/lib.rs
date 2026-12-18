@@ -121,6 +121,161 @@ pub trait FileQueryBackend {
     fn query_files(&self, query: &FilesQuery) -> Result<Vec<FileRecord>, String>;
 }
 
+/// Thumbnail maintenance outcomes (cache maintenance/cloud checks).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThumbCacheStats {
+    pub files: u64,
+    pub bytes: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThumbCleanupOutcome {
+    pub removed_cache_files: u64,
+    pub removed_cache_bytes: u64,
+    pub removed_orphan_rows: u64,
+    pub kept_files: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThumbRegenOutcome {
+    pub regenerated: u64,
+    pub failed: u64,
+}
+fn walk_cache_files(dir: &std::path::Path, out: &mut Vec<(PathBuf, u64)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() {
+            walk_cache_files(&path, out);
+        } else if meta.is_file() {
+            out.push((path, meta.len()));
+        }
+    }
+}
+pub fn thumbnail_cache_stats(cache_root: &std::path::Path, library_id: &str) -> ThumbCacheStats {
+    let mut files = Vec::new();
+    walk_cache_files(&cache_root.join(library_id), &mut files);
+    ThumbCacheStats { files: files.len() as u64, bytes: files.iter().map(|(_, b)| *b).sum() }
+}
+pub fn folder_thumb_count(db_path: &std::path::Path, folder_id: i64) -> Result<u64, String> {
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='athumbs')",
+        [], |r| r.get(0),
+    ).unwrap_or(false);
+    if !exists { return Ok(0); }
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM athumbs t JOIN afiles f ON f.id=t.file_id WHERE f.folder_id=?1",
+        [folder_id], |r| r.get(0),
+    ).map_err(|e| format!("folder thumb count: {e}"))?;
+    Ok(count as u64)
+}
+#[allow(clippy::type_complexity)]
+fn expected_thumb_rows(
+    conn: &rusqlite::Connection,
+    cache_root: &std::path::Path,
+    library_id: &str,
+    album_filter: Option<i64>,
+) -> Result<Vec<(i64, i64, String, String, PathBuf)>, String> {
+    let mut stmt = conn.prepare(
+        "SELECT t.file_id, fo.album_id, COALESCE(t.thumb_key,''), COALESCE(fo.path,'') || '/' || f.name \
+         FROM athumbs t JOIN afiles f ON f.id=t.file_id JOIN afolders fo ON fo.id=f.folder_id \
+         WHERE t.thumb_key IS NOT NULL AND t.thumb_key <> '' \
+           AND (?1 IS NULL OR fo.album_id = ?1)",
+    ).map_err(|e| format!("thumb rows: {e}"))?;
+    let rows = stmt.query_map([album_filter], |r| Ok((
+        r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+    ))).map_err(|e| format!("thumb rows query: {e}"))?
+      .collect::<Result<Vec<_>, _>>().map_err(|e| format!("thumb rows decode: {e}"))?;
+    let mut out = Vec::new();
+    for (file_id, album_id, key, source) in rows {
+        let path = thumb_cache_path(cache_root, library_id, album_id, &key, "jpg")?;
+        out.push((file_id, album_id, key, source, path));
+    }
+    Ok(out)
+}
+pub fn clean_unused_thumbnail_cache(
+    db_path: &std::path::Path,
+    cache_root: &std::path::Path,
+    library_id: &str,
+) -> Result<ThumbCleanupOutcome, String> {
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+    let expected = expected_thumb_rows(&conn, cache_root, library_id, None)?;
+    let expected_paths: std::collections::HashSet<PathBuf> = expected.iter().map(|row| row.4.clone()).collect();
+    let mut files = Vec::new();
+    walk_cache_files(&cache_root.join(library_id), &mut files);
+    let mut outcome = ThumbCleanupOutcome::default();
+    for (path, bytes) in files {
+        if expected_paths.contains(&path) {
+            outcome.kept_files += 1;
+        } else if std::fs::remove_file(&path).is_ok() {
+            outcome.removed_cache_files += 1;
+            outcome.removed_cache_bytes += bytes;
+        }
+    }
+    outcome.removed_orphan_rows = conn.execute(
+        "DELETE FROM athumbs WHERE file_id NOT IN (SELECT id FROM afiles)", [],
+    ).map_err(|e| format!("clean orphan athumbs: {e}"))? as u64;
+    Ok(outcome)
+}
+pub fn regenerate_missing_thumbnails(
+    db_path: &std::path::Path,
+    cache_root: &std::path::Path,
+    library_id: &str,
+    album_filter: Option<i64>,
+) -> Result<ThumbRegenOutcome, String> {
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+    let expected = expected_thumb_rows(&conn, cache_root, library_id, album_filter)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let mut outcome = ThumbRegenOutcome::default();
+    for (file_id, _album, _key, source, target) in expected {
+        if target.exists() { continue; }
+        let Ok(img) = image::open(&source) else { outcome.failed += 1; continue; };
+        let scaled = img.thumbnail(256, 256);
+        let mut bytes = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut bytes);
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 80);
+        if scaled.write_with_encoder(encoder).is_err() { outcome.failed += 1; continue; }
+        if let Some(parent) = target.parent() { let _ = std::fs::create_dir_all(parent); }
+        let tmp = target.with_extension(format!("jpg.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &target).is_err() {
+            outcome.failed += 1; continue;
+        }
+        let _ = conn.execute(
+            "UPDATE athumbs SET thumb_size=?1, updated_at=?2 WHERE file_id=?3",
+            rusqlite::params![bytes.len() as i64, now, file_id],
+        );
+        outcome.regenerated += 1;
+    }
+    Ok(outcome)
+}
+pub fn clear_thumbnail_cache(cache_root: &std::path::Path, library_id: &str) -> ThumbCacheStats {
+    let dir = cache_root.join(library_id);
+    let mut files = Vec::new();
+    walk_cache_files(&dir, &mut files);
+    let mut removed = ThumbCacheStats::default();
+    for (path, bytes) in files {
+        if std::fs::remove_file(&path).is_ok() { removed.files += 1; removed.bytes += bytes; }
+    }
+    removed
+}
+pub fn is_cloud_only_file(db_path: &std::path::Path, file_id: i64) -> Result<Option<bool>, String> {
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+    let has_col: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('afiles') WHERE name='cloud_only')",
+        [], |r| r.get(0),
+    ).unwrap_or(false);
+    if !has_col { return Ok(None); }
+    match conn.query_row("SELECT cloud_only FROM afiles WHERE id=?1", [file_id], |r| r.get::<_, i64>(0)) {
+        Ok(v) => Ok(Some(v != 0)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(format!("cloud_only query: {e}")),
+    }
+}
+
 /// Read-only SQLite backend for the POC page query. Opens the database with
 /// `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` and never writes. Schema
 /// mirrors the columns `t_sqlite::AFile::get_query_files` selects; missing

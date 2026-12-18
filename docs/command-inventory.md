@@ -26,6 +26,7 @@ unknown Lap Tauri commands are not invented here.
 | `--library-file <tsv> --library-op list|add|edit|remove|hide|reorder` | `LibraryStore::{list,add,edit,remove,set_hidden,reorder}` | fixture: add Family id=1; add Work id=2; edit Family2; hide+reorder id=2; list `[2:Work...order=0, 1:Family2...order=1]`; remove id=1 |
 | `--xmp-op import:<id>:<image>|settings:<0|1>:<0|1>|show [--xmp-settings-file]` | `import_xmp_rating`, `xmp_settings`, `save_xmp_settings` | fixture sidecar rating=4 -> import rating=Some(4), DB rating 4; settings auto_import=true auto_write=false persisted/show |
 | `--person-op list|stats|rename:<id>:<name>|delete:<id>|merge:<src>:<dst>|faces:<person>|file-faces:<file>` | `PersonStore::{list,stats,rename,delete,merge,faces_for_person,faces_for_file}` | fixture persons Alice/Bob faces 2/1: list; stats 2/3/3; rename Alicia; merge 2->1 moved=1 -> faces=3; delete -> persons 0 faces 3 assigned 0 |
+| `--thumb-maint size|clean|regen[:album]|clear|folder-count:<id>|cloud:<file>` | `thumbnail_cache_stats`, `clean_unused_thumbnail_cache`, `regenerate_missing_thumbnails`, `clear_thumbnail_cache`, `folder_thumb_count`, `is_cloud_only_file` | album 906 fixture cache: size files=5 bytes=29042; folder=352 rows=3; deleted png thumb + orphan cache file + orphan athumbs row(999999) → clean removed_files=1 bytes=7 orphan_rows=1 kept=4; regen:906 regenerated=1 failed=0 file restored; clear removed_files=5 bytes=29042 size=0/0; cloud:1 Some(false) |
 | `--ai-status [--model-dir]`, `--ai-install <name:src>` | `ai_model_status`, `ai_install_model` | default dir five models present with sizes (vision 89117001, text 64504507, tokenizer 2224041, det 2524817, emb 13616099); injected install tokenizer 2224041 to /tmp/model-install; network download/cancel GAP |
 | `--index-album <id> [--index-cancel-after N] [--cache-root DIR]` | `index_album_cached` recursive scan (afolders/afiles incremental, cancel closure, progress, metadata+hash + image/HEIC/video-poster thumbs, RAW callback) | album 905 fixture 6 media (`a.jpg,b.jpg,sub/c.png,sub/d.mp4 real MP4,exif.jpg,sub/sample.heic`): `scanned=6 added=6 folders_added=2 sidecars=1 raw_jpeg_pairs=0 thumbs_generated=6 thumbs_pending=0`; DB dims 320x240/200x120; EXIF `TestCam/ModelX/date -> taken_date=1714979289`; athumbs rows=6; thumb files `<cache>/default/905/<2>/<64hex>.jpg` 256x192 (jpg+mp4 poster), 256x154 (png), 256x171 (heic via libheif), identical a/b share hash; RAW callback uses exposed `lap_rune::t_libraw` but no real RAW fixture in repo; RAW+JPEG link column absent in Lap afiles (pair count only). |
 
@@ -34,11 +35,10 @@ unknown Lap Tauri commands are not invented here.
 Generated table of all 243 commands from `src-tauri/src/lib.rs`
 `generate_handler!`: `docs/legacy-command-inventory.md`
 (`uv run python3 scripts/legacy_command_inventory.py`). Current totals:
-COVERED=89, DROP=13, GAP=141. Top GAP groups: smart/collection query
+COVERED=93, DROP=13, GAP=137. Top GAP groups: smart/collection query
 groups/positions, library switch/UI wiring, full XMP metadata import, HTTP
-model download/cancel, person page/thumbnail, video prepare/cache, thumbnail
-pixel generation/maintenance/cloud checks, native drag/import/URL/clipboard,
-diagnostics. No GAP claimed done.
+model download/cancel, person page/thumbnail, video prepare/cache, native
+drag/import/URL/clipboard, diagnostics. No GAP claimed done.
 
 ## Headless safety (2026-12-19)
 
