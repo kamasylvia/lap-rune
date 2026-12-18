@@ -403,6 +403,21 @@ pub fn thumb_cache_path(
         .join(format!("{}.{}", thumb_key, extension)))
 }
 
+/// Web-mercator slippy-map tile coordinates for a lat/lon (R3 native map seam).
+pub fn latlon_to_tile(lat: f64, lon: f64, zoom: u32) -> (u32, u32) {
+    let n = 2f64.powi(zoom.min(30) as i32);
+    let lat = lat.clamp(-85.05112878, 85.05112878);
+    let lon = lon.clamp(-180.0, 180.0);
+    let x = ((lon + 180.0) / 360.0 * n).floor().clamp(0.0, n - 1.0);
+    let lat_rad = lat.to_radians();
+    let y = ((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI)
+        / 2.0
+        * n)
+        .floor()
+        .clamp(0.0, n - 1.0);
+    (x as u32, y as u32)
+}
+
 /// Media inspection result for R3 viewer/video proofs (format sniff only).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -927,6 +942,10 @@ mod tests {
             "/cache/default/3/ a/ abcdef.jpg"
         );
         assert!(thumb_cache_path(std::path::Path::new("/cache"), "default", 3, "x", "jpg").is_err());
+        assert_eq!(latlon_to_tile(0.0, 0.0, 1), (1, 1));
+        assert_eq!(latlon_to_tile(85.05112878, -180.0, 10), (0, 0));
+        assert_eq!(latlon_to_tile(-85.05112878, 179.999, 10), (1023, 1023));
+        assert_eq!(latlon_to_tile(48.8566, 2.3522, 10).0, 518);
         let status = SqliteAdvancedStatus::new(&db_path).advanced_status().unwrap();
         assert_eq!(status.face_file_count, 0);
         assert_eq!(status.person_count, 0);
