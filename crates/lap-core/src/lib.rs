@@ -2065,6 +2065,217 @@ where
     })
 }
 
+pub struct FolderOps;
+
+impl FolderOps {
+    fn now_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    fn validate_name(name: &str) -> Result<&str, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') || trimmed.contains('\\') {
+            return Err(format!("invalid folder name: {name}"));
+        }
+        Ok(trimmed)
+    }
+
+    pub fn create(
+        db_path: &std::path::Path,
+        album_id: i64,
+        parent_path: &str,
+        name: &str,
+    ) -> Result<i64, String> {
+        let name = Self::validate_name(name)?;
+        let path = PathBuf::from(parent_path).join(name);
+        std::fs::create_dir(&path)
+            .map_err(|e| format!("create folder {}: {}", path.display(), e))?;
+        let now = Self::now_secs();
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+        let album_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM albums WHERE id = ?1)",
+                [album_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check album: {e}"))?;
+        if !album_exists {
+            let _ = std::fs::remove_dir(&path);
+            return Err(format!("album not found: {album_id}"));
+        }
+        conn.execute(
+            "INSERT INTO afolders(album_id, name, path, created_at, modified_at, is_favorite, is_excluded_from_search, has_subfolders) \
+             VALUES(?1, ?2, ?3, ?4, ?4, 0, 0, 0)",
+            rusqlite::params![album_id, name, path.to_string_lossy(), now],
+        )
+        .map_err(|e| format!("insert afolder: {e}"))?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    fn update_subtree_paths(
+        tx: &rusqlite::Transaction<'_>,
+        old_prefix: &str,
+        new_prefix: &str,
+    ) -> Result<(), String> {
+        tx.execute(
+            "UPDATE afolders SET path = ?1 || substr(path, length(?2) + 1) \
+             WHERE path = ?2 OR path LIKE ?2 || '/%'",
+            rusqlite::params![new_prefix, old_prefix],
+        )
+        .map_err(|e| format!("update subtree paths: {e}"))?;
+        Ok(())
+    }
+
+    pub fn rename(db_path: &std::path::Path, folder_id: i64, new_name: &str) -> Result<String, String> {
+        let new_name = Self::validate_name(new_name)?;
+        let old_path: String = {
+            let conn = rusqlite::Connection::open(db_path)
+                .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+            conn.query_row("SELECT path FROM afolders WHERE id = ?1", [folder_id], |r| r.get(0))
+                .map_err(|e| format!("folder not found {folder_id}: {e}"))?
+        };
+        let old_path_buf = PathBuf::from(&old_path);
+        let parent = old_path_buf.parent().ok_or_else(|| "folder has no parent".to_string())?;
+        let new_path = parent.join(new_name);
+        if new_path.exists() {
+            return Err(format!("destination exists: {}", new_path.display()));
+        }
+        std::fs::rename(&old_path_buf, &new_path)
+            .map_err(|e| format!("rename folder: {e}"))?;
+        let mut conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+        let tx = conn.transaction().map_err(|e| format!("begin folder tx: {e}"))?;
+        let new_path_s = new_path.to_string_lossy().into_owned();
+        if let Err(error) = Self::update_subtree_paths(&tx, &old_path, &new_path_s) {
+            drop(tx);
+            let _ = std::fs::rename(&new_path, &old_path_buf);
+            return Err(error);
+        }
+        tx.execute(
+            "UPDATE afolders SET name = ?1, modified_at = ?2 WHERE id = ?3",
+            rusqlite::params![new_name, Self::now_secs(), folder_id],
+        )
+        .map_err(|e| format!("update folder name: {e}"))?;
+        tx.commit().map_err(|e| format!("commit folder tx: {e}"))?;
+        Ok(new_path_s)
+    }
+
+    pub fn move_to(
+        db_path: &std::path::Path,
+        folder_id: i64,
+        new_album_id: i64,
+        new_parent_path: &str,
+    ) -> Result<String, String> {
+        let (old_path, album_name): (String, String) = {
+            let conn = rusqlite::Connection::open(db_path)
+                .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+            conn.query_row(
+                "SELECT f.path, f.name FROM afolders f WHERE f.id = ?1",
+                [folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| format!("folder not found {folder_id}: {e}"))?
+        };
+        let old_path_buf = PathBuf::from(&old_path);
+        let new_path = PathBuf::from(new_parent_path).join(&album_name);
+        if new_path.starts_with(&old_path_buf) {
+            return Err("cannot move folder into itself".to_string());
+        }
+        if new_path.exists() {
+            return Err(format!("destination exists: {}", new_path.display()));
+        }
+        std::fs::rename(&old_path_buf, &new_path)
+            .map_err(|e| format!("move folder: {e}"))?;
+        let mut conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+        let tx = conn.transaction().map_err(|e| format!("begin folder tx: {e}"))?;
+        let new_path_s = new_path.to_string_lossy().into_owned();
+        if let Err(error) = Self::update_subtree_paths(&tx, &old_path, &new_path_s) {
+            drop(tx);
+            let _ = std::fs::rename(&new_path, &old_path_buf);
+            return Err(error);
+        }
+        tx.execute(
+            "UPDATE afolders SET album_id = ?1, modified_at = ?2 WHERE id = ?3",
+            rusqlite::params![new_album_id, Self::now_secs(), folder_id],
+        )
+        .map_err(|e| format!("update folder album: {e}"))?;
+        tx.commit().map_err(|e| format!("commit folder tx: {e}"))?;
+        Ok(new_path_s)
+    }
+
+    /// Delete a folder. `Trash`/`Permanent` both apply recursively (matching
+    /// Lap); `Cancel` is a no-op. DB rows for descendants + files are removed
+    /// only after the directory operation succeeds.
+    pub fn delete<F>(
+        db_path: &std::path::Path,
+        folder_id: i64,
+        decision: DeleteDecision,
+        trash_dir: &std::path::Path,
+        mut trash: F,
+    ) -> Result<usize, String>
+    where
+        F: FnMut(&std::path::Path, &std::path::Path) -> Result<(), String>,
+    {
+        if decision == DeleteDecision::Cancel {
+            return Ok(0);
+        }
+        if matches!(decision, DeleteDecision::Permanent { confirmed: false }) {
+            return Err("permanent folder delete requires explicit confirmation".to_string());
+        }
+        let path: String = {
+            let conn = rusqlite::Connection::open(db_path)
+                .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+            conn.query_row("SELECT path FROM afolders WHERE id = ?1", [folder_id], |r| r.get(0))
+                .map_err(|e| format!("folder not found {folder_id}: {e}"))?
+        };
+        let path_buf = PathBuf::from(&path);
+        let non_empty = std::fs::read_dir(&path_buf)
+            .map_err(|e| format!("read folder: {e}"))?
+            .next()
+            .is_some();
+        if non_empty && matches!(decision, DeleteDecision::Trash) {
+            match trash(&path_buf, trash_dir) {
+                Ok(()) => {}
+                Err(error) => return Err(format!("trash folder failed: {error}")),
+            }
+        } else if matches!(decision, DeleteDecision::Permanent { confirmed: true }) {
+            std::fs::remove_dir_all(&path_buf)
+                .map_err(|e| format!("delete folder {}: {}", path_buf.display(), e))?;
+        } else {
+            std::fs::remove_dir(&path_buf)
+                .map_err(|e| format!("delete folder {}: {}", path_buf.display(), e))?;
+        }
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+        let mut ids = vec![folder_id];
+        {
+            let mut stmt = conn
+                .prepare("SELECT id FROM afolders WHERE path LIKE ?1 || '/%'")
+                .map_err(|e| format!("prepare descendants: {e}"))?;
+            let rows = stmt
+                .query_map([&path], |r| r.get::<_, i64>(0))
+                .map_err(|e| format!("query descendants: {e}"))?;
+            for id in rows {
+                ids.push(id.map_err(|e| format!("row: {e}"))?);
+            }
+        }
+        let mut deleted = 0usize;
+        for id in ids {
+            deleted += conn
+                .execute("DELETE FROM afiles WHERE folder_id = ?1", [id])
+                .map_err(|e| format!("delete files for folder {id}: {e}"))?;
+            conn.execute("DELETE FROM afolders WHERE id = ?1", [id])
+                .map_err(|e| format!("delete folder {id}: {e}"))?;
+        }
+        Ok(deleted)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetadataPatch {
     pub rating: Option<i64>,
@@ -3008,6 +3219,86 @@ mod tests {
             }
         )
         .is_err());
+        let folder_db = dir.join("folders.db");
+        {
+            let conn = rusqlite::Connection::open(&folder_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE albums(id INTEGER PRIMARY KEY, name TEXT, path TEXT); \
+                 CREATE TABLE afolders(id INTEGER PRIMARY KEY AUTOINCREMENT, album_id INTEGER NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL, created_at INTEGER, modified_at INTEGER, is_favorite INTEGER, is_excluded_from_search INTEGER DEFAULT 0, has_subfolders INTEGER); \
+                 CREATE TABLE afiles(id INTEGER PRIMARY KEY, folder_id INTEGER, name TEXT); \
+                 INSERT INTO albums VALUES(1,'A','/tmp/a'),(2,'B','/tmp/b');",
+            )
+            .unwrap();
+        }
+        let fld_root = dir.join("folders-fs");
+        std::fs::create_dir_all(&fld_root).unwrap();
+        let fid = FolderOps::create(&folder_db, 1, &fld_root.to_string_lossy(), "Kids").unwrap();
+        let fpath = fld_root.join("Kids");
+        assert!(fpath.is_dir());
+        let sub_id = {
+            let conn = rusqlite::Connection::open(&folder_db).unwrap();
+            conn.execute(
+                "INSERT INTO afolders(album_id, name, path, created_at, modified_at, is_favorite, is_excluded_from_search, has_subfolders) VALUES(1,'Sub',?,0,0,0,0,0)",
+                [fpath.join("Sub").to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        std::fs::create_dir_all(fpath.join("Sub")).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&folder_db).unwrap();
+            conn.execute("INSERT INTO afiles(id, folder_id, name) VALUES(10, ?1, 'a.jpg')", [sub_id])
+                .unwrap();
+        }
+        let renamed = FolderOps::rename(&folder_db, fid, "Family").unwrap();
+        assert!(renamed.ends_with("Family"));
+        let conn_f = rusqlite::Connection::open(&folder_db).unwrap();
+        let sub_path: String = conn_f
+            .query_row("SELECT path FROM afolders WHERE id=?1", [sub_id], |r| r.get(0))
+            .unwrap();
+        assert!(sub_path.ends_with("Family/Sub"));
+        drop(conn_f);
+        let moved_parent = fld_root.join("moved");
+        std::fs::create_dir_all(&moved_parent).unwrap();
+        let moved = FolderOps::move_to(&folder_db, fid, 2, &moved_parent.to_string_lossy()).unwrap();
+        assert!(moved.ends_with("moved/Family"));
+        assert!(moved_parent.join("Family/Sub").is_dir());
+        let trash_dir = dir.join("folder-trash");
+        let err = FolderOps::delete(
+            &folder_db,
+            fid,
+            DeleteDecision::Permanent { confirmed: false },
+            &trash_dir,
+            |_, _| Ok(()),
+        );
+        assert!(err.is_err());
+        let deleted_files = FolderOps::delete(
+            &folder_db,
+            fid,
+            DeleteDecision::Trash,
+            &trash_dir,
+            |path, trash_dir| {
+                std::fs::create_dir_all(trash_dir).map_err(|e| e.to_string())?;
+                std::fs::rename(path, trash_dir.join("moved-family")).map_err(|e| e.to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(deleted_files, 1);
+        assert!(!moved_parent.join("Family").exists());
+        assert!(trash_dir.join("moved-family/Sub").is_dir());
+        let conn_f = rusqlite::Connection::open(&folder_db).unwrap();
+        assert_eq!(
+            conn_f
+                .query_row("SELECT count(*) FROM afolders", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn_f
+                .query_row("SELECT count(*) FROM afiles", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

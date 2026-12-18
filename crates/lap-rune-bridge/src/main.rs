@@ -80,6 +80,12 @@ struct Cli {
     meta_rating: Option<i64>,
     meta_title: Option<String>,
     meta_description: Option<String>,
+    folder_create: Option<String>,
+    folder_rename: Option<String>,
+    folder_move: Option<String>,
+    folder_delete: Option<i64>,
+    folder_trash_dir: Option<PathBuf>,
+    folder_permanent: bool,
     bench_scroll: bool,
     probe: bool,
     demo_migration_count: bool,
@@ -131,6 +137,12 @@ fn parse_args() -> Result<Cli, String> {
     let mut meta_rating: Option<i64> = None;
     let mut meta_title: Option<String> = None;
     let mut meta_description: Option<String> = None;
+    let mut folder_create: Option<String> = None;
+    let mut folder_rename: Option<String> = None;
+    let mut folder_move: Option<String> = None;
+    let mut folder_delete: Option<i64> = None;
+    let mut folder_trash_dir: Option<PathBuf> = None;
+    let mut folder_permanent = false;
     let mut passthrough: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -199,6 +211,39 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--import-move" => {
                 import_move = true;
+            }
+            "--folder-create" => {
+                if let Some(value) = args.get(i + 1) {
+                    folder_create = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--folder-rename" => {
+                if let Some(value) = args.get(i + 1) {
+                    folder_rename = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--folder-move" => {
+                if let Some(value) = args.get(i + 1) {
+                    folder_move = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--folder-delete" => {
+                if let Some(value) = args.get(i + 1) {
+                    folder_delete = value.parse().ok();
+                    i += 1;
+                }
+            }
+            "--folder-trash-dir" => {
+                if let Some(value) = args.get(i + 1) {
+                    folder_trash_dir = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--folder-permanent" => {
+                folder_permanent = true;
             }
             "--meta-file" => {
                 if let Some(value) = args.get(i + 1) {
@@ -457,6 +502,12 @@ fn parse_args() -> Result<Cli, String> {
         meta_rating,
         meta_title,
         meta_description,
+        folder_create,
+        folder_rename,
+        folder_move,
+        folder_delete,
+        folder_trash_dir,
+        folder_permanent,
         bench_scroll,
         probe,
         demo_migration_count,
@@ -1419,6 +1470,76 @@ fn main() {
             Err(error) => format!("Xmp unavailable: {error}"),
         },
     };
+    let folder_op_line = if let Some(spec) = &cli.folder_create {
+        let mut parts = spec.splitn(3, ':');
+        let album_id = parts.next().and_then(|v| v.parse::<i64>().ok());
+        let name = parts.next();
+        let path = parts.next();
+        match (album_id, name, path) {
+            (Some(album_id), Some(name), Some(path)) => {
+                match lap_core::FolderOps::create(&cli.db_path, album_id, path, name) {
+                    Ok(id) => format!("FolderOp: create id={id} path={}", PathBuf::from(path).join(name).display()),
+                    Err(error) => format!("FolderOp unavailable: {error}"),
+                }
+            }
+            _ => "FolderOp unavailable: expected <album_id>:<name>:<parent_path>".to_string(),
+        }
+    } else if let Some(spec) = &cli.folder_rename {
+        match spec.split_once(':') {
+            Some((id, name)) => match id.trim().parse::<i64>() {
+                Ok(id) => match lap_core::FolderOps::rename(&cli.db_path, id, name) {
+                    Ok(path) => format!("FolderOp: rename id={id} path={path}"),
+                    Err(error) => format!("FolderOp unavailable: {error}"),
+                },
+                Err(_) => "FolderOp unavailable: bad folder id".to_string(),
+            },
+            None => "FolderOp unavailable: expected <folder_id>:<new_name>".to_string(),
+        }
+    } else if let Some(spec) = &cli.folder_move {
+        let mut parts = spec.splitn(3, ':');
+        let id = parts.next().and_then(|v| v.parse::<i64>().ok());
+        let album = parts.next().and_then(|v| v.parse::<i64>().ok());
+        let parent = parts.next();
+        match (id, album, parent) {
+            (Some(id), Some(album), Some(parent)) => {
+                match lap_core::FolderOps::move_to(&cli.db_path, id, album, parent) {
+                    Ok(path) => format!("FolderOp: move id={id} album={album} path={path}"),
+                    Err(error) => format!("FolderOp unavailable: {error}"),
+                }
+            }
+            _ => "FolderOp unavailable: expected <folder_id>:<album_id>:<parent_path>".to_string(),
+        }
+    } else if let Some(folder_id) = cli.folder_delete {
+        let decision = if cli.folder_permanent {
+            lap_core::DeleteDecision::Permanent { confirmed: true }
+        } else {
+            lap_core::DeleteDecision::Trash
+        };
+        let trash_dir = cli
+            .folder_trash_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("lap-rune-folder-trash"));
+        match lap_core::FolderOps::delete(
+            &cli.db_path,
+            folder_id,
+            decision,
+            &trash_dir,
+            |path, trash_dir| {
+                std::fs::create_dir_all(trash_dir).map_err(|e| e.to_string())?;
+                let target = trash_dir.join(
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "folder".to_string()),
+                );
+                std::fs::rename(path, target).map_err(|e| e.to_string())
+            },
+        ) {
+            Ok(files) => format!("FolderOp: delete id={folder_id} files={files}"),
+            Err(error) => format!("FolderOp unavailable: {error}"),
+        }
+    } else {
+        String::new()
+    };
     let metadata_line = if cli.meta_files.is_empty() {
         String::new()
     } else {
@@ -1662,7 +1783,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{metadata_line}\n{tag_op_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{metadata_line}\n{tag_op_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
