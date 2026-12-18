@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use lap_core::{
     AdvancedStatusBackend, AlbumQueryBackend, FileInfoBackend, FileQueryBackend, FilesQuery,
-    ReleaseManifestBackend, SqliteAdvancedStatus, SqliteAlbumQuery, SqliteFileInfo,
-    SqliteFileQuery, StaticReleaseManifest,
+    FormatSniffer, MediaProbeBackend, ReleaseManifestBackend, SqliteAdvancedStatus,
+    SqliteAlbumQuery, SqliteFileInfo, SqliteFileQuery, StaticReleaseManifest,
 };
 use lap_rune::service::LapService;
 use rune::{
@@ -254,6 +254,13 @@ fn main() {
             .join(", ")
     );
     let sidebar_lines: Rc<str> = Rc::from(album_lines.clone());
+    let media_line = match FormatSniffer.probe_media(&cli.thumb_path) {
+        Ok(probe) => format!(
+            "Media: {} {} {}B {}",
+            probe.kind, probe.path, probe.byte_len, probe.detail
+        ),
+        Err(error) => format!("Media unavailable: {error}"),
+    };
     let mut lines = format!(
         "Lap Rune bridge POC — {} ({} record(s), offset {}, limit {})",
         cli.db_path.display(),
@@ -262,7 +269,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}"
     ));
     for record in &records {
         lines.push_str(&format!(

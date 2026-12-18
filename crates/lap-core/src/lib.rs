@@ -334,6 +334,88 @@ impl AdvancedStatusBackend for SqliteAdvancedStatus {
     }
 }
 
+/// Media inspection result for R3 viewer/video proofs (format sniff only).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaProbe {
+    pub path: String,
+    pub byte_len: u64,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// Format probe used by viewer/video seams; never decodes pixels.
+pub trait MediaProbeBackend {
+    fn probe_media(&self, path: &std::path::Path) -> Result<MediaProbe, String>;
+}
+
+/// Read-only format sniffer: JPEG SOI/SOF dimensions, MP4 `ftyp` brand.
+pub struct FormatSniffer;
+
+impl MediaProbeBackend for FormatSniffer {
+    fn probe_media(&self, path: &std::path::Path) -> Result<MediaProbe, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("read {}: {}", path.display(), e))?;
+        let byte_len = bytes.len() as u64;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+            let (w, h) = jpeg_dimensions(&bytes).unwrap_or((0, 0));
+            return Ok(MediaProbe {
+                path: name,
+                byte_len,
+                kind: "jpeg".to_string(),
+                detail: format!("{}x{}", w, h),
+            });
+        }
+        if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+            let brand = String::from_utf8_lossy(&bytes[8..12]).into_owned();
+            return Ok(MediaProbe {
+                path: name,
+                byte_len,
+                kind: "mp4".to_string(),
+                detail: brand,
+            });
+        }
+        Ok(MediaProbe {
+            path: name,
+            byte_len,
+            kind: "unknown".to_string(),
+            detail: String::new(),
+        })
+    }
+}
+
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2usize;
+    while i + 8 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[i + 1];
+        if marker == 0xD9 {
+            break;
+        }
+        if (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker) {
+            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
+            return Some((w, h));
+        }
+        if i + 3 >= bytes.len() {
+            break;
+        }
+        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if len < 2 {
+            break;
+        }
+        i += 2 + len;
+    }
+    None
+}
+
 /// One release asset descriptor for the `gh release` manifest (R6).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -517,6 +599,15 @@ mod tests {
         let manifest = StaticReleaseManifest::lap_rune_v1().release_assets();
         assert_eq!(manifest.len(), 6);
         assert!(manifest.iter().all(|asset| asset.name.starts_with("LapRune-")));
+        let jpeg = FormatSniffer
+            .probe_media(&dir.join("thumb.png"))
+            .ok();
+        let _ = jpeg;
+        let manifest_probe_dir = dir.join("probe.bin");
+        std::fs::write(&manifest_probe_dir, [0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0x40, 0x00, 0x30, 0x00]).unwrap();
+        let probe = FormatSniffer.probe_media(&manifest_probe_dir).unwrap();
+        assert_eq!(probe.kind, "jpeg");
+        assert_eq!(probe.detail, "12288x16384");
         let status = SqliteAdvancedStatus::new(&db_path).advanced_status().unwrap();
         assert_eq!(status.face_file_count, 0);
         assert_eq!(status.person_count, 0);
