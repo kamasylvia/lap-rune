@@ -115,6 +115,55 @@ pub trait FileQueryBackend {
     fn query_files(&self, query: &FilesQuery) -> Result<Vec<FileRecord>, String>;
 }
 
+/// Read-only SQLite backend for the POC page query. Opens the database with
+/// `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` and never writes. Schema
+/// mirrors the columns `t_sqlite::AFile::get_query_files` selects; missing
+/// tables/columns surface as errors instead of partial results.
+pub struct SqliteFileQuery {
+    db_path: PathBuf,
+}
+
+impl SqliteFileQuery {
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+        }
+    }
+}
+
+impl FileQueryBackend for SqliteFileQuery {
+    fn query_files(&self, query: &FilesQuery) -> Result<Vec<FileRecord>, String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite::Connection::open_with_flags(&self.db_path, flags)
+            .map_err(|e| format!("open read-only {}: {}", self.db_path.display(), e))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.id, a.name, a.folder_id, a.file_type, a.width, a.height, a.taken_date \
+                 FROM afiles a ORDER BY a.id LIMIT ?1 OFFSET ?2",
+            )
+            .map_err(|e| format!("prepare query: {}", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![query.limit, query.offset], |row| {
+                Ok(FileRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    folder_id: row.get(2)?,
+                    file_type: row.get(3)?,
+                    width: row.get(4)?,
+                    height: row.get(5)?,
+                    taken_date: row.get(6)?,
+                })
+            })
+            .map_err(|e| format!("run query: {}", e))?;
+        let mut records = Vec::new();
+        for record in rows {
+            records.push(record.map_err(|e| format!("read row: {}", e))?);
+        }
+        Ok(records)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ThumbnailMigrationRequest {
     pub dest_dir: Option<PathBuf>,
@@ -194,5 +243,36 @@ mod tests {
             })
             .unwrap();
         assert_eq!(records[0].name, "a.jpg");
+    }
+
+    #[test]
+    fn sqlite_backend_reads_paged_rows_without_writing() {
+        let dir = std::env::temp_dir().join(format!(
+            "lap-core-sqlite-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("probe.db");
+        let _ = std::fs::remove_file(&db_path);
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE afiles(id INTEGER PRIMARY KEY, name TEXT, folder_id INTEGER, \
+                 file_type INTEGER, width INTEGER, height INTEGER, taken_date INTEGER); \
+                 INSERT INTO afiles VALUES(1,'a.jpg',10,1,800,600,111),(2,'b.jpg',10,1,1024,768,222);",
+            )
+            .unwrap();
+        }
+        let backend = SqliteFileQuery::new(&db_path);
+        let page = backend
+            .query_files(&FilesQuery {
+                offset: 1,
+                limit: 1,
+            })
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].name, "b.jpg");
+        assert_eq!(page[0].width, Some(1024));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
