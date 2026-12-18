@@ -31,6 +31,8 @@ jobs:
       - name: Install libheif build deps
         run: brew install nasm pkg-config
       - uses: dtolnay/rust-toolchain@stable
+      - name: Download FFmpeg Sidecars
+        run: bash scripts/download_ffmpeg_sidecar.sh macos aarch64
       - name: Download AI models (build script inputs)
         run: bash scripts/download_models.sh
       - name: Build Rune bridge
