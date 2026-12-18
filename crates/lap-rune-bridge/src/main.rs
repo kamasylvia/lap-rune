@@ -76,6 +76,11 @@ struct Cli {
     query_stats: bool,
     query_group: Option<String>,
     query_ids: bool,
+    album_op: Option<String>,
+    library_file: Option<PathBuf>,
+    library_op: Option<String>,
+    xmp_op: Option<String>,
+    xmp_settings_file: Option<PathBuf>,
     import_files: Vec<PathBuf>,
     import_dest: Option<PathBuf>,
     import_move: bool,
@@ -178,6 +183,11 @@ fn parse_args() -> Result<Cli, String> {
     let mut query_stats = false;
     let mut query_group: Option<String> = None;
     let mut query_ids = false;
+    let mut album_op: Option<String> = None;
+    let mut library_file: Option<PathBuf> = None;
+    let mut library_op: Option<String> = None;
+    let mut xmp_op: Option<String> = None;
+    let mut xmp_settings_file: Option<PathBuf> = None;
     let mut import_files: Vec<PathBuf> = Vec::new();
     let mut import_dest: Option<PathBuf> = None;
     let mut import_move = false;
@@ -689,6 +699,36 @@ fn parse_args() -> Result<Cli, String> {
                 }
             }
             "--query-ids" => query_ids = true,
+            "--album-op" => {
+                if let Some(value) = args.get(i + 1) {
+                    album_op = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--library-file" => {
+                if let Some(value) = args.get(i + 1) {
+                    library_file = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
+            "--library-op" => {
+                if let Some(value) = args.get(i + 1) {
+                    library_op = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--xmp-op" => {
+                if let Some(value) = args.get(i + 1) {
+                    xmp_op = Some(value.clone());
+                    i += 1;
+                }
+            }
+            "--xmp-settings-file" => {
+                if let Some(value) = args.get(i + 1) {
+                    xmp_settings_file = Some(PathBuf::from(value));
+                    i += 1;
+                }
+            }
             "--xmp-rating" => {
                 if let Some(value) = args.get(i + 1) {
                     xmp_rating = value.parse().ok();
@@ -825,6 +865,11 @@ fn parse_args() -> Result<Cli, String> {
         query_stats,
         query_group,
         query_ids,
+        album_op,
+        library_file,
+        library_op,
+        xmp_op,
+        xmp_settings_file,
         import_files,
         import_dest,
         import_move,
@@ -3784,6 +3829,165 @@ fn main() {
     } else {
         String::new()
     };
+    let album_op_line = if let Some(spec) = &cli.album_op {
+        match spec.splitn(3, ':').collect::<Vec<_>>().as_slice() {
+            ["access", id] => match id.parse::<i64>() {
+                Ok(album_id) => match lap_core::album_accessibility(&cli.db_path, album_id) {
+                    Ok(Some((path, exists))) => {
+                        format!("AlbumOp: access id={album_id} path={path} exists={exists}")
+                    }
+                    Ok(None) => format!("AlbumOp: access id={album_id} missing"),
+                    Err(error) => format!("AlbumOp unavailable: {error}"),
+                },
+                Err(_) => "AlbumOp unavailable: bad album id".to_string(),
+            },
+            ["preview", id, new_root] => match id.parse::<i64>() {
+                Ok(album_id) => match lap_core::preview_album_relink(
+                    &cli.db_path,
+                    album_id,
+                    Path::new(new_root),
+                ) {
+                    Ok(p) => format!(
+                        "AlbumOp: preview id={} old={} new={} folders={} root_exists={}",
+                        p.album_id, p.old_path, p.new_path, p.folder_count, p.root_exists
+                    ),
+                    Err(error) => format!("AlbumOp unavailable: {error}"),
+                },
+                Err(_) => "AlbumOp unavailable: bad album id".to_string(),
+            },
+            ["relink", id, new_root] => match id.parse::<i64>() {
+                Ok(album_id) => match lap_core::relink_album(
+                    &cli.db_path,
+                    album_id,
+                    Path::new(new_root),
+                ) {
+                    Ok(updated) => format!("AlbumOp: relink id={album_id} updated_folders={updated}"),
+                    Err(error) => format!("AlbumOp unavailable: {error}"),
+                },
+                Err(_) => "AlbumOp unavailable: bad album id".to_string(),
+            },
+            _ => "AlbumOp unavailable: expected access:<id>|preview:<id>:<root>|relink:<id>:<root>".to_string(),
+        }
+    } else {
+        "AlbumOp: not requested".to_string()
+    };
+    let library_op_line = match (&cli.library_file, &cli.library_op) {
+        (Some(file), Some(spec)) => {
+            let parts = spec.splitn(4, ':').collect::<Vec<_>>();
+            let result = match parts.as_slice() {
+                ["list"] => lap_core::LibraryStore::list(file).map(|entries| {
+                    format!(
+                        "LibraryOp: list=[{}]",
+                        entries
+                            .iter()
+                            .map(|e| format!(
+                                "{}:{}:{}:hidden={}:order={}",
+                                e.id, e.name, e.path, e.hidden, e.order
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }),
+                ["add", name, path] => lap_core::LibraryStore::add(file, name, path)
+                    .map(|id| format!("LibraryOp: add id={id} name={name} path={path}")),
+                ["edit", id, name, path] => id
+                    .parse::<i64>()
+                    .map_err(|_| "bad library id".to_string())
+                    .and_then(|id| {
+                        lap_core::LibraryStore::edit(file, id, name, path)
+                            .map(|changed| format!("LibraryOp: edit id={id} changed={changed}"))
+                    }),
+                ["remove", id] => id
+                    .parse::<i64>()
+                    .map_err(|_| "bad library id".to_string())
+                    .and_then(|id| {
+                        lap_core::LibraryStore::remove(file, id)
+                            .map(|changed| format!("LibraryOp: remove id={id} changed={changed}"))
+                    }),
+                ["hide", id, flag] => id
+                    .parse::<i64>()
+                    .map_err(|_| "bad library id".to_string())
+                    .and_then(|id| {
+                        lap_core::LibraryStore::set_hidden(file, id, *flag == "1" || *flag == "on")
+                            .map(|changed| format!("LibraryOp: hide id={id} hidden={flag} changed={changed}"))
+                    }),
+                ["reorder", id, order] => id
+                    .parse::<i64>()
+                    .map_err(|_| "bad library id".to_string())
+                    .and_then(|id| {
+                        order
+                            .parse::<i64>()
+                            .map_err(|_| "bad library order".to_string())
+                            .and_then(|order| {
+                                lap_core::LibraryStore::reorder(file, id, order).map(|changed| {
+                                    format!("LibraryOp: reorder id={id} order={order} changed={changed}")
+                                })
+                            })
+                    }),
+                _ => Err("expected list|add:<name>:<path>|edit:<id>:<name>:<path>|remove:<id>|hide:<id>:<0|1>|reorder:<id>:<order>".to_string()),
+            };
+            match result {
+                Ok(line) => line,
+                Err(error) => format!("LibraryOp unavailable: {error}"),
+            }
+        }
+        _ => "LibraryOp: not requested".to_string(),
+    };
+    let xmp_op_line = if let Some(spec) = &cli.xmp_op {
+        match spec.splitn(3, ':').collect::<Vec<_>>().as_slice() {
+            ["import", id, image] => id
+                .parse::<i64>()
+                .map_err(|_| "bad file id".to_string())
+                .and_then(|file_id| {
+                    lap_core::import_xmp_rating(&cli.db_path, file_id, Path::new(image)).map(|rating| {
+                        format!("XmpOp: import file={file_id} rating={rating:?} image={image}")
+                    })
+                })
+                .unwrap_or_else(|error| format!("XmpOp unavailable: {error}")),
+            ["settings", auto_import, auto_write] => {
+                let path = cli
+                    .xmp_settings_file
+                    .clone()
+                    .or_else(|| std::env::var_os("LAP_RUNE_XMP_SETTINGS_FILE").map(PathBuf::from));
+                match path {
+                    Some(path) => match lap_core::save_xmp_settings(
+                        &path,
+                        *auto_import == "1" || *auto_import == "on",
+                        *auto_write == "1" || *auto_write == "on",
+                    ) {
+                        Ok(()) => {
+                            let (import, write) = lap_core::xmp_settings(&path);
+                            format!(
+                                "XmpOp: settings auto_import={import} auto_write={write} path={}",
+                                path.display()
+                            )
+                        }
+                        Err(error) => format!("XmpOp unavailable: {error}"),
+                    },
+                    None => "XmpOp unavailable: missing --xmp-settings-file".to_string(),
+                }
+            }
+            ["show"] => {
+                let path = cli
+                    .xmp_settings_file
+                    .clone()
+                    .or_else(|| std::env::var_os("LAP_RUNE_XMP_SETTINGS_FILE").map(PathBuf::from));
+                match path {
+                    Some(path) => {
+                        let (import, write) = lap_core::xmp_settings(&path);
+                        format!(
+                            "XmpOp: settings auto_import={import} auto_write={write} path={}",
+                            path.display()
+                        )
+                    }
+                    None => "XmpOp unavailable: missing --xmp-settings-file".to_string(),
+                }
+            }
+            _ => "XmpOp unavailable: expected import:<id>:<image>|settings:<0|1>:<0|1>|show".to_string(),
+        }
+    } else {
+        "XmpOp: not requested".to_string()
+    };
     let query_stats_line = if cli.query_stats {
         match lap_core::query_count_and_sum(&cli.db_path, cli.search.as_deref()) {
             Ok(stats) => format!(
@@ -4031,7 +4235,7 @@ fn main() {
         query.limit
     );
     lines.push_str(&format!(
-        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
+        "\n{album_lines}\n{info_line}\n{advanced_line}\n{release_line}\n{media_line}\n{hdr_line}\n{motion_line}\n{motion_info_line}\n{playback_line}\n{live_line}\n{map_line}\n{xmp_line}\n{dedup_line}\n{similar_line}\n{metadata_line}\n{tag_op_line}\n{tag_admin_line}\n{album_op_line}\n{library_op_line}\n{xmp_op_line}\n{query_stats_line}\n{import_line}\n{delete_line}\n{db_rename_line}\n{rename_line}\n{rename_apply_line}\n{edit_line}\n{folder_op_line}\n{folder_line}\n{collection_line}\n{tag_line}\n{people_line}\n{calendar_line}"
     ));
     for record in records.iter().take(12) {
         lines.push_str(&format!(
@@ -4328,6 +4532,9 @@ fn main() {
         || cli.query_stats
         || cli.query_group.is_some()
         || cli.query_ids
+        || cli.album_op.is_some()
+        || cli.library_op.is_some()
+        || cli.xmp_op.is_some()
         || !cli.import_files.is_empty()
         || cli.import_dest.is_some()
         || cli.db_rename.is_some()

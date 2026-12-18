@@ -22,18 +22,20 @@ unknown Lap Tauri commands are not invented here.
 | UI keys: `nav-*`, `search-field`, `filter-control`, `sort-control`, `view-*`, `compare-toggle`, `slideshow-toggle`, `auto-advance-toggle`, `external-open`, `viewer-*`, `video-mute/volume/fullscreen`, `open-import/metadata/delete/rename/tag/move/settings`, `info-*`, `dialog-*`, `settings-xmp/updater/thumb-size` | `apply_filters`, `sqlite_sidebar_filters`, `save_ui_state`, `spawn_external_open`, dialogs wired to lap-core | tree/script proofs in #4/#5/#6/#7 |
 | `--tag-list`, `--tag-for-file`, `--tag-create`, `--tag-rename`, `--tag-delete`, `--tag-apply`, `--tag-subtree`, `--tag-move`, `--tag-delete-batch`, `--tag-name` | `TagStore::{list,for_file,name,create,rename,delete,apply_to_files,subtree,move_to,delete_many}` | create family/kids; apply; rename; subtree family rows [12,14,15]; move kids->root->family changed=true; delete_batch removed=1 |
 | `--query-stats`, `--query-group <file_type|rating|folder_id>`, `--query-ids` | `query_count_and_sum`, `query_group_counts`, SqliteFileQuery | official `QueryStats: count=15678 size_bytes=1020784785643`; fixture 10000/0; `QueryGroup file_type=[1:10000]`, official rating `[0:13892,1:328,2:719,3:616,4:94,5:29]`; `QueryIds count=1 first=[1]` |
+| `--album-op access:<id>|preview:<id>:<root>|relink:<id>:<root>` | `album_accessibility`, `preview_album_relink`, `relink_album` | official copy: access album 1 exists=true; preview folders=351 root_exists=false; relink updated_folders=351, album+all 351 afolder paths now /tmp/relink-root prefix |
+| `--library-file <tsv> --library-op list|add|edit|remove|hide|reorder` | `LibraryStore::{list,add,edit,remove,set_hidden,reorder}` | fixture: add Family id=1; add Work id=2; edit Family2; hide+reorder id=2; list `[2:Work...order=0, 1:Family2...order=1]`; remove id=1 |
+| `--xmp-op import:<id>:<image>|settings:<0|1>:<0|1>|show [--xmp-settings-file]` | `import_xmp_rating`, `xmp_settings`, `save_xmp_settings` | fixture sidecar rating=4 -> import rating=Some(4), DB rating 4; settings auto_import=true auto_write=false persisted/show |
 
 ## Full legacy command inventory
 
 Generated table of all 243 commands from `src-tauri/src/lib.rs`
 `generate_handler!`: `docs/legacy-command-inventory.md`
 (`uv run python3 scripts/legacy_command_inventory.py`). Current totals:
-COVERED=69, DROP=13, GAP=161. Top GAP groups: advanced query/grouped stats
-(smart/collection/group positions), library management/metadata import UI,
-album indexing/relink, collection/tag selection counts, XMP import/settings, AI
-model download/status, person management, video prepare/cache, thumb
-maintenance/cloud checks, native drag/import/URL/clipboard, diagnostics.
-No GAP claimed done.
+COVERED=79, DROP=13, GAP=151. Top GAP groups: smart/collection query
+groups/positions, index_album/cancel_indexing scan engine, library switch/UI
+wiring, full XMP metadata import, AI model download/status, person management,
+video prepare/cache, thumb maintenance/cloud checks, native
+drag/import/URL/clipboard, diagnostics. No GAP claimed done.
 
 ## Headless safety (2026-12-19)
 

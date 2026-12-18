@@ -74,9 +74,12 @@ headlessly), **OWNER ONLY** (real window / platform / credentials).
 
 - Headless safety: **DONE** — `--probe` direct lap-core query no App; `--bench-scroll` injects Rune `--max-duration` headless host (16 frames/0.27s offscreen, gate PASS bench 14 max 17.33ms RSS 97812480); mode guard refuses windowed runs without headless tool or `--window`; gate output no windowed `first frame took` warning.
 - Tag admin slice: **DONE fixture** — `TagStore::{list,for_file,name,create,rename,delete,apply_to_files,subtree,move_to,delete_many}` + bridge flags; fixture create/apply/file/name/subtree (family rows 12,14,15)/move root↔family/delete_batch; collection/tag selection counts remain GAP.
-- Advanced query basic stats: **PARTIAL** — official `count=15678 size_bytes=1020784785643`; group buckets basic file_type/rating; query ids; smart/collection query sums/grouped positions still GAP. Legacy totals 69 COVERED/13 DROP/161 GAP.
+- Advanced query basic stats: **PARTIAL** — official `count=15678 size_bytes=1020784785643`; group buckets basic file_type/rating; query ids; smart/collection query sums/grouped positions still GAP.
+- Album relink/accessibility: **DONE fixture** — official copy album 1 access exists=true; preview folders=351; relink updates album + 351 afolder paths under new root. Album index scan/cancel_indexing engine still GAP.
+- Library management: **PARTIAL** — file-backed `LibraryStore` add/edit/remove/hide/reorder fixture; switch/open library UI + config migration GAP.
+- XMP import/settings: **PARTIAL** — sidecar rating import DB rating=4; import/auto-write settings persisted/shown; full XMP metadata import/writeback GAP. Legacy totals 79 COVERED/13 DROP/151 GAP.
 - Full legacy Tauri command inventory: **DONE table / GAP work remains** - `docs/legacy-command-inventory.md` (generated from live `generate_handler!`,
-  243 commands: 69 COVERED, 13 DROP, 161 GAP; no GAP claimed complete).
+  243 commands: 79 COVERED, 13 DROP, 151 GAP; no GAP claimed complete).
   Top GAP groups: advanced query/grouped stats, library management, album
   indexing/relink, collection/tag admin, XMP import/settings, AI model download,
   persons UI, video prepare/cache, thumb maintenance/cloud checks, native

@@ -3111,6 +3111,317 @@ impl XmpSidecar {
 /// Tag writeback persistence (R4 tags) aligned with Lap schema v24/v28:
 /// `atags(id, name, parent_id, source)` + `afile_tags(file_id, tag_id)` with
 /// Lap's indexes/unique constraints. Hierarchical names use `/` components.
+/// Album relink seam: remap an album root path and its folder subtree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumRelinkPreview {
+    pub album_id: i64,
+    pub old_path: String,
+    pub new_path: String,
+    pub folder_count: u64,
+    pub root_exists: bool,
+}
+
+pub fn album_accessibility(
+    db_path: &std::path::Path,
+    album_id: i64,
+) -> Result<Option<(String, bool)>, String> {
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    let row: Option<String> = match conn.query_row(
+        "SELECT path FROM albums WHERE id = ?1",
+        [album_id],
+        |r| r.get(0),
+    ) {
+        Ok(path) => Some(path),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(format!("album path: {e}")),
+    };
+    Ok(row.map(|path| {
+        let exists = std::path::Path::new(&path).exists();
+        (path, exists)
+    }))
+}
+
+pub fn preview_album_relink(
+    db_path: &std::path::Path,
+    album_id: i64,
+    new_root: &std::path::Path,
+) -> Result<AlbumRelinkPreview, String> {
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open {}: {}", db_path.display(), e))?;
+    let old_path: String = conn
+        .query_row("SELECT path FROM albums WHERE id = ?1", [album_id], |r| r.get(0))
+        .map_err(|e| format!("album {album_id}: {e}"))?;
+    let folder_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM afolders WHERE album_id = ?1",
+            [album_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("album folders: {e}"))?;
+    let new_path = new_root.to_string_lossy().into_owned();
+    Ok(AlbumRelinkPreview {
+        album_id,
+        old_path,
+        root_exists: new_root.exists(),
+        new_path,
+        folder_count: folder_count as u64,
+    })
+}
+
+pub fn relink_album(
+    db_path: &std::path::Path,
+    album_id: i64,
+    new_root: &std::path::Path,
+) -> Result<usize, String> {
+    let mut conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    let tx = conn.transaction().map_err(|e| format!("begin relink: {e}"))?;
+    let old_path: String = tx
+        .query_row("SELECT path FROM albums WHERE id = ?1", [album_id], |r| r.get(0))
+        .map_err(|e| format!("album {album_id}: {e}"))?;
+    let new_path = new_root.to_string_lossy().into_owned();
+    if old_path == new_path {
+        return Ok(0);
+    }
+    let mut stmt = tx
+        .prepare("SELECT id, path FROM afolders WHERE album_id = ?1")
+        .map_err(|e| format!("select folders: {e}"))?;
+    let folders: Vec<(i64, String)> = stmt
+        .query_map([album_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| format!("folders rows: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("folders decode: {e}"))?;
+    drop(stmt);
+    let mut updated = 0usize;
+    for (folder_id, path) in folders {
+        let suffix = path
+            .strip_prefix(&old_path)
+            .unwrap_or("")
+            .trim_start_matches('/');
+        let mapped = if suffix.is_empty() {
+            new_path.clone()
+        } else {
+            format!("{}/{}", new_path.trim_end_matches('/'), suffix)
+        };
+        updated += tx
+            .execute(
+                "UPDATE afolders SET path = ?1 WHERE id = ?2",
+                rusqlite::params![mapped, folder_id],
+            )
+            .map_err(|e| format!("update folder {folder_id}: {e}"))?;
+    }
+    tx.execute(
+        "UPDATE albums SET path = ?1 WHERE id = ?2",
+        rusqlite::params![new_path, album_id],
+    )
+    .map_err(|e| format!("update album: {e}"))?;
+    tx.commit().map_err(|e| format!("commit relink: {e}"))?;
+    Ok(updated)
+}
+
+/// Minimal file-backed library registry for Rune library management.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryEntry {
+    pub id: i64,
+    pub name: String,
+    pub path: String,
+    pub hidden: bool,
+    pub order: i64,
+}
+
+pub struct LibraryStore;
+
+impl LibraryStore {
+    fn load(path: &std::path::Path) -> Result<Vec<LibraryEntry>, String> {
+        let Ok(body) = std::fs::read_to_string(path) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for line in body.lines().filter(|line| !line.trim().is_empty()) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() != 5 {
+                return Err(format!("bad library line: {line}"));
+            }
+            out.push(LibraryEntry {
+                id: cols[0].parse().map_err(|_| format!("bad library id: {}", cols[0]))?,
+                name: cols[1].to_string(),
+                path: cols[2].to_string(),
+                hidden: cols[3] == "1",
+                order: cols[4].parse().map_err(|_| format!("bad library order: {}", cols[4]))?,
+            });
+        }
+        Ok(out)
+    }
+
+    fn save(path: &std::path::Path, entries: &[LibraryEntry]) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {}", parent.display(), e))?;
+        }
+        let mut body = String::new();
+        for e in entries {
+            body.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                e.id, e.name, e.path, if e.hidden { 1 } else { 0 }, e.order
+            ));
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, body).map_err(|e| format!("write libraries: {e}"))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("install libraries: {e}"))
+    }
+
+    pub fn list(path: &std::path::Path) -> Result<Vec<LibraryEntry>, String> {
+        let mut entries = Self::load(path)?;
+        entries.sort_by_key(|e| (e.order, e.id));
+        Ok(entries)
+    }
+
+    pub fn add(path: &std::path::Path, name: &str, root: &str) -> Result<i64, String> {
+        if name.trim().is_empty() || root.trim().is_empty() {
+            return Err("library name and path are required".to_string());
+        }
+        let mut entries = Self::load(path)?;
+        let id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+        let order = entries.iter().map(|e| e.order).max().unwrap_or(0) + 1;
+        entries.push(LibraryEntry {
+            id,
+            name: name.to_string(),
+            path: root.to_string(),
+            hidden: false,
+            order,
+        });
+        Self::save(path, &entries)?;
+        Ok(id)
+    }
+
+    pub fn edit(
+        path: &std::path::Path,
+        id: i64,
+        name: &str,
+        root: &str,
+    ) -> Result<bool, String> {
+        let mut entries = Self::load(path)?;
+        let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        if name.trim().is_empty() || root.trim().is_empty() {
+            return Err("library name and path are required".to_string());
+        }
+        entry.name = name.to_string();
+        entry.path = root.to_string();
+        Self::save(path, &entries)?;
+        Ok(true)
+    }
+
+    pub fn remove(path: &std::path::Path, id: i64) -> Result<bool, String> {
+        let mut entries = Self::load(path)?;
+        let before = entries.len();
+        entries.retain(|e| e.id != id);
+        let changed = entries.len() != before;
+        if changed {
+            Self::save(path, &entries)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn set_hidden(path: &std::path::Path, id: i64, hidden: bool) -> Result<bool, String> {
+        let mut entries = Self::load(path)?;
+        let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        entry.hidden = hidden;
+        Self::save(path, &entries)?;
+        Ok(true)
+    }
+
+    pub fn reorder(path: &std::path::Path, id: i64, order: i64) -> Result<bool, String> {
+        let mut entries = Self::load(path)?;
+        let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        entry.order = order;
+        Self::save(path, &entries)?;
+        Ok(true)
+    }
+}
+
+/// Import XMP rating from a sidecar and optionally update afiles.rating.
+pub fn import_xmp_rating(
+    db_path: &std::path::Path,
+    file_id: i64,
+    image: &std::path::Path,
+) -> Result<Option<u8>, String> {
+    let Some(body) = XmpSidecar::read(image)? else {
+        return Ok(None);
+    };
+    let start = body.find("xmp:Rating=\"").map(|i| i + "xmp:Rating=\"".len());
+    let Some(start) = start else {
+        return Ok(None);
+    };
+    let rest = &body[start..];
+    let end = rest.find('"').unwrap_or(rest.len());
+    let rating: u8 = rest[..end]
+        .parse()
+        .map_err(|_| "invalid xmp:Rating".to_string())?;
+    if rating > 5 {
+        return Err(format!("invalid xmp rating: {rating}"));
+    }
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    let has_rating: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('afiles') WHERE name='rating')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_rating {
+        return Err("afiles.rating column missing".to_string());
+    }
+    conn.execute(
+        "UPDATE afiles SET rating = ?1 WHERE id = ?2",
+        rusqlite::params![rating as i64, file_id],
+    )
+    .map_err(|e| format!("update rating {file_id}: {e}"))?;
+    Ok(Some(rating))
+}
+
+/// Read/write XMP import/auto-write settings in a simple two-line file.
+pub fn xmp_settings(path: &std::path::Path) -> (bool, bool) {
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return (false, false);
+    };
+    let flag = |key: &str| {
+        body.lines().any(|line| {
+            let mut parts = line.split('=');
+            parts.next() == Some(key) && matches!(parts.next().map(str::trim), Some("1" | "true" | "on"))
+        })
+    };
+    (flag("auto_import"), flag("auto_write"))
+}
+
+pub fn save_xmp_settings(
+    path: &std::path::Path,
+    auto_import: bool,
+    auto_write: bool,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {}", parent.display(), e))?;
+    }
+    let body = format!(
+        "auto_import={}\nauto_write={}\n",
+        if auto_import { 1 } else { 0 },
+        if auto_write { 1 } else { 0 }
+    );
+    std::fs::write(path, body).map_err(|e| format!("write xmp settings: {e}"))
+}
+
 pub struct TagStore;
 
 impl TagStore {
