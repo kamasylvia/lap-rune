@@ -1,0 +1,107 @@
+# Fresh gap audit against acceptance checkboxes (#3 #4 #5 #6 #7 #14)
+
+Date: 2026-12-18. Code HEAD `c616d9d0` (pre-release rebuild). Labels: **DONE**
+(verified in this repo with command/fixture), **LOCAL GAP** (verifiable
+headlessly), **OWNER ONLY** (real window / platform / credentials).
+
+## #3 R1 — decouple backend from Tauri
+
+- Command/event inventory: **LOCAL GAP** (historical P0 notes; no single
+  checked-in command->service matrix yet).
+- Service layer compiles/tests without Tauri: **DONE** for `lap-core` (rusqlite
+  backends, 5 unit tests, clippy clean); host `lap-rune` still carries legacy
+  Tauri app deps.
+- Existing Tauri app tests/uses same service: **OWNER/LOCAL GAP** (P0 serial
+  suite 474 passed; not re-run after recent `lap-rune` module edit; legacy
+  binary build not re-verified).
+- Rune POC representative read + cancellable job: **DONE** (`lap-rune-bridge`
+  `FileQueryBackend` + migration job; fixture proofs in #13).
+- No schema break + migration documented: **DONE** (#6 schema check user_version
+  24→28, official copy smoke; no schema change made).
+
+## #4 R2 — Rune shell / library browsing
+
+- 10k interactive brows/ memory budget: **DONE local provisional** (10k bench
+  gate PASS, 14 frames max ~127ms, RSS ~151.8MB; headless intervals, not cold
+  manual window; R0 budget comparison final sign-off **LOCAL GAP**).
+- Album/folder/collection/smart nav + grid actions: **DONE** (album filter
+  1000 proof; folder/collection/people/calendar results; smart rated>=4 2 /
+  favorites 1 / location 1 fixture; grid/list, zoom/rotate, prev/next).
+- Thumbnail cache/protocol from service not Tauri: **DONE** (`thumb_cache_path`
+  + bridge cache path, cached tiles; no Tauri API in bridge path).
+- Headless snapshots/tree/script + manual checklist: **DONE headless / OWNER
+  ONLY manual** (real-window checklist in #8/#13).
+- Existing Tauri app buildable reference: **LOCAL GAP** (not rebuilt after
+  recent changes; `ln -s` allowed during phase).
+
+## #5 R3 — viewer/culling/video/motion/map
+
+- 50MP zoom/pan + 4K seek/playback budgets: **LOCAL GAP/OWNER ONLY** —
+  synthetic 50MP soak p50 8.72ms and 96MP proxy p50 16.64ms measured; real
+  50MP viewer pan/zoom and real 4K playback/seek in window not measured.
+  No real 4K fixture tested.
+- Viewer/culling/compare/histogram/autofocus parity: **PARTIAL** — histogram
+  16 bins rich fixture, compare 4 panes, AF overlay parser wired (repo fixture
+  has no AF tags → fallback), raters/culling? rating/favorite state only;
+  EXIF AF real fixture **LOCAL GAP**.
+- Live/Motion playback macOS + scope Win/Linux: **PARTIAL/OWNER ONLY** —
+  motion MP4 extraction/pairing + Player surface exists; real-window AVFoundation
+  playback checklist not run; Windows/Linux explicitly not covered.
+- Map clusters/current filters + offline failure: **PARTIAL** — tiles,
+  markers, 2×2 cluster fixture; clusters are not recomputed from current
+  filter selection; offline tile failure skips silently (no visible banner);
+  **LOCAL GAP** (visible offline degradation + filter-aware clusters).
+- Headless viewer states/actions + manual checklist: **DONE headless / OWNER
+  ONLY manual**.
+- All paths use R1 service; no WebView/video.js/Leaflet: **DONE** for bridge
+  media/map paths (lap-core map/thumb, Rune media surface); legacy Vue still in
+  repo as reference.
+
+## #6 R4 — file ops/import/metadata/XMP/tags
+
+- File/sidecar/group/DB/XMP sync: **DONE fixture scope** (rename+sidecar,
+  delete+companion, metadata+XMP, move-to-folder, backup/restore; existing
+  collision cases covered in unit tests).
+- Import/organize/duplicate-skip/batch-rename; native dialogs/dragdrop: **DONE
+  headless fixture / OWNER ONLY native**.
+- Backup/restore + migration vs official Lap copy: **DONE** (76816384 bytes,
+  15678 rows, user_version 24, duplicate conflicts explicit).
+- Headless destructive/conflict dialogs + manual 3 OS: **DONE headless /
+  OWNER ONLY** (macOS/Windows/Linux manual not run).
+- No Tauri plugin calls in paths: **DONE** (lap-core pure rusqlite/fs/ffmpeg).
+
+## #7 R5 — advanced tools / parity
+
+- Complete feature parity matrix ported/dropped: **LOCAL GAP** — `docs/parity-matrix.md`
+  exists but Lap baseline cells remain `MISSING`; full command/UI flow inventory
+  not signed off.
+- AI/face/dedup/similar jobs cancel/progress/non-blocking UI: **PARTIAL** —
+  dedup/similar cancellation unit/fixture proved; CLIP/face indexing run
+  synchronously (CLI) and lack cancellation/progress; UI off-main-thread
+  (`rune::Latest`) **LOCAL GAP**.
+- Editor/montage output + metadata + large batch memory: **DONE fixture**
+  (edit rotate/flip PNG, horizontal + freeform montage dims/pixels, batch
+  rename/montage; large-batch memory budget not measured).
+- Headless regression + real manual 3 platforms: **DONE headless / OWNER ONLY
+  manual** (3-platform walkthrough outstanding).
+
+## #14 OPT — resource footprint budgets
+
+- Reproducible Tauri vs Rune baseline measurements: **PARTIAL** — Rune numbers
+  recorded in `docs/parity-matrix.md` (R2 bench, gate, release sizes, synthetic
+  soaks); Lap 0.4.1 Tauri baseline from issue narrative (0.8GB RSS, 1.3GB
+  physical, import/index) not re-measured on this machine; **LOCAL GAP**.
+- Candidates benefit/risk/effort/phase: **PARTIAL** — issue text lists
+  candidates (AI lazy load, indexing budget, cache LRU, ffmpeg concurrency);
+  no scored table with measurements.
+- Budgets linked from #12/#phases: **LOCAL GAP**.
+- Owner decides optimizations; no code changes: **DONE** (no OPT code written).
+
+## Next local slices (cheap / verifiable now)
+
+1. Command/event inventory table checked into docs.
+2. Map visible offline-degrade banner + filter-aware clustering.
+3. AI/face indexing off-main-thread + cancellation/progress instrumentation.
+4. R0/phase budget comparison table + #14 scoring table; re-measure Lap Tauri
+   baseline only when legacy app can be built/run (owner/machine capacity).
+5. Re-run legacy Tauri cargo test/check before marking #3/#4 reference build.
