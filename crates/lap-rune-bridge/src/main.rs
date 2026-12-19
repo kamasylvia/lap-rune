@@ -1338,6 +1338,21 @@ fn persist_setting_key(state: &AppState, key: &str, value: Option<&str>) -> bool
     }
     std::fs::write(path.as_ref(), next).is_ok()
 }
+#[derive(Debug, Clone, Default)]
+struct AiDownloadProgress {
+    running: bool,
+    finished: bool,
+    cancelled: bool,
+    current: String,
+    done_models: usize,
+    total_models: usize,
+    written: u64,
+    total: Option<u64>,
+    message: String,
+    version: u64,
+    cancel_requested: bool,
+}
+
 fn xmp_sync(state: &mut AppState, file_id: i64, favorite: Option<bool>, rating: Option<u8>, description: Option<String>) {
     if !state.xmp_auto_writeback.get() {
         return;
@@ -1359,6 +1374,160 @@ fn xmp_sync(state: &mut AppState, file_id: i64, favorite: Option<bool>, rating: 
     if let Err(error) = lap_core::XmpSidecar::write_fields(&path, &fields) {
         *state.dialog_result.borrow_mut() = format!("XMP 写回失败: {error}");
     }
+}
+
+fn xmp_sync_culling(state: &mut AppState, file_id: i64, culling: Option<u8>) {
+    if !state.xmp_auto_writeback.get() {
+        return;
+    }
+    let db = state.db_path.borrow().clone();
+    let Ok(Some(path)) = lap_core::original_file_path(&db, file_id) else {
+        return;
+    };
+    let mut fields = lap_core::XmpSidecar::read_fields(&path).ok().flatten().unwrap_or_default();
+    fields.culling_flag = culling;
+    if let Err(error) = lap_core::XmpSidecar::write_fields(&path, &fields) {
+        *state.dialog_result.borrow_mut() = format!("XMP 写回失败: {error}");
+    }
+}
+
+fn state_cache_root(s: &AppState) -> Option<PathBuf> {
+    s.cache_root.borrow().clone()
+}
+
+fn rebuild_thumb_paths(s: &AppState, root: Option<&Path>) {
+    let recs = s.all_records.borrow();
+    let paths: Vec<Option<PathBuf>> = recs.iter().map(|record| {
+        match (root, record.thumb_key.as_ref(), record.album_id) {
+            (Some(root), Some(key), Some(album_id)) => lap_core::thumb_cache_path(root, &s.library_id, album_id, key, "jpg").ok(),
+            _ => None,
+        }
+    }).collect();
+    *s.thumb_paths.borrow_mut() = paths;
+    s.thumb_cache.borrow_mut().clear();
+}
+
+fn apply_db_path_live(state: &mut AppState, entered: &str) -> Result<(), String> {
+    let value = entered.trim();
+    if value.is_empty() {
+        return Err("数据库路径不能为空".to_string());
+    }
+    let raw = PathBuf::from(value);
+    let target = if raw.is_file() {
+        raw
+    } else if raw.is_dir() && raw.join("library.db").is_file() {
+        raw.join("library.db")
+    } else {
+        return Err(format!("数据库路径无效（找不到 .db 文件）: {value}"));
+    };
+    let query = FilesQuery { offset: 0, limit: 10_000, name_contains: None, ..Default::default() };
+    let records = SqliteFileQuery::new(&target).query_files(&query).map_err(|e| format!("打开数据库失败: {e}"))?;
+    let snapshot = lap_core::sqlite_sidebar_snapshot(&target);
+    *state.db_path.borrow_mut() = target.clone();
+    *state.sidebar.borrow_mut() = snapshot.0;
+    *state.sidebar_filter_ids.borrow_mut() = snapshot.1;
+    *state.all_records.borrow_mut() = records.clone();
+    *state.records.borrow_mut() = records;
+    state.selected_nav.set(0);
+    state.selected_file.set(0);
+    state.folder_selected.set(None);
+    state.multi_selected.borrow_mut().clear();
+    state.custom_filter_ids.replace(None);
+    state.calendar_day.replace(None);
+    state.filter_index.set(0);
+    state.flag_index.set(0);
+    state.date_index.set(0);
+    state.tag_filter_edit.text.clear();
+    state.collection_filter_edit.text.clear();
+    state.search_edit.text.clear();
+    state.context_file.set(None);
+    let root = state_cache_root(state);
+    rebuild_thumb_paths(state, root.as_deref());
+    state.db_storage_dir.replace(Some(value.to_string()));
+    *state.library_path.borrow_mut() = Some(target.to_string_lossy().into_owned());
+    let _ = persist_setting_key(state, "db_storage_dir", Some(value));
+    let _ = persist_setting_key(state, "library_path", Some(&target.to_string_lossy()));
+    Ok(())
+}
+
+fn apply_cache_path_live(state: &mut AppState, entered: &str) -> Result<(), String> {
+    let value = entered.trim();
+    if value.is_empty() {
+        return Err("缓存路径不能为空".to_string());
+    }
+    let raw = PathBuf::from(value);
+    if !raw.is_dir() {
+        return Err(format!("缓存路径无效（目录不存在）: {value}"));
+    }
+    *state.cache_root.borrow_mut() = Some(raw.clone());
+    rebuild_thumb_paths(state, Some(&raw));
+    state.thumbnail_cache_dir.replace(Some(value.to_string()));
+    let _ = persist_setting_key(state, "thumbnail_cache_dir", Some(value));
+    Ok(())
+}
+
+fn start_ai_download(state: &mut AppState, missing: Vec<String>, base: String) {
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(AiDownloadProgress {
+        running: true,
+        current: missing.first().cloned().unwrap_or_default(),
+        total_models: missing.len(),
+        message: "下载中…".to_string(),
+        version: 1,
+        ..Default::default()
+    }));
+    *state.ai_progress.borrow_mut() = Some(progress.clone());
+    let model_dir = state.model_dir.as_ref().clone();
+    std::thread::spawn(move || {
+        let mut ok_count = 0usize;
+        let mut error = String::new();
+        let mut cancelled = false;
+        for (idx, name) in missing.iter().enumerate() {
+            let total = lap_core::ai_model_total_size(&base, name);
+            {
+                let mut p = progress.lock().unwrap();
+                if p.cancel_requested {
+                    cancelled = true;
+                    break;
+                }
+                p.current = name.clone();
+                p.done_models = idx;
+                p.written = 0;
+                p.total = total;
+                p.version += 1;
+            }
+            let res = lap_core::ai_download_model_url(&base, &model_dir, name, None, |written| {
+                let mut p = progress.lock().unwrap();
+                p.written = written;
+                if p.total.is_none() { p.total = total; }
+                p.version += 1;
+                p.cancel_requested
+            });
+            match res {
+                Ok(_) => ok_count += 1,
+                Err(e) => {
+                    if e.contains("cancelled") || progress.lock().unwrap().cancel_requested {
+                        cancelled = true;
+                    } else {
+                        error = e;
+                    }
+                    break;
+                }
+            }
+        }
+        let mut p = progress.lock().unwrap();
+        p.running = false;
+        p.finished = true;
+        p.cancelled = cancelled;
+        p.done_models = ok_count;
+        p.message = if cancelled {
+            format!("已取消（完成 {ok_count} 个）")
+        } else if error.is_empty() {
+            format!("模型下载完成 {ok_count} 个")
+        } else {
+            format!("模型下载 {ok_count} 个，错误: {error}")
+        };
+        p.version += 1;
+    });
 }
 
 fn xmp_sync_tags(state: &mut AppState, file_id: i64) {
@@ -1560,26 +1729,13 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 s.info_open.set(!s.info_open.get());
                 return true;
             }
-            "1" => {
-                s.dialog.set(1);
-                return true;
-            }
-            "2" => {
-                open_metadata_dialog(s);
-                return true;
-            }
-            "3" => {
-                s.dialog.set(3);
-                return true;
-            }
-            "4" => {
-                s.dialog.set(4);
+            "1" | "2" | "3" | "4" | "5" => {
+                apply_rating_selected(s, t.parse::<u8>().unwrap_or(0));
                 return true;
             }
             "f" => {
-                s.flag_index.set((s.flag_index.get() + 1) % 3);
-                apply_filters(s);
-                let _ = save_ui_state(s);
+                let next = !s.records.borrow().get(s.selected_file.get()).is_some_and(|r| r.is_favorite);
+                apply_favorite_selected(s, next);
                 return true;
             }
             "s" => {
@@ -1623,19 +1779,23 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 return true;
             }
             "c" => { s.screen_mode.set(1); return true; }
-            "p" => { s.screen_mode.set(2); return true; }
-            "t" => { s.screen_mode.set(3); return true; }
             "b" => { s.screen_mode.set(4); return true; }
             "v" => { s.screen_mode.set(5); return true; }
             "q" => { s.screen_mode.set(6); return true; }
-            "x" => {
-                if let Some(rec) = s.records.borrow().get(s.selected_file.get()) {
-                    let id = rec.id;
-                    s.context_file.set(Some(id));
-                    return true;
-                }
+            "n" => { s.screen_mode.set(8); return true; }
+            "e" => { s.dialog.set(4); return true; }
+            "p" => { apply_culling_selected(s, 1); return true; }
+            "x" => { apply_culling_selected(s, 2); return true; }
+            "u" => { apply_culling_selected(s, 0); return true; }
+            "t" => {
+                let tag = { let t = s.tag_filter_edit.text.trim().to_string(); if t.is_empty() { "选中".to_string() } else { t } };
+                apply_tag_selected(s, &tag);
+                return true;
             }
-            "0" => { s.screen_mode.set(0); return true; }
+            "k" => {
+                if let Some((_, id)) = selected_record_id(s) { s.context_file.set(Some(id)); return true; }
+            }
+            "0" => { apply_rating_selected(s, 0); return true; }
             _ => {}
         }
     }
@@ -1723,6 +1883,14 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                         s.viewer_fullscreen.set(!s.viewer_fullscreen.get());
                         return true;
                     }
+                    "p" => { apply_culling_selected(s, 1); return true; }
+                    "x" => { apply_culling_selected(s, 2); return true; }
+                    "u" => { apply_culling_selected(s, 0); return true; }
+                    "t" => {
+                        let tag = { let t = s.tag_filter_edit.text.trim().to_string(); if t.is_empty() { "选中".to_string() } else { t } };
+                        apply_tag_selected(s, &tag);
+                        return true;
+                    }
                     "1" | "2" | "3" | "4" | "5" => {
                         let rating = t.parse::<i64>().unwrap_or(0);
                         if lap_core::set_file_rating(&db, id, rating).is_ok() {
@@ -1747,6 +1915,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                         if let Some(rec) = s.records.borrow().get(next) {
                             s.viewer_favorite.set(rec.is_favorite);
                             s.viewer_rating.set(rec.rating.unwrap_or(0).clamp(0, 5) as u8);
+                            s.viewer_culling.set(rec.culling_flag.unwrap_or(0).clamp(0, 2) as u8);
                         }
                         s.viewer_zoom.set(1.0);
                         s.viewer_rotate.set(0);
@@ -1833,6 +2002,9 @@ struct AppState {
     settings_cache_edit: TextEdit,
     viewer_zoom: Cell<f32>,
     viewer_rotate: Cell<i32>,
+    viewer_culling: Cell<u8>,
+    ai_progress: RefCell<Option<std::sync::Arc<std::sync::Mutex<AiDownloadProgress>>>>,
+    ai_seen_version: Cell<u64>,
     viewer_rating: Cell<u8>,
     viewer_favorite: Cell<bool>,
     dialog: Cell<u8>,
@@ -1858,7 +2030,8 @@ struct AppState {
     model_dir: Rc<PathBuf>,
     model_status: RefCell<String>,
     thumb_status: RefCell<String>,
-    cache_root: Rc<Option<PathBuf>>,
+    cache_root: Rc<RefCell<Option<PathBuf>>>,
+    library_id: Rc<str>,
     thumb_size: Cell<u8>,
     histogram: Rc<[u32; 16]>,
     compare_mode: Cell<bool>,
@@ -1879,7 +2052,7 @@ struct AppState {
     tag_name: Rc<String>,
     move_folder_id: Cell<i64>,
     move_folder_path: Rc<PathBuf>,
-    thumb_paths: Rc<Vec<Option<PathBuf>>>,
+    thumb_paths: Rc<RefCell<Vec<Option<PathBuf>>>>,
     thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
     image_cache: Rc<ImageCache>,
     sidebar: Rc<RefCell<String>>,
@@ -2261,7 +2434,12 @@ fn run_delete_dialog(state: &mut AppState, permanent: bool) {
                 suffix += 1;
             }
             std::fs::rename(src, &dest)
-                .map_err(|e| format!("trash {} -> {}: {e}", src.display(), dest.display()))
+                .map_err(|e| format!("trash {} -> {}: {e}", src.display(), dest.display()))?;
+            let sidecar = src.with_extension("xmp");
+            if sidecar.is_file() {
+                let _ = std::fs::rename(&sidecar, dest.with_extension("xmp"));
+            }
+            Ok(())
         },
     );
     *state.dialog_result.borrow_mut() = match result {
@@ -2528,7 +2706,7 @@ fn compact_action(state: &mut AppState, tx: &mut Tx, key: &str) {
             state.dialog.set(10);
         }
         "open-thumbs" => {
-            *state.thumb_status.borrow_mut() = match state.cache_root.as_ref().as_ref() {
+            *state.thumb_status.borrow_mut() = match state_cache_root(state).as_ref() {
                 Some(root) => {
                     let s = lap_core::thumbnail_cache_stats(root, "default");
                     format!("files={} bytes={}", s.files, s.bytes)
@@ -2595,7 +2773,7 @@ fn quick_new_dialog(s: &AppState) -> El {
         8 => format!("album={} root={} db={}", s.relink_album.get(), s.relink_root, s.db_path.borrow().display()),
         9 => format!("index={} entries=[{}]", s.library_index.get(), s.library_entries.borrow().iter().map(|e| format!("{}:{}:{}", e.id, e.name, e.path)).collect::<Vec<_>>().join(", ")),
         10 => format!("dir={} status={}", s.model_dir.display(), s.model_status.borrow()),
-        11 => format!("root={} status={}", s.cache_root.as_ref().as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()), s.thumb_status.borrow()),
+        11 => format!("root={} status={}", state_cache_root(s).as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()), s.thumb_status.borrow()),
         12 => format!("selected_album={} name_input={} path_input={}", selected_album_id(s), s.album_name_edit.text, s.album_path_edit.text),
         13 => format!("tag_id={} name_input={} rename_input={}", env_id("LAP_RUNE_TAG_ID", 1), s.tag_name_edit.text, s.tag_rename_edit.text),
         14 => format!("collection_id={} name_input={} rename_input={}", env_id("LAP_RUNE_COLLECTION_ID", 1), s.collection_name_edit.text, s.collection_rename_edit.text),
@@ -2715,7 +2893,7 @@ fn quick_new_dialog(s: &AppState) -> El {
                     *state.dialog_result.borrow_mut() = match result {
                         Ok(changed) => {
                             refresh_ui_sidebar(state);
-                            let cache = match state.cache_root.as_ref().as_ref() {
+                            let cache = match state_cache_root(state).as_ref() {
                                 Some(root) => match lap_core::remove_album_cache(root, "default", id) {
                                     Ok((files, bytes)) => format!(" cache_removed_files={files} cache_removed_bytes={bytes}"),
                                     Err(e) => format!(" cache_error={e}"),
@@ -2855,13 +3033,13 @@ fn quick_new_dialog(s: &AppState) -> El {
             }).child(text("Move selected folder")));
     } else {
         d = d.child(rune::el().key("thumbs-size").role("dialog-action").on_press(|state: &mut AppState| {
-            *state.thumb_status.borrow_mut() = match state.cache_root.as_ref().as_ref() {
+            *state.thumb_status.borrow_mut() = match state_cache_root(state).as_ref() {
                 Some(root) => { let st = lap_core::thumbnail_cache_stats(root, "default"); format!("files={} bytes={}", st.files, st.bytes) }
                 None => "no --cache-root".to_string(),
             };
             *state.dialog_result.borrow_mut() = state.thumb_status.borrow().clone();
         }).child(text("Cache size"))).child(rune::el().key("thumbs-clean").role("dialog-action").on_press(|state: &mut AppState| {
-            *state.dialog_result.borrow_mut() = match state.cache_root.as_ref().as_ref() {
+            *state.dialog_result.borrow_mut() = match state_cache_root(state).as_ref() {
                 Some(root) => match lap_core::clean_unused_thumbnail_cache(state.db_path.borrow().as_path(), root, "default") {
                     Ok(o) => format!("thumbs clean removed_files={} removed_bytes={} orphan_rows={} kept={}", o.removed_cache_files, o.removed_cache_bytes, o.removed_orphan_rows, o.kept_files),
                     Err(e) => format!("thumbs clean error: {e}"),
@@ -2888,6 +3066,15 @@ fn ui_border() -> rune::Color { if ui_light() { rune::oklch(0.80, 0.005, 270.0) 
 fn ui_text() -> rune::Color { if ui_light() { rune::oklch(0.20, 0.004, 270.0) } else { rune::oklch(0.93, 0.003, 270.0) } }
 fn ui_muted() -> rune::Color { if ui_light() { rune::oklch(0.46, 0.005, 270.0) } else { rune::oklch(0.63, 0.005, 270.0) } }
 fn ui_accent() -> rune::Color { rune::oklch(0.68, 0.16, 285.0) }
+fn ui_stage() -> rune::Color { if ui_light() { rune::oklch(0.90, 0.004, 270.0) } else { rune::oklch(0.095, 0.003, 270.0) } }
+fn ui_video_bg() -> rune::Color { if ui_light() { rune::oklch(0.84, 0.004, 270.0) } else { rune::oklch(0.06, 0.0, 0.0) } }
+fn ui_map_bg() -> rune::Color { if ui_light() { rune::oklch(0.89, 0.006, 250.0) } else { rune::oklch(0.11, 0.01, 240.0) } }
+fn ui_map_view_bg() -> rune::Color { if ui_light() { rune::oklch(0.91, 0.004, 270.0) } else { rune::oklch(0.10, 0.003, 270.0) } }
+fn ui_overlay() -> rune::Color { if ui_light() { rune::oklch(0.20, 0.004, 270.0) } else { rune::oklch(0.02, 0.0, 0.0) } }
+fn ui_shadow() -> rune::Color { if ui_light() { rune::oklch(0.55, 0.006, 270.0) } else { rune::oklch(0.02, 0.0, 0.0) } }
+fn ui_map_tile(shade: f32) -> rune::Color {
+    if ui_light() { rune::oklch(0.86 + (shade - 0.11).clamp(0.0, 0.2) * 0.2, 0.004, 240.0) } else { rune::oklch(shade, 0.01, 230.0) }
+}
 
 fn ui_label(content: impl Into<String>, size: f32, weight: f32, color: rune::Color) -> El {
     text(content.into()).font(TextStyle::new(size, weight)).color(color)
@@ -2910,7 +3097,7 @@ fn lap_icon_btn(key: &'static str, glyph: &'static str, active: bool, on: impl F
 fn lap_pill(key: &'static str, label: String, active: bool, on: impl Fn(&mut AppState, &mut Tx) + 'static) -> El {
     row()
         .key(key)
-        .role("pill")
+        .role("button")
         .h(26.0)
         .px(10.0)
         .center_y()
@@ -2923,7 +3110,8 @@ fn lap_pill(key: &'static str, label: String, active: bool, on: impl Fn(&mut App
 
 fn lap_thumb_el(s: &AppState, index: usize, record_id: i64, w: f32, h: f32, fit: SurfaceFit) -> El {
     let mut e = rune::el().w(w).h(h).role("img");
-    if let Some(path) = s.thumb_paths.get(index).and_then(|path| path.as_ref()) {
+    let thumb_paths = s.thumb_paths.borrow();
+    if let Some(path) = thumb_paths.get(index).and_then(|path| path.as_ref()) {
         let mut cache = s.thumb_cache.borrow_mut();
         let loaded = cache.entry(path.clone()).or_insert_with(|| {
             for candidate in [path.clone(), path.with_extension("png")] {
@@ -3053,37 +3241,36 @@ fn lap_icon_rail(s: &AppState) -> El {
         .items_center()
         .fill(ui_rail())
         .border_sides([0.0, 1.0, 0.0, 0.0], ui_border());
-    for (i, glyph) in ["▦", "▣", "◎", "◇", "◈", "◉", "⌕", "⚙"].iter().enumerate() {
-        let mode = match i {
-            0 => Some(0),
-            6 => Some(6),
-            1 => Some(1),
-            2 => Some(2),
-            3 => Some(3),
-            4 => Some(4),
-            5 => Some(5),
-            _ => None,
-        };
-        let active = if i == 7 { s.dialog.get() == 4 } else { mode.is_some_and(|m| s.screen_mode.get() == m) };
+    let views: [(&str, &str, u8); 8] = [
+        ("▦", "库", 0),
+        ("▣", "相册", 7),
+        ("◈", "合集", 4),
+        ("▤", "日历", 1),
+        ("◇", "标签", 3),
+        ("◎", "人物", 2),
+        ("◉", "地图", 5),
+        ("◐", "相机", 8),
+    ];
+    for (i, (glyph, label, mode)) in views.iter().enumerate() {
+        let mode = *mode;
+        let active = s.screen_mode.get() == mode && s.dialog.get() == 0;
         rail = rail.child(
             rune::el()
                 .key(format!("rail-{i}"))
-                .role("rail-button")
+                .role("button")
+                .label(*label)
+                .description_static(label)
                 .size(34.0, 34.0)
                 .center()
                 .radius(8.0)
                 .fill(if active { ui_control() } else { rune::Color::TRANSPARENT })
                 .border(if active { 1.0 } else { 0.0 }, if active { ui_accent() } else { rune::Color::TRANSPARENT })
                 .on_press(move |state: &mut AppState, _tx: &mut Tx| {
-                    if i == 7 {
-                        state.dialog.set(4);
-                    } else if let Some(m) = mode {
-                        state.screen_mode.set(m);
-                        if m == 0 {
-                            state.custom_filter_ids.replace(None);
-                            state.calendar_day.replace(None);
-                            apply_filters(state);
-                        }
+                    state.screen_mode.set(mode);
+                    if mode == 0 || mode == 7 || mode == 8 {
+                        state.custom_filter_ids.replace(None);
+                        state.calendar_day.replace(None);
+                        apply_filters(state);
                     }
                 })
                 .child(ui_label(*glyph, 16.0, 400.0, if active { ui_text() } else { ui_muted() })),
@@ -3212,11 +3399,12 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(ui_label(match size { Some(bytes) => format!("存在 {} B", bytes), None => "缺失".to_string() }, 10.0, 500.0, if size.is_some() { ui_muted() } else { ui_accent() })),
                 );
             }
+            let ai_running = s.ai_progress.borrow().as_ref().map(|p| p.lock().unwrap().running).unwrap_or(false);
             let mut download_row = row().w_full().gap(8.0).center_y();
             if s.script_mode {
                 download_row = download_row.child(ui_label("headless 模式：下载按钮禁用", 10.5, 400.0, ui_muted()));
             } else {
-                download_row = download_row.child(lap_pill("settings-ai-download", format!("下载缺失模型 ({})", missing.len()), !missing.is_empty(), |st: &mut AppState, _| {
+                download_row = download_row.child(lap_pill("settings-ai-download", if ai_running { "下载中…".to_string() } else { format!("下载缺失模型 ({})", missing.len()) }, !missing.is_empty() && !ai_running, |st: &mut AppState, tx: &mut Tx| {
                     let status = lap_core::ai_model_status(&st.model_dir);
                     let missing: Vec<String> = status.iter().filter(|(_, size)| size.is_none()).map(|(name, _)| name.clone()).collect();
                     if missing.is_empty() {
@@ -3227,21 +3415,38 @@ fn lap_dialog(s: &AppState) -> El {
                         *st.dialog_result.borrow_mut() = format!("未配置 LAP_RUNE_AI_MODEL_URL，缺失 {} 个模型", missing.len());
                         return;
                     };
-                    let mut ok = 0usize;
-                    let mut error = String::new();
-                    for name in &missing {
-                        match lap_core::ai_download_model_url(&base, &st.model_dir, name, None, |_| false) {
-                            Ok(_) => ok += 1,
-                            Err(e) => error = e,
-                        }
-                    }
-                    *st.model_status.borrow_mut() = format!("downloaded {ok}");
-                    *st.dialog_result.borrow_mut() = if error.is_empty() {
-                        format!("模型下载完成 {ok} 个")
-                    } else {
-                        format!("模型下载 {ok} 个，错误: {error}")
-                    };
+                    *st.dialog_result.borrow_mut() = format!("开始下载 {} 个模型…", missing.len());
+                    st.model_status.replace("downloading".to_string());
+                    start_ai_download(st, missing, base);
+                    tx.wake_after(Duration::from_millis(100));
                 }));
+            }
+            if let Some(progress) = s.ai_progress.borrow().clone() {
+                let p = progress.lock().unwrap().clone();
+                let total = p.total.unwrap_or(0).max(1);
+                let pct = (p.written as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
+                let mut bar = row().key("settings-ai-progress-bar").role("progressbar").w_full().h(10.0).radius(5.0).fill(ui_control());
+                bar = bar.child(rune::el().h(10.0).w((640.0 * pct as f32 / 100.0).max(2.0)).radius(5.0).fill(ui_accent()));
+                let label = if p.running {
+                    format!("{} ({}/{})  {:.1}/{:.1} MB  {:.0}%", p.current, p.done_models + 1, p.total_models.max(1), p.written as f64 / 1_048_576.0, p.total.unwrap_or(0) as f64 / 1_048_576.0, pct)
+                } else {
+                    p.message.clone()
+                };
+                let mut prog_col = col().key("settings-ai-progress").w_full().gap(4.0)
+                    .child(ui_label(label, 10.5, 500.0, ui_text()))
+                    .child(bar);
+                if p.running {
+                    prog_col = prog_col.child(lap_pill("settings-ai-cancel", "取消".to_string(), false, move |st: &mut AppState, _| {
+                        if let Some(active) = st.ai_progress.borrow().clone() {
+                            let mut p = active.lock().unwrap();
+                            p.cancel_requested = true;
+                            p.message = "取消中…".to_string();
+                            p.version += 1;
+                        }
+                    }));
+                }
+                download_row = download_row.child(ui_label(format!("{} 个模型", models.len()), 10.5, 400.0, ui_muted()));
+                model_rows = model_rows.child(prog_col);
             }
             let settings_row = |label: &'static str, control: El| {
                 row().w_full().h(30.0).px(8.0).center_y().radius(8.0).fill(ui_control())
@@ -3286,13 +3491,10 @@ fn lap_dialog(s: &AppState) -> El {
                                 .child(text_input(&s.settings_db_edit, TextStyle::new(10.5, 400.0)).w_full().label("数据库路径").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_db_edit)))
                             .child(lap_pill("settings-db-apply", "应用".to_string(), false, |st: &mut AppState, _| {
                                 let value = st.settings_db_edit.text.trim().to_string();
-                                if value.is_empty() {
-                                    *st.dialog_result.borrow_mut() = "数据库路径不能为空".to_string();
-                                } else {
-                                    let ok = persist_setting_key(st, "db_storage_dir", Some(&value));
-                                    st.db_storage_dir.replace(Some(value.clone()));
-                                    *st.dialog_result.borrow_mut() = format!("DB 路径已保存 persisted={ok}");
-                                }
+                                *st.dialog_result.borrow_mut() = match apply_db_path_live(st, &value) {
+                                    Ok(()) => format!("DB 已切换: {} · {} 个文件", st.db_path.borrow().display(), st.records.borrow().len()),
+                                    Err(e) => e,
+                                };
                             })),
                     )
                     .child(ui_label(format!("当前 DB  {}", s.db_path.borrow().display()), 10.0, 400.0, ui_muted()))
@@ -3303,16 +3505,13 @@ fn lap_dialog(s: &AppState) -> El {
                                 .child(text_input(&s.settings_cache_edit, TextStyle::new(10.5, 400.0)).w_full().label("缩略图缓存路径").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_cache_edit)))
                             .child(lap_pill("settings-cache-apply", "应用".to_string(), false, |st: &mut AppState, _| {
                                 let value = st.settings_cache_edit.text.trim().to_string();
-                                if value.is_empty() {
-                                    *st.dialog_result.borrow_mut() = "缓存路径不能为空".to_string();
-                                } else {
-                                    let ok = persist_setting_key(st, "thumbnail_cache_dir", Some(&value));
-                                    st.thumbnail_cache_dir.replace(Some(value.clone()));
-                                    *st.dialog_result.borrow_mut() = format!("缓存路径已保存 persisted={ok}");
-                                }
+                                *st.dialog_result.borrow_mut() = match apply_cache_path_live(st, &value) {
+                                    Ok(()) => format!("缓存已切换: {}", value),
+                                    Err(e) => e,
+                                };
                             })),
                     )
-                    .child(ui_label(format!("当前缓存  {}", match &*s.cache_root { Some(p) => p.display().to_string(), None => "未设置".to_string() }), 10.0, 400.0, ui_muted()))
+                    .child(ui_label(format!("当前缓存  {}", match state_cache_root(s) { Some(p) => p.display().to_string(), None => "未设置".to_string() }), 10.0, 400.0, ui_muted()))
                     .child(ui_label("AI 模型", 11.0, 700.0, ui_muted()))
                     .child(ui_label(format!("已存在 {present_count}/{}，缺失 {}", models.len(), missing.len()), 11.0, 500.0, ui_text()))
                     .child(model_rows)
@@ -3335,7 +3534,7 @@ fn lap_dialog(s: &AppState) -> El {
         .radius(16.0)
         .fill(ui_side())
         .border(1.0, ui_accent())
-        .shadow(14.0, 36.0, rune::oklch(0.02, 0.0, 0.0))
+        .shadow(14.0, 36.0, ui_shadow())
         .child(
             row().key("dialog-header").w_full().center_y()
                 .child(ui_label(title, 15.0, 700.0, ui_text()))
@@ -3403,6 +3602,8 @@ fn lap_screen_title(mode: u8) -> &'static str {
         4 => "合集",
         5 => "地图",
         6 => "搜索",
+        7 => "相册",
+        8 => "相机",
         _ => "所有文件",
     }
 }
@@ -3711,7 +3912,7 @@ fn lap_screen_view(s: &AppState) -> El {
         }
         5 => {
             let (zoom, (px, py)) = (s.map_zoom_ui.get(), s.map_pan_ui.get());
-            let mut stage = col().key("map-stage").w_full().grow(1.0).min_h(0.0).clip_rounded(0.0).fill(rune::oklch(0.11, 0.01, 240.0));
+            let mut stage = col().key("map-stage").w_full().grow(1.0).min_h(0.0).clip_rounded(0.0).fill(ui_map_bg());
             if let Some(image) = s.map_images.first() {
                 let image_el = rune::el().key("map-image").role("img").w(900.0).h(650.0).pixels_fit(image.pixels(), SurfaceFit::Fit).scale(zoom);
                 stage = stage.child(rune::el().absolute(px, py).child(image_el));
@@ -3720,7 +3921,7 @@ fn lap_screen_view(s: &AppState) -> El {
                     let mut tiles = row().gap(2.0);
                     for col_i in 0..3 {
                         let shade = 0.16 + ((row_i + col_i) % 2) as f32 * 0.03;
-                        tiles = tiles.child(col().key(format!("map-tile-{row_i}-{col_i}")).w(260.0).h(200.0).center().fill(rune::oklch(shade, 0.01, 230.0)).child(ui_label("离线瓦片", 10.0, 400.0, ui_muted())));
+                        tiles = tiles.child(col().key(format!("map-tile-{row_i}-{col_i}")).w(260.0).h(200.0).center().fill(ui_map_tile(shade)).child(ui_label("离线瓦片", 10.0, 400.0, ui_muted())));
                     }
                     stage = stage.child(rune::el().absolute(px, py).child(tiles));
                 }
@@ -3757,6 +3958,85 @@ fn lap_screen_view(s: &AppState) -> El {
             );
             col().key("map-view").w_full().grow(1.0).min_h(0.0).fill(ui_main()).child(stage)
         }
+        7 => {
+            let albums = lap_core::SqliteAlbumQuery::new(&db).list_albums().unwrap_or_default();
+            let mut view = col().key("albums-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(10.0).fill(ui_main());
+            view = view.child(ui_label(format!("相册  {}", albums.len()), 16.0, 700.0, ui_text()));
+            if albums.is_empty() {
+                return view.child(ui_label("暂无相册", 13.0, 400.0, ui_muted()));
+            }
+            let mut list = col().w_full().gap(8.0);
+            for album in albums.iter().take(60) {
+                let aid = album.id;
+                let total = album.total.unwrap_or(0);
+                list = list.child(
+                    row().key(format!("album-card-{aid}")).role("button").w_full().h(56.0).px(14.0).gap(12.0).center_y().radius(12.0).fill(ui_tile()).border(1.0, ui_border())
+                        .on_press(move |st: &mut AppState, _tx: &mut Tx| {
+                            let db = st.db_path.borrow().clone();
+                            if let Ok(ids) = lap_core::album_file_ids(&db, aid) {
+                                st.custom_filter_ids.replace(Some(ids));
+                                st.calendar_day.replace(None);
+                                st.screen_mode.set(0);
+                                apply_filters(st);
+                            }
+                        })
+                        .child(ui_label("▣", 18.0, 400.0, ui_accent()))
+                        .child(col().grow(1.0).gap(2.0)
+                            .child(ui_label(album.name.clone(), 13.0, 600.0, ui_text()))
+                            .child(ui_label(album.path.clone(), 10.0, 400.0, ui_muted())))
+                        .child(ui_label(format!("{total} 个文件"), 11.0, 500.0, ui_muted())),
+                );
+            }
+            view.child(col().w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        }
+        8 => {
+            let cameras = lap_core::camera_info(&db).unwrap_or_default();
+            let lenses = lap_core::lens_info(&db).unwrap_or_default();
+            let mut view = col().key("camera-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(10.0).fill(ui_main());
+            view = view.child(ui_label(format!("相机  {}  ·  镜头 {}", cameras.len(), lenses.len()), 16.0, 700.0, ui_text()));
+            let mut list = col().w_full().gap(8.0);
+            list = list.child(ui_label("相机型号", 11.0, 700.0, ui_muted()));
+            for (idx, (name, count)) in cameras.iter().take(40).enumerate() {
+                let camera = name.clone();
+                list = list.child(
+                    row().key(format!("camera-card-{idx}")).role("button").w_full().h(40.0).px(12.0).gap(10.0).center_y().radius(9.0).fill(ui_tile()).border(1.0, ui_border())
+                        .on_press(move |st: &mut AppState, _tx: &mut Tx| {
+                            let db = st.db_path.borrow().clone();
+                            if let Ok(ids) = lap_core::camera_file_ids(&db, &camera) {
+                                st.custom_filter_ids.replace(Some(ids));
+                                st.calendar_day.replace(None);
+                                st.screen_mode.set(0);
+                                apply_filters(st);
+                            }
+                        })
+                        .child(ui_label("◐", 13.0, 400.0, ui_accent()))
+                        .child(ui_label(if name.trim().is_empty() { "未知相机".to_string() } else { name.clone() }, 12.0, 500.0, ui_text()))
+                        .child(rune::el().grow(1.0))
+                        .child(ui_label(format!("{count} 个文件"), 10.5, 400.0, ui_muted())),
+                );
+            }
+            list = list.child(ui_label("镜头型号", 11.0, 700.0, ui_muted()));
+            for (idx, (name, count)) in lenses.iter().take(40).enumerate() {
+                let lens = name.clone();
+                list = list.child(
+                    row().key(format!("lens-card-{idx}")).role("button").w_full().h(40.0).px(12.0).gap(10.0).center_y().radius(9.0).fill(ui_tile()).border(1.0, ui_border())
+                        .on_press(move |st: &mut AppState, _tx: &mut Tx| {
+                            let db = st.db_path.borrow().clone();
+                            if let Ok(ids) = lap_core::lens_file_ids(&db, &lens) {
+                                st.custom_filter_ids.replace(Some(ids));
+                                st.calendar_day.replace(None);
+                                st.screen_mode.set(0);
+                                apply_filters(st);
+                            }
+                        })
+                        .child(ui_label("◉", 13.0, 400.0, ui_accent()))
+                        .child(ui_label(if name.trim().is_empty() { "未知镜头".to_string() } else { name.clone() }, 12.0, 500.0, ui_text()))
+                        .child(rune::el().grow(1.0))
+                        .child(ui_label(format!("{count} 个文件"), 10.5, 400.0, ui_muted())),
+                );
+            }
+            view.child(col().w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        }
         _ => col().key("screen-empty").w_full().grow(1.0).center().child(ui_label("所有文件", 14.0, 500.0, ui_muted())),
     }
 }
@@ -3769,6 +4049,54 @@ fn lap_bulk_ids(s: &AppState) -> Vec<i64> {
         ids
     } else {
         s.records.borrow().get(s.selected_file.get()).map(|r| vec![r.id]).unwrap_or_default()
+    }
+}
+
+fn selected_record_id(s: &AppState) -> Option<(usize, i64)> {
+    let idx = s.selected_file.get();
+    s.records.borrow().get(idx).map(|r| (idx, r.id))
+}
+
+fn apply_favorite_selected(s: &mut AppState, next: bool) {
+    let Some((idx, id)) = selected_record_id(s) else { return; };
+    let db = s.db_path.borrow().clone();
+    if lap_core::set_file_favorite(&db, id, next).is_ok() {
+        if let Some(rec) = s.records.borrow_mut().get_mut(idx) { rec.is_favorite = next; }
+        if s.viewer_open.get() { s.viewer_favorite.set(next); }
+        xmp_sync(s, id, Some(next), None, None);
+    }
+}
+
+fn apply_rating_selected(s: &mut AppState, rating: u8) {
+    let Some((idx, id)) = selected_record_id(s) else { return; };
+    let db = s.db_path.borrow().clone();
+    if lap_core::set_file_rating(&db, id, rating as i64).is_ok() {
+        if let Some(rec) = s.records.borrow_mut().get_mut(idx) { rec.rating = Some(rating as i64); }
+        if s.viewer_open.get() { s.viewer_rating.set(rating); }
+        xmp_sync(s, id, None, Some(rating), None);
+    }
+}
+
+fn apply_culling_selected(s: &mut AppState, culling: u8) {
+    let Some((idx, id)) = selected_record_id(s) else { return; };
+    let db = s.db_path.borrow().clone();
+    let db_value = if culling == 0 { None } else { Some(culling as i64) };
+    if lap_core::set_file_culling_flag(&db, id, db_value).is_ok() {
+        if let Some(rec) = s.records.borrow_mut().get_mut(idx) { rec.culling_flag = db_value; }
+        s.viewer_culling.set(culling.min(2));
+        xmp_sync_culling(s, id, Some(culling.min(2)));
+    }
+}
+
+fn apply_tag_selected(s: &mut AppState, tag: &str) {
+    let Some((_, id)) = selected_record_id(s) else { return; };
+    let db = s.db_path.borrow().clone();
+    match lap_core::TagStore::apply_to_files(&db, &[id], tag) {
+        Ok(n) => {
+            xmp_sync_tags(s, id);
+            *s.dialog_result.borrow_mut() = format!("标签 {tag}: {n}");
+        }
+        Err(e) => *s.dialog_result.borrow_mut() = format!("标签错误: {e}"),
     }
 }
 
@@ -3814,7 +4142,12 @@ fn lap_bulk_run(s: &mut AppState, action: u8) {
                 let mut dest = trash_dir.join(base);
                 let mut suffix = 1u32;
                 while dest.exists() { dest = trash_dir.join(format!("{suffix}-{base}")); suffix += 1; }
-                std::fs::rename(src, &dest).map_err(|e| format!("trash: {e}"))
+                std::fs::rename(src, &dest).map_err(|e| format!("trash: {e}"))?;
+                let sidecar = src.with_extension("xmp");
+                if sidecar.is_file() {
+                    let _ = std::fs::rename(&sidecar, dest.with_extension("xmp"));
+                }
+                Ok(())
             }) {
                 Ok(out) => format!("批量删除到回收站: {} 个", out.deleted.len()),
                 Err(e) => format!("批量删除错误: {e}"),
@@ -3830,7 +4163,7 @@ fn lap_bulk_run(s: &mut AppState, action: u8) {
 
 fn lap_bulk_bar(s: &AppState) -> El {
     let n = s.multi_selected.borrow().len();
-    row().key("bulk-bar").role("bulk-bar").absolute(380.0, 52.0).h(40.0).px(12.0).gap(8.0).center_y().radius(10.0).fill(ui_side()).border(1.0, ui_accent()).shadow(12.0, 24.0, rune::oklch(0.02, 0.0, 0.0))
+    row().key("bulk-bar").role("bulk-bar").absolute(380.0, 52.0).h(40.0).px(12.0).gap(8.0).center_y().radius(10.0).fill(ui_side()).border(1.0, ui_accent()).shadow(12.0, 24.0, ui_shadow())
         .child(ui_label(format!("已选 {n} 项"), 12.0, 600.0, ui_text()))
         .child(lap_pill("bulk-favorite", "♥ 收藏".to_string(), false, |st: &mut AppState, _| lap_bulk_run(st, 1)))
         .child(lap_pill("bulk-rate5", "★5".to_string(), false, |st: &mut AppState, _| lap_bulk_run(st, 2)))
@@ -3846,13 +4179,14 @@ fn lap_context_menu(s: &AppState, cid: i64) -> El {
     let rating = rec.rating.unwrap_or(0);
     let fav = rec.is_favorite;
     drop(recs);
-    col().key("context-menu").role("context-menu").absolute(760.0, 120.0).w(210.0).px(8.0).py(8.0).gap(2.0).radius(12.0).fill(ui_side()).border(1.0, ui_accent()).shadow(16.0, 32.0, rune::oklch(0.02, 0.0, 0.0))
+    col().key("context-menu").role("context-menu").absolute(760.0, 120.0).w(210.0).px(8.0).py(8.0).gap(2.0).radius(12.0).fill(ui_side()).border(1.0, ui_accent()).shadow(16.0, 32.0, ui_shadow())
         .child(ui_label(name, 11.5, 600.0, ui_muted()))
         .child(lap_context_item("context-open", "打开查看器", move |st: &mut AppState, _tx| {
             st.selected_file.set(idx);
             if let Some(r) = st.records.borrow().get(idx) {
                 st.viewer_favorite.set(r.is_favorite);
                 st.viewer_rating.set(r.rating.unwrap_or(0).clamp(0, 5) as u8);
+                st.viewer_culling.set(r.culling_flag.unwrap_or(0).clamp(0, 2) as u8);
             }
             st.viewer_open.set(true);
             st.context_file.set(None);
@@ -4214,6 +4548,21 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 }).child(ui_label("★", 16.0, 400.0, if s.viewer_rating.get() > 0 { ui_accent() } else { ui_text() })),
             )
             .child(
+                rune::el().key("viewer-culling").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                    let next = (state.viewer_culling.get() + 1) % 3;
+                    state.viewer_culling.set(next);
+                    let idx = state.selected_file.get();
+                    let id = state.records.borrow().get(idx).map(|r| r.id);
+                    if let Some(id) = id {
+                        let db = state.db_path.borrow().clone();
+                        let db_value = if next == 0 { None } else { Some(next as i64) };
+                        let _ = lap_core::set_file_culling_flag(&db, id, db_value);
+                        if let Some(record) = state.records.borrow_mut().get_mut(idx) { record.culling_flag = db_value; }
+                        xmp_sync_culling(state, id, Some(next));
+                    }
+                }).child(ui_label(match s.viewer_culling.get() { 1 => "⚑", 2 => "⊘", _ => "⚐" }, 16.0, 400.0, if s.viewer_culling.get() > 0 { ui_accent() } else { ui_text() })),
+            )
+            .child(
                 rune::el().key("viewer-fullscreen").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
                     state.viewer_fullscreen.set(!state.viewer_fullscreen.get());
                 }).child(ui_label("⛶", 15.0, 400.0, if s.viewer_fullscreen.get() { ui_accent() } else { ui_text() })),
@@ -4319,6 +4668,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 let selected = i == s.selected_file.get();
                 let rec_rating = record.rating.unwrap_or(0).clamp(0, 5) as u8;
                 let rec_fav = record.is_favorite;
+                let rec_culling = record.culling_flag.unwrap_or(0).clamp(0, 2) as u8;
                 let rec_id = record.id;
                 let multi_on = s.multi_selected.borrow().contains(&rec_id);
                 let mut tile = col()
@@ -4337,6 +4687,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                             state.viewer_rotate.set(0);
                             state.viewer_favorite.set(rec_fav);
                             state.viewer_rating.set(rec_rating);
+                            state.viewer_culling.set(rec_culling);
                         } else {
                             state.selected_file.set(i);
                         }
@@ -4368,6 +4719,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         state.viewer_rotate.set(0);
                         state.viewer_favorite.set(rec_fav);
                         state.viewer_rating.set(rec_rating);
+                        state.viewer_culling.set(rec_culling);
                     });
                 tile = tile.child(lap_thumb_el(s, i, record.id, cw - 8.0, ch - 44.0, SurfaceFit::Fill).on_secondary_press(move |state: &mut AppState, _press, _tx: &mut Tx| {
                     state.selected_file.set(i);
@@ -4397,12 +4749,12 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .fill(rune::oklch(0.095, 0.003, 270.0))
+            .fill(ui_stage())
             .clip_rounded(0.0)
             .center()
             .gap(10.0);
         if let Some(record) = &selected_record {
-            let idx = selected_file.min(s.thumb_paths.len().saturating_sub(1));
+            let idx = selected_file.min(s.thumb_paths.borrow().len().saturating_sub(1));
             let mut source_label = String::new();
             if record.file_type == Some(2) {
                 if let Some(video) = &s.video {
@@ -4412,7 +4764,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                             .role("video")
                             .w(760.0)
                             .h(520.0)
-                            .fill(rune::oklch(0.06, 0.0, 0.0))
+                            .fill(ui_video_bg())
                             .video(video, SurfaceFit::Fit),
                     );
                     stage = stage.child(
@@ -4517,10 +4869,11 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         .border(if selected { 2.0 } else { 1.0 }, if selected { ui_accent() } else { ui_border() })
                         .on_press(move |state: &mut AppState, _tx: &mut Tx| {
                             state.selected_file.set(thumb_idx);
-                            if let Some(rec) = state.records.borrow().get(thumb_idx) {
-                                state.viewer_favorite.set(rec.is_favorite);
-                                state.viewer_rating.set(rec.rating.unwrap_or(0).clamp(0, 5) as u8);
-                            }
+                        if let Some(rec) = state.records.borrow().get(thumb_idx) {
+                            state.viewer_favorite.set(rec.is_favorite);
+                            state.viewer_rating.set(rec.rating.unwrap_or(0).clamp(0, 5) as u8);
+                            state.viewer_culling.set(rec.culling_flag.unwrap_or(0).clamp(0, 2) as u8);
+                        }
                             state.viewer_zoom.set(1.0);
                             state.viewer_rotate.set(0);
                         })
@@ -4570,7 +4923,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         }
         col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list)
     } else if s.view_mode.get() == 2 {
-        let mut map = col().key("map-view").w_full().grow(1.0).min_h(0.0).fill(rune::oklch(0.10, 0.003, 270.0)).center().gap(8.0);
+        let mut map = col().key("map-view").w_full().grow(1.0).min_h(0.0).fill(ui_map_view_bg()).center().gap(8.0);
         if let Some(image) = s.map_images.first() {
             let mut img = rune::el().w(640.0).h(420.0).role("img");
             img = img.pixels_fit(image.pixels(), SurfaceFit::Fit);
@@ -4623,7 +4976,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         )
         .child(ui_label("预览", 10.5, 500.0, ui_muted()));
     if let Some(record) = &sel {
-        let idx = selected_file.min(s.thumb_paths.len().saturating_sub(1));
+        let idx = selected_file.min(s.thumb_paths.borrow().len().saturating_sub(1));
         info = info.child(
             col()
                 .w_full()
@@ -4717,7 +5070,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .h_full()
             .fill(ui_bg())
             .child(shell)
-            .child(rune::el().key("dialog-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(rune::oklch(0.02, 0.0, 0.0)).opacity(0.55))
+            .child(rune::el().key("dialog-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(ui_overlay()).opacity(if ui_light() { 0.35 } else { 0.55 }))
             .child(lap_dialog(s).absolute(if dlg == 4 { 290.0 } else { 430.0 }, if dlg == 4 { 38.0 } else { 130.0 }))
     } else {
         let mut root = col()
@@ -4973,7 +5326,7 @@ fn legacy_text_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .key("open-thumbs")
                 .role("dialog-trigger")
                 .on_press(|state: &mut AppState| {
-                    *state.thumb_status.borrow_mut() = match state.cache_root.as_ref().as_ref() {
+                    *state.thumb_status.borrow_mut() = match state_cache_root(state).as_ref() {
                         Some(root) => {
                             let s = lap_core::thumbnail_cache_stats(root, "default");
                             format!("files={} bytes={}", s.files, s.bytes)
@@ -5558,9 +5911,7 @@ fn legacy_text_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     "theme=Official Lap default xmp_auto_writeback={} db={} cache_root={} updater=disabled_until_configured",
                     s.xmp_auto_writeback.get(),
                     s.db_path.borrow().display(),
-                    s.cache_root
-                        .as_ref()
-                        .as_ref()
+                    state_cache_root(s)
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "default".to_string())
                 ),
@@ -5921,7 +6272,8 @@ fn legacy_text_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .gap(4.0)
                     .child(text(format!("#{} {}", record.id, record.name)));
                 let mut shown = false;
-                if let Some(path) = s.thumb_paths.get(i).and_then(|path| path.as_ref()) {
+                let legacy_paths = s.thumb_paths.borrow();
+                if let Some(path) = legacy_paths.get(i).and_then(|path| path.as_ref()) {
                     let mut cache = s.thumb_cache.borrow_mut();
                     let loaded = cache.entry(path.clone()).or_insert_with(|| {
                         for candidate in [path.clone(), path.with_extension("png")] {
@@ -6008,6 +6360,19 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
     }
     poll_slideshow(s, clock, tx);
     if s.window_mode {
+        if let Some(progress) = s.ai_progress.borrow().clone() {
+            let (version, running) = {
+                let p = progress.lock().unwrap();
+                (p.version, p.running)
+            };
+            if running {
+                tx.wake_after(Duration::from_millis(100));
+            }
+            if version != s.ai_seen_version.get() {
+                s.ai_seen_version.set(version);
+                return true;
+            }
+        }
         // Interactive window: Rune's window loop drives video/frames and lifetime;
         // never run the headless 20s/120s watchdogs or continuous after_presented polling.
         // Mirror AVFoundation playhead into PlaybackState while playing.
@@ -8703,7 +9068,7 @@ fn main() {
             lap_core::thumb_cache_path(root, &cli.library_id, album_id, key, "jpg").ok()
         })
         .collect();
-    let state_thumb_paths: Rc<Vec<Option<PathBuf>>> = Rc::new(thumb_paths);
+    let state_thumb_paths: Rc<RefCell<Vec<Option<PathBuf>>>> = Rc::new(RefCell::new(thumb_paths));
     let state_thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>> =
         Rc::new(RefCell::new(std::collections::HashMap::new()));
     let all_records: Rc<RefCell<Vec<FileRecord>>> = Rc::new(RefCell::new(records.clone()));
@@ -8717,8 +9082,8 @@ fn main() {
         .as_ref()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .unwrap_or_default();
-    let xmp_default = initial_settings_body.contains("\"xmp_auto_writeback\":true");
-    let saved_view_list = initial_settings_body.contains("\"view\":\"list\"");
+    let xmp_default = saved_value(&initial_settings_body, "xmp_auto_writeback").is_some_and(|v| v == "true");
+    let saved_view_list = saved_value(&initial_settings_body, "view").is_some_and(|v| v == "list");
     let saved_nav = saved_usize(&initial_settings_body, "sidebar").unwrap_or(0);
     let saved_filter = saved_usize(&initial_settings_body, "filter").unwrap_or(0);
     let saved_sort = saved_usize(&initial_settings_body, "sort").unwrap_or(0);
@@ -8733,13 +9098,13 @@ fn main() {
     let saved_rotate = saved_value(&initial_settings_body, "rotate")
         .and_then(|v| v.parse::<i32>().ok())
         .unwrap_or(0);
-    let saved_compare = initial_settings_body.contains("\"compare\":true");
+    let saved_compare = saved_value(&initial_settings_body, "compare").is_some_and(|v| v == "true");
     let state_settings_file = settings_file_path.clone().map(Rc::new);
     let initial_db_dir = config_get(&initial_settings_body, "db_storage_dir");
     let initial_cache_dir = config_get(&initial_settings_body, "thumbnail_cache_dir");
-    let light_default = initial_settings_body.contains("\"appearance\":\"light\"");
+    let light_default = saved_value(&initial_settings_body, "appearance").is_some_and(|v| v == "light");
     LIGHT_THEME.store(light_default, std::sync::atomic::Ordering::Relaxed);
-    let viewer_original_default = !initial_settings_body.contains("\"viewer_original\":false");
+    let viewer_original_default = saved_value(&initial_settings_body, "viewer_original").map(|v| v != "false").unwrap_or(true);
     let grid_default = saved_value(&initial_settings_body, "grid_size")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(210.0);
@@ -9014,7 +9379,8 @@ fn main() {
             model_dir: model_dir_init,
             model_status: RefCell::new("not refreshed".to_string()),
             thumb_status: RefCell::new("not refreshed".to_string()),
-            cache_root: Rc::new(cli.cache_root.clone()),
+            cache_root: Rc::new(RefCell::new(cli.cache_root.clone())),
+            library_id: Rc::from(cli.library_id.clone()),
             thumb_size: Cell::new(1),
             histogram: state_histogram.clone(),
             compare_mode: Cell::new(saved_compare),
@@ -9047,6 +9413,9 @@ fn main() {
                     .unwrap_or_else(|_| PathBuf::from("/tmp/lap-rune-move-dest")),
             ),
             thumb_paths: state_thumb_paths.clone(),
+            viewer_culling: Cell::new(0),
+            ai_progress: RefCell::new(None),
+            ai_seen_version: Cell::new(0),
             thumb_cache: state_thumb_cache.clone(),
             image_cache: image_cache.clone(),
             sidebar: sidebar_lines_init.clone(),

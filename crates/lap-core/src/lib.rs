@@ -3745,6 +3745,27 @@ fn grouped_text_counts(conn: &rusqlite::Connection, table: &str, expr: &str) -> 
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+pub fn album_file_ids(db_path: &std::path::Path, album_id: i64) -> Result<Vec<i64>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn.prepare("SELECT id FROM afiles WHERE album_id=?1 ORDER BY name COLLATE NOCASE, id").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([album_id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn camera_file_ids(db_path: &std::path::Path, camera: &str) -> Result<Vec<i64>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn.prepare("SELECT id FROM afiles WHERE trim(COALESCE(e_make,'') || ' ' || COALESCE(e_model,'')) = ?1 ORDER BY name COLLATE NOCASE, id").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([camera], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn lens_file_ids(db_path: &std::path::Path, lens: &str) -> Result<Vec<i64>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn.prepare("SELECT id FROM afiles WHERE trim(COALESCE(e_lens_make,'') || ' ' || COALESCE(e_lens_model,'')) = ?1 ORDER BY name COLLATE NOCASE, id").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([lens], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
 pub fn camera_info(db_path: &std::path::Path) -> Result<Vec<(String, u64)>, String> {
     let conn = read_only_conn(db_path)?;
     grouped_text_counts(&conn, "afiles", "COALESCE(NULLIF(e_make,''),'') || ' ' || COALESCE(NULLIF(e_model,''),'')")
@@ -4283,10 +4304,12 @@ impl XmpSidecar {
         };
         let mut out = XmpFields::default();
         if let Some(v) = attr("lap:Favorite") {
-            out.favorite = Some(v == "true");
+            out.favorite = Some(matches!(v.to_ascii_lowercase().as_str(), "true" | "1"));
         }
         if let Some(v) = attr("xmp:Rating") {
-            out.rating = v.parse::<u8>().ok().filter(|v| *v <= 5);
+            let n = v.parse::<i32>().ok();
+            out.rating = n.map(|n| if n < 0 { 0 } else { n.min(5) as u8 });
+            if n == Some(-1) && out.culling_flag.is_none() { out.culling_flag = Some(2); }
         }
         if let Some(v) = attr("xmpDM:pick") {
             out.culling_flag = match v.as_str() {
@@ -4341,14 +4364,19 @@ impl XmpSidecar {
         };
         let mut attrs = String::new();
         if let Some(v) = fields.favorite {
-            attrs.push_str(&format!(" lap:Favorite=\"{v}\""));
+            attrs.push_str(&format!(" lap:Favorite=\"{}\"", if v { "True" } else { "False" }));
         }
         if let Some(v) = fields.rating {
-            attrs.push_str(&format!(" xmp:Rating=\"{v}\""));
+            let exported = if v == 0 && fields.culling_flag == Some(2) { "-1".to_string() } else { v.to_string() };
+            attrs.push_str(&format!(" xmp:Rating=\"{exported}\""));
         }
         if let Some(v) = fields.culling_flag {
             let pick = match v { 1 => "1", 2 => "-1", _ => "0" };
             attrs.push_str(&format!(" xmpDM:pick=\"{pick}\""));
+            if v == 1 || v == 2 {
+                attrs.push_str(&format!(" xmpDM:good=\"{}\"", if v == 1 { "True" } else { "False" }));
+            }
+            attrs.push_str(&format!(" darktable:rejected=\"{}\"", if v == 2 { "1" } else { "0" }));
         }
         let mut body = String::new();
         if let Some(description) = &fields.description {
@@ -4368,7 +4396,7 @@ impl XmpSidecar {
             "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
 <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
-  <rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:xmpDM=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:lap=\"https://github.com/julyx10/lap/ns/1.0/\"{attrs}>{body}</rdf:Description>\n\
+  <rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:xmpDM=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:lap=\"https://github.com/julyx10/lap/ns/1.0/\" xmlns:darktable=\"http://darktable.sf.net/\"{attrs}>{body}</rdf:Description>\n\
  </rdf:RDF>\n\
 </x:xmpmeta>\n\
 <?xpacket end=\"w\"?>"
@@ -5391,6 +5419,20 @@ pub fn ai_install_model(
 /// Download an AI model over an injectable HTTP (or file://) URL seam.
 /// Saves to `model_dir/name` atomically; cancellation or validation failure
 /// removes the temp file and leaves any existing destination untouched.
+pub fn ai_model_total_size(base_or_url: &str, name: &str) -> Option<u64> {
+    let suffix = format!("/{name}");
+    let is_full = (base_or_url.starts_with("http://")
+        || base_or_url.starts_with("https://")
+        || base_or_url.starts_with("file://"))
+        && base_or_url.ends_with(&suffix);
+    let url = if is_full { base_or_url.to_string() } else { format!("{}/{}", base_or_url.trim_end_matches('/'), name) };
+    if let Some(path) = url.strip_prefix("file://") {
+        return std::fs::metadata(path).ok().map(|m| m.len());
+    }
+    ureq::head(&url).call().ok()
+        .and_then(|r| r.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()))
+}
+
 pub fn ai_download_model_url<F>(
     base_or_url: &str,
     model_dir: &std::path::Path,
