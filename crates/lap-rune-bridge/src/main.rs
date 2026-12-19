@@ -1376,6 +1376,7 @@ struct AppState {
     job_status: Rc<RefCell<String>>,
     finished: Cell<bool>,
     script_mode: bool,
+    window_mode: bool,
     images: Rc<Vec<Image>>,
     video: Option<Player>,
     video_poster: Option<Image>,
@@ -2715,8 +2716,40 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     if s.dialog.get() >= 8 {
         column = column.child(quick_new_dialog(s));
     }
+    column = column.child(filter_bar);
+    {
+        let playback = s.playback.borrow();
+        column = column.child(text(format!(
+            "PlaybackState: pos={}/{}ms playing={} progress={:.2}",
+            playback.position_ms,
+            playback.duration_ms,
+            playback.playing,
+            playback.progress()
+        )));
+    }
+    if let Some(video) = &s.video {
+        if let Some(poster) = &s.video_poster {
+            let mut p = rune::el().w(320.0).h(180.0).role("video-poster");
+            p = p.pixels_fit(poster.pixels(), SurfaceFit::Fit);
+            column = column.child(p);
+        }
+        let media = rune::el()
+            .key("motion-video")
+            .role("video")
+            .w(320.0)
+            .h(180.0)
+            .video(video, SurfaceFit::Fit);
+        column = column.child(media);
+        column = column.child(text(format!(
+            "Video: {:?} t={:.2}s dur={:.2}s muted={} poster={}",
+            video.state(),
+            video.time(),
+            video.duration().unwrap_or(0.0),
+            video.muted(),
+            s.video_poster.is_some()
+        )));
+    }
     column = column
-        .child(filter_bar)
         .child(toolbar)
         .child(text(format!("Results: {visible_count}")))
         .child(viewer);
@@ -3201,38 +3234,6 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         }
         column = column.child(live_row);
     }
-    {
-        let playback = s.playback.borrow();
-        column = column.child(text(format!(
-            "PlaybackState: pos={}/{}ms playing={} progress={:.2}",
-            playback.position_ms,
-            playback.duration_ms,
-            playback.playing,
-            playback.progress()
-        )));
-    }
-    if let Some(video) = &s.video {
-        if let Some(poster) = &s.video_poster {
-            let mut p = rune::el().w(320.0).h(180.0).role("video-poster");
-            p = p.pixels_fit(poster.pixels(), SurfaceFit::Fit);
-            column = column.child(p);
-        }
-        let media = rune::el()
-            .key("motion-video")
-            .role("video")
-            .w(320.0)
-            .h(180.0)
-            .video(video, SurfaceFit::Fit);
-        column = column.child(media);
-        column = column.child(text(format!(
-            "Video: {:?} t={:.2}s dur={:.2}s muted={} poster={}",
-            video.state(),
-            video.time(),
-            video.duration().unwrap_or(0.0),
-            video.muted(),
-            s.video_poster.is_some()
-        )));
-    }
     if let Some(vp) = s.map_vp.borrow().as_ref() {
         let (cx, cy) = vp.center_tile();
         column = column.child(text(format!(
@@ -3377,6 +3378,11 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(50));
     }
     poll_slideshow(s, clock, tx);
+    if s.window_mode {
+        // Interactive window: Rune's window loop drives video/frames and lifetime;
+        // never run the headless 20s/120s watchdogs or continuous after_presented polling.
+        return false;
+    }
     if s.bench_scroll {
         if !s.finished.get() && clock > 120.0 {
             s.finished.set(true);
@@ -6279,6 +6285,7 @@ fn main() {
             job_status: state_job_status.clone(),
             finished: Cell::new(false),
             script_mode,
+            window_mode: cli.window,
             images: state_images.clone(),
             video: state_video.clone(),
             video_poster: state_video_poster.clone(),
