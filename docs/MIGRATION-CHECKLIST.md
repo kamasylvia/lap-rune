@@ -11,14 +11,14 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 3. 查看器 | 5 | 10 | 0 | 0 |
 | 4. 搜索 | 2 | 2 | 2 | 0 |
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
-| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 10 | 20 | 41 | 0 |
+| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 13 | 58 | 0 | 0 |
 | 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 10 | 6 | 0 |
 | 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 12 | 19 | 7 | 0 |
 | 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 1 | 2 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 4 | 5 | 1 | 0 |
 | 12. 关于 / 更新 / 发布 | 1 | 2 | 1 | 2 |
-| **Total** | **49** | **96** | **65** | **2** |
+| **Total** | **52** | **134** | **24** | **2** |
 
 ## Per-batch gate (mandatory)
 
@@ -105,69 +105,69 @@ Every UI/parity batch must: (1) update the affected rows in this file with curre
 
 ## 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`）
 
-Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Advanced 6, Shortcuts 7, About 8. Lap Rune currently renders the expanded settings as one scrollable dialog (rows below), not Lap tab layout. Persistence keys are Lap's keys where migrated; Rune-owned keys are marked.
+Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Advanced 6, Shortcuts 7, About 8. Lap Rune now renders Lap's 9 real tabs (`settings-tab-0..8`: 通用/浏览/查看器/RAW/元数据/搜索/高级/快捷键/关于) inside the scrollable settings dialog; active tab persisted as `settings_tab`. Real-window screenshots: `/tmp/settings-tab-{0-general,1-grid,2-viewer,3-raw,4-metadata,5-search,6-advanced,7-shortcuts,8-about}.png`, light `/tmp/settings-tab-general-light-font.png`, advanced map token `/tmp/settings-tab-advanced-token.png`. Persistence fixture `/tmp/settings-tabs.json` verified `appearance:light`, `font_scale:1.10`, `face_enabled:"true"`, `default_creator:"Rune Author"`, `map_token:"tok-test"`, `settings_tab:6`. Stored-only rows (marked PARTIAL) have real selectors/inputs persisted in `settings_extra` and explanatory labels where network/model/UI effect is not wired; no fake behavior claimed.
 
 | ID | Lap setting / label | Default | Persistence key | Effect | Lap Rune status / evidence |
 |---|---|---|---|---|---|
-| SET-01 | Settings tabs (General/Grid/Viewer/RAW/Metadata/Search/Advanced/Shortcuts/About) | tabIndex 0 | `settings.tabIndex` | tab navigation | PARTIAL: single scroll body in dialog; rows grouped by headings; no Lap 9-tab nav. |
-| SET-02 | Language (`language`) | `en` | `settings.language` | UI locale | MISSING: Chinese-only UI; no locale switch. |
-| SET-03 | `languageInitialized` | false | `settings.languageInitialized` | first-run language init | MISSING (no language system). |
-| SET-04 | Date/time format (`dateTimeFormat`) | 0 follow system | `settings.dateTimeFormat` | date formatting locale | MISSING; dates use fixed formatter. |
+| SET-01 | Settings tabs (General/Grid/Viewer/RAW/Metadata/Search/Advanced/Shortcuts/About) | tabIndex 0 | `settings_tab` (Rune) | tab navigation | DONE: 9 real Lap tabs (`settings-tab-0..8`) rendered with active highlight; tab persisted (`settings_tab`) and restored on restart; screenshots `/tmp/settings-tab-0-general.png` .. `/tmp/settings-tab-8-about.png`. |
+| SET-02 | Language (`language`) | `en` | `language` (Rune) | UI locale | PARTIAL: `settings-language` selector persists 8 locale choices; UI strings remain Chinese (explanatory label); no locale catalog migration. |
+| SET-03 | `languageInitialized` | false | `language_initialized` (Rune) | first-run language init | PARTIAL: key stored in settings_extra; language selection exists; no system-language first-run init. |
+| SET-04 | Date/time format (`dateTimeFormat`) | 0 follow system | `date_time_format` (Rune) | date formatting locale | PARTIAL: `settings-date_time_format` selector persists follow-system/follow-language; fixed date_string formatter still used. |
 | SET-05 | Appearance (`appearance`) | 1 dark | `appearance` (Rune) | light/dark/system | PARTIAL: light/dark pill persisted (`settings-theme`); follow-system missing; light screenshots `/tmp/lap-rune-light-*.png`. |
-| SET-06 | Light theme (`lightThemeId`) | `light` | `settings.lightThemeId` | theme selection | MISSING: official default palette only. |
-| SET-07 | Dark theme (`darkThemeId`) | `dark` | `settings.darkThemeId` | theme selection | MISSING: official default palette only. |
-| SET-08 | `customThemes` / ThemeEditor | `{}` | `settings.customThemes` | per-theme color overrides | MISSING: no theme editor dialog. |
-| SET-09 | Font scale (`scale`) | 1 | `settings.scale` | root font-size scale | MISSING; fixed sizes. |
-| SET-10 | Show tooltips (`showToolTip`) | true | `settings.showToolTip` | hover tooltip | MISSING (see SHELL-08). |
+| SET-06 | Light theme (`lightThemeId`) | `light` | `light_theme_id` (Rune) | theme selection | PARTIAL: selector stores `Lap 默认` only; no additional light theme catalog. |
+| SET-07 | Dark theme (`darkThemeId`) | `dark` | `dark_theme_id` (Rune) | theme selection | PARTIAL: selector stores `Lap 默认` only; no additional dark theme catalog. |
+| SET-08 | `customThemes` / ThemeEditor | `{}` | `custom_themes` (Rune) | per-theme color overrides | PARTIAL: selector present + key stored (`未编辑`); no theme editor dialog. |
+| SET-09 | Font scale (`scale`) | 1 | `font_scale` (Rune) | root font-size scale | DONE: `settings-font-scale` cycles 0.8..1.2, updates `FONT_SCALE_BITS` applied to `ui_label` (observable 1.1×); persisted `font_scale:1.10`, restart label `1.1×`; light screenshot `/tmp/settings-tab-general-light-font.png`. Labels only (text inputs fixed size) noted. |
+| SET-10 | Show tooltips (`showToolTip`) | true | `show_tool_tip` (Rune) | hover tooltip | PARTIAL: toggle persists in settings_extra; hover tooltip layer not implemented. |
 | SET-11 | Display status bar (`showStatusBar`) | true | `show_status_bar` (Rune) | hides/shows status bar | DONE: `settings-status-bar` toggle persists (`show_status_bar:false`), restart hides status line (`START_HAS_STATUS False`); `/tmp/settings-grid-effect.png` no bottom status bar. |
-| SET-12 | Status bar fields (`statusBarFields`) | null | `settings.statusBarFields` | customize fields | MISSING: fixed count + name only; no customize dialog. |
-| SET-13 | File delete behavior (`fileDeleteBehavior`) | `trash` | `settings.fileDeleteBehavior` | trash vs permanent | PARTIAL: native trash/permanent buttons in delete workflow; no persisted setting row. |
-| SET-14 | `debugMode` | false | `settings.debugMode` | debug diagnostics | MISSING (Lap hides debug UI by default). |
-| SET-15 | Folder sort (`folderSort`) | 0 name asc | `settings.folderSort` | folder tree order | MISSING: tree fixed DB/name order. |
-| SET-16 | Calendar sort (`calendarSort`) | 0 taken asc | `settings.calendarSort` | calendar grouping sort | MISSING. |
-| SET-17 | Tag sort (`tagSort`) | 0 name asc | `settings.tagSort` | tag order | MISSING. |
-| SET-18 | Location sort (`locationSort`) | 0 | `settings.locationSort` | location order | MISSING (Location view not migrated). |
-| SET-19 | Person sort (`personSort`) | 0 | `settings.personSort` | person order | MISSING. |
-| SET-20 | Camera/lens sort (`cameraSort`) | 0 | `settings.cameraSort` | camera order | MISSING. |
-| SET-21 | Show subfolder files (`showSubfolderFiles`) | false | `settings.showSubfolderFiles` | include subfolder files | MISSING. |
-| SET-22 | Group RAW+JPEG (`groupRawJpegPairs`) | false | `settings.groupRawJpegPairs` | raw pairing display | PARTIAL: raw_jpeg_pairs scan/index exists; no grouping display/setting row. |
-| SET-23 | RAW pair display source (`rawPairDisplaySource`) | `jpeg` | `settings.rawPairDisplaySource` | jpeg/raw when grouped | MISSING. |
-| SET-24 | RAW preview source (`rawPreviewSource`) | `embedded` | `settings.rawPreviewSource` | embedded/rendered/brightened | PARTIAL: embedded/preview seam + RAW proxy; no selector persisted. |
-| SET-25 | Thumbnail quality (`thumbnailSize`) | 512 | `settings.thumbnailSize` | 256/512/1024 quality | PARTIAL: `settings-thumb-size` cycles view size 150/210/270/330px (persisted `grid_size`), not quality presets. |
-| SET-26 | Map provider (`mapProvider`) | `global` | `settings.mapProvider` | global/Tianditu | MISSING: offline tiles only. |
-| SET-27 | Tianditu token (`tiandituToken`) | `''` | `settings.tiandituToken` | map auth token | MISSING. |
-| SET-28 | Map marker size (`mapMarkerSize`) | 64 | `settings.mapMarkerSize` | map pin size | MISSING (fixed pin size). |
-| SET-29 | Map theme (`mapTheme`) | 0 standard | `settings.mapTheme` | standard/satellite | MISSING. |
+| SET-12 | Status bar fields (`statusBarFields`) | null | `status_bar_fields` (Rune) | customize fields | PARTIAL: selector stores `默认`; fixed count + name still rendered; no customize dialog. |
+| SET-13 | File delete behavior (`fileDeleteBehavior`) | `trash` | `file_delete_behavior` (Rune) | trash vs permanent | PARTIAL: selector persists 移到回收站/永久删除; delete dialog still offers both buttons (setting not yet defaulting the confirm). |
+| SET-14 | `debugMode` | false | `debug_mode` (Rune) | debug diagnostics | PARTIAL: toggle persists; diagnostics UI not wired (CLI `--diagnostics`). |
+| SET-15 | Folder sort (`folderSort`) | 0 name asc | `folder_sort` (Rune) | folder tree order | PARTIAL: selector persists 4 modes; folder tree order still fixed. |
+| SET-16 | Calendar sort (`calendarSort`) | 0 taken asc | `calendar_sort` (Rune) | calendar grouping sort | PARTIAL: selector persists 6 modes; calendar grouping order not applied yet. |
+| SET-17 | Tag sort (`tagSort`) | 0 name asc | `tag_sort` (Rune) | tag order | PARTIAL: selector persists 4 modes; tag rail order not applied yet. |
+| SET-18 | Location sort (`locationSort`) | 0 | `location_sort` (Rune) | location order | PARTIAL: selector persists 4 modes; Location view not migrated. |
+| SET-19 | Person sort (`personSort`) | 0 | `person_sort` (Rune) | person order | PARTIAL: selector persists 4 modes; people order not applied yet. |
+| SET-20 | Camera/lens sort (`cameraSort`) | 0 | `camera_sort` (Rune) | camera order | PARTIAL: selector persists 4 modes; camera/lens order not applied yet. |
+| SET-21 | Show subfolder files (`showSubfolderFiles`) | false | `show_subfolder_files` (Rune) | include subfolder files | PARTIAL: toggle persists; subfolder file inclusion behavior not wired. |
+| SET-22 | Group RAW+JPEG (`groupRawJpegPairs`) | false | `group_raw_pairs` (Rune) | raw pairing display | PARTIAL: toggle persists (`group_raw_pairs`); raw_jpeg_pairs scan/index exists; grid pairing grouping still not wired. |
+| SET-23 | RAW pair display source (`rawPairDisplaySource`) | `jpeg` | `raw_pair_display_source` (Rune) | jpeg/raw when grouped | PARTIAL: selector persists JPEG/RAW; grid pairing display not wired. |
+| SET-24 | RAW preview source (`rawPreviewSource`) | `embedded` | `raw_preview_source` (Rune) | embedded/rendered/brightened | PARTIAL: selector persists 嵌入/渲染/提亮; decoder path still embedded/proxy. |
+| SET-25 | Thumbnail quality (`thumbnailSize`) | 512 | `thumbnail_quality` + `grid_size` (Rune) | 256/512/1024 quality | PARTIAL: `settings-thumbnail_quality` selector persists 256/512/1024 with explanatory label; cache thumbs remain 256px; grid display size `grid_size` persists separately. |
+| SET-26 | Map provider (`mapProvider`) | `global` | `map_provider` (Rune) | global/Tianditu | PARTIAL: selector persists 全局(离线)/天地图(未联网)+explanatory label; provider tile network not implemented. |
+| SET-27 | Tianditu token (`tiandituToken`) | `''` | `map_token` (Rune) | map auth token | PARTIAL: `settings-map-token-apply` TextEdit+apply persists non-empty `map_token` verified (`/tmp/settings-tab-advanced-token.png`); network tiles not implemented. |
+| SET-28 | Map marker size (`mapMarkerSize`) | 64 | `map_marker_size` (Rune) | map pin size | PARTIAL: selector persists 4 presets; map pin size not applied yet. |
+| SET-29 | Map theme (`mapTheme`) | 0 standard | `map_theme` (Rune) | standard/satellite | PARTIAL: selector persists 标准/卫星(离线); no satellite tiles. |
 | SET-30 | Grid size position (`grid.sizePosition`) | 0 | `settings.grid.sizePosition` | zoom slider | PARTIAL: toolbar +/- grid size 150–330 persisted (`grid_size`); no slider. |
-| SET-31 | Grid style (`grid.style`) | 0 card | `settings.grid.style` | card/tile/justified/masonry | PARTIAL: grid/list/map mode only; no styles. |
+| SET-31 | Grid style (`grid.style`) | 0 card | `grid_style` (Rune) | card/tile/justified/masonry | PARTIAL: selector persists 4 styles; grid still renders standard grid (list is separate view toggle). |
 | SET-32 | Grid view mode (`grid.viewMode`) | `grid` | `settings.grid.viewMode` | grid/filmstrip/map | PARTIAL: grid/list/map toggle; list is not Lap filmstrip. |
 | SET-33 | Grid scaling (`grid.scaling`) | 1 Crop to Fill | `grid_scaling` (Rune) | Fit/Fill/Stretch thumbs | PARTIAL: `settings-grid-scaling` wired + persists (`grid_scaling:2`), restart label `拉伸` verified; pixel crop difference not separately measured (blank thumbnail fixture). |
 | SET-34 | Thumbnail corners (`grid.thumbnailCorners`) | 0 follow theme | `grid_square_corners` (Rune) | square vs rounded corners | DONE: `settings-grid-corners` wired + persists (`grid_square_corners:true`), restart label `直角`; `/tmp/settings-grid-effect.png` shows square tile corners. |
 | SET-35 | Grid spacing (`grid.spacing`) | 1 Comfortable | `grid_spacing` (Rune) | 6/10/14 gap + stride | DONE: `settings-grid-spacing` wired + persists (`grid_spacing:2`), restart label `宽松`; `/tmp/settings-grid-effect.png` shows wide 14px gaps/stride. |
-| SET-36 | Primary grid label (`grid.labelPrimary`) | 1 Name | `settings.grid.labelPrimary` | card label | PARTIAL: name always shown; not selectable. |
-| SET-37 | Secondary grid label (`grid.labelSecondary`) | 3 Dimension | `settings.grid.labelSecondary` | secondary label | MISSING: no grid dimension label/selector. |
-| SET-38 | Thumbnail badge (`grid.thumbnailBadge`) | 0 empty | `settings.grid.thumbnailBadge` | format/ISO/shutter/etc badge | PARTIAL: star/favorite badges only; no selector. |
-| SET-39 | Hover info tooltip (`grid.hoverInfoTooltip`) | false | `settings.grid.hoverInfoTooltip` | tooltip on grid hover | MISSING. |
-| SET-40 | Filmstrip preview position (`grid.previewPosition`) | 1 bottom | `settings.grid.previewPosition` | viewer preview placement | MISSING. |
-| SET-41 | Viewer fit mode (`imageFitMode`) | `fit` | `settings.imageFitMode` | fit/shrink | PARTIAL: viewer fits via SurfaceFit; no selector. |
-| SET-42 | Mouse wheel mode (`mouseWheelMode`) | 1 zoom | `settings.mouseWheelMode` | wheel prev/next vs zoom | MISSING: wheel scrolls grid; viewer wheel mode not configurable. |
-| SET-43 | Slideshow interval (`slideShowInterval`) | 1s | `settings.slideShowInterval` | 1/3/5/10/30/60s | PARTIAL: env `LAP_RUNE_SLIDESHOW_MS`/default 1000ms; no setting row. |
-| SET-44 | Slideshow transition (`slideShowTransition`) | 0 Slide | `settings.slideShowTransition` | Slide/Fade/None | MISSING. |
-| SET-45 | Navigator view mode (`navigatorViewMode`) | 0 Auto | `settings.navigatorViewMode` | Auto/Always/Hide | MISSING. |
-| SET-46 | Navigator view size (`navigatorViewSize`) | 240 | `settings.navigatorViewSize` | 160/240/320/400 | MISSING. |
-| SET-47 | Navigator sharpness grid (`navigatorSharpnessGrid`) | false | `settings.navigatorSharpnessGrid` | grid overlay | MISSING. |
+| SET-36 | Primary grid label (`grid.labelPrimary`) | 1 Name | `grid_label_primary` (Rune) | card label | PARTIAL: selector persists 无/文件名; tile still always shows name. |
+| SET-37 | Secondary grid label (`grid.labelSecondary`) | 3 Dimension | `grid_label_secondary` (Rune) | secondary label | PARTIAL: selector persists 无/名称/尺寸; tile secondary label rendering not wired yet. |
+| SET-38 | Thumbnail badge (`grid.thumbnailBadge`) | 0 empty | `thumbnail_badge` (Rune) | format/ISO/shutter/etc badge | PARTIAL: selector persists 7 choices + explanatory label; tile still shows star/favorite badges only. |
+| SET-39 | Hover info tooltip (`grid.hoverInfoTooltip`) | false | `hover_info_tooltip` (Rune) | tooltip on grid hover | PARTIAL: toggle persists; hover tooltip layer not wired. |
+| SET-40 | Filmstrip preview position (`grid.previewPosition`) | 1 bottom | `preview_position` (Rune) | viewer preview placement | PARTIAL: selector persists 顶部/底部/左侧/右侧; preview stays bottom. |
+| SET-41 | Viewer fit mode (`imageFitMode`) | `fit` | `image_fit_mode` (Rune) | fit/shrink | PARTIAL: selector persists 适应/仅缩小; viewer still uses fixed SurfaceFit::Fit. |
+| SET-42 | Mouse wheel mode (`mouseWheelMode`) | 1 zoom | `mouse_wheel_mode` (Rune) | wheel prev/next vs zoom | PARTIAL: selector persists 上一张/缩放; viewer wheel behavior not wired. |
+| SET-43 | Slideshow interval (`slideShowInterval`) | 1s | `slideshow_interval_ms` (Rune) | 1/3/5/10/30/60s | PARTIAL: `settings-slideshow-interval` row wired to `slideshow_interval_ms: Cell<u64>` (poll_slideshow uses it) + persists; live tick/timeout not separately observed. |
+| SET-44 | Slideshow transition (`slideShowTransition`) | 0 Slide | `slideshow_transition` (Rune) | Slide/Fade/None | PARTIAL: selector persists 3 modes; transition animation not wired. |
+| SET-45 | Navigator view mode (`navigatorViewMode`) | 0 Auto | `navigator_view_mode` (Rune) | Auto/Always/Hide | PARTIAL: selector persists 3 modes; navigator panel not wired. |
+| SET-46 | Navigator view size (`navigatorViewSize`) | 240 | `navigator_view_size` (Rune) | 160/240/320/400 | PARTIAL: selector persists 4 sizes; navigator panel not wired. |
+| SET-47 | Navigator sharpness grid (`navigatorSharpnessGrid`) | false | `navigator_sharpness_grid` (Rune) | grid overlay | PARTIAL: toggle persists; navigator panel not wired. |
 | SET-48 | Viewer background (`viewBackground`) | 0 default | `view_background` (Rune) | theme/black/grays/white | DONE: `settings-viewer-bg` wired + persists (`view_background:1`), restart label `黑色`; `/tmp/caption-bg-black.png` shows black canvas while caption strip stays outside image area. |
-| SET-49 | Auto-play video (`autoPlayVideo`) | true | `settings.autoPlayVideo` | auto play on open | MISSING: manual play only. |
+| SET-49 | Auto-play video (`autoPlayVideo`) | true | `auto_play_video` (Rune) | auto play on open | PARTIAL: toggle persists; viewer open still manual play only. |
 | SET-50 | Loop video (`loopVideo`) | false | `video_loop` (Rune) | Player looping | PARTIAL: `settings-video-loop` wired + persists (`video_loop:true`), restart label `开`; `Player::set_looping` initialized/toggled; live looping playback frame not separately observed. |
-| SET-51 | External apps image/video (`externalApps`) | empty | `settings.externalApps` | default app mapping | MISSING UI: only `LAP_RUNE_OPEN_PROGRAM` seam. |
-| SET-52 | Image search model (`imageSearch.model`) | 0 English | `settings.imageSearch.model` | default/multilingual model | MISSING: bundled model only; no selector/download UI (`settings-ai-download` downloads required 5 models, not multilingual image-search model). |
-| SET-53 | Image search threshold (`imageSearch.thresholdIndex`) | 2 Standard | `settings.imageSearch.thresholdIndex` | similarity cutoff | MISSING. |
-| SET-54 | Similar-photo grouping threshold (`similarPhotos.groupingThresholdIndex`) | 1 Strict | `settings.similarPhotos.groupingThresholdIndex` | grouping strictness | MISSING. |
-| SET-55 | Face recognition enabled (`face.enabled`) | false | `settings.face.enabled` | enable face search | PARTIAL: face detection/embedding backend; no toggle (MISSING row). |
-| SET-56 | Face cluster threshold (`face.clusterThresholdIndex`) | 2 Medium | `settings.face.clusterThresholdIndex` | cluster cutoff | MISSING. |
-| SET-57 | Import XMP sidecars (`importXmpSidecars`) | true | `settings.importXmpSidecars` | sidecar import | PARTIAL: XMP import seam/dialog helpers; no setting row. |
-| SET-58 | Default creator (`defaultCreator`) | `''` | `settings.defaultCreator` | metadata default | MISSING. |
-| SET-59 | Default copyright (`defaultCopyright`) | `''` | `settings.defaultCopyright` | metadata default | MISSING. |
+| SET-51 | External apps image/video (`externalApps`) | empty | `external_apps` (Rune) | default app mapping | PARTIAL: stored placeholder only; no editor/list UI; only `LAP_RUNE_OPEN_PROGRAM` seam. |
+| SET-52 | Image search model (`imageSearch.model`) | 0 English | `image_search_model` (Rune) | default/multilingual model | PARTIAL: selector persists 默认(英文)/多语言(未下载)+explanatory label; multilingual model download/search not wired. |
+| SET-53 | Image search threshold (`imageSearch.thresholdIndex`) | 2 Standard | `image_search_threshold` (Rune) | similarity cutoff | PARTIAL: selector persists 4 cutoffs; semantic search still fixed cutoff. |
+| SET-54 | Similar-photo grouping threshold (`similarPhotos.groupingThresholdIndex`) | 1 Strict | `similar_group_threshold` (Rune) | grouping strictness | PARTIAL: selector persists 4 levels; similar scan grouping not wired. |
+| SET-55 | Face recognition enabled (`face.enabled`) | false | `face_enabled` (Rune) | enable face search | PARTIAL: toggle wired + persisted (`face_enabled:"true"` in `/tmp/settings-tabs.json`); face scan/search gating not wired yet. |
+| SET-56 | Face cluster threshold (`face.clusterThresholdIndex`) | 2 Medium | `face_cluster_threshold` (Rune) | cluster cutoff | PARTIAL: selector persists 4 levels; face scan threshold not wired. |
+| SET-57 | Import XMP sidecars (`importXmpSidecars`) | true | `import_xmp_sidecars` (Rune) | sidecar import | PARTIAL: toggle persists (`import_xmp_sidecars`); import pipeline still always-on; no gating wired. |
+| SET-58 | Default creator (`defaultCreator`) | `''` | `default_creator` (Rune) | metadata default | PARTIAL: TextEdit+apply persists `default_creator:"Rune Author"` verified; metadata dialog does not prefill yet (explanatory label). |
+| SET-59 | Default copyright (`defaultCopyright`) | `''` | `default_copyright` (Rune) | metadata default | PARTIAL: TextEdit+apply persists; metadata dialog does not prefill yet (explanatory label). |
 | SET-60 | XMP auto-write (Lap runtime `set_xmp_auto_write`) | false | `xmp_auto_writeback` (Rune) | write sidecar on edits | DONE: `settings-xmp`, fixture proof DB/sidecar + off unchanged. |
 | SET-61 | Viewer original preview (Rune-specific seam) | true | `viewer_original` | ffmpeg 1600px original preview | DONE: `settings-viewer-original`; `/tmp/lap-rune-viewer-zoom.png`. |
 | SET-62 | Storage DB path (`advanced.data_storage`) | app default | `db_storage_dir`, `library_path` | live DB switch | DONE: `settings-db-apply` live switch `/tmp/five-db-new/library.db` → 3 files; invalid path rejected; `/tmp/lap-rune-live-storage-switch.png`. |
@@ -176,10 +176,10 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-65 | Database backup/restore (`BackupDialog`, `RestoreDialog`) | — | — | DB backup/restore | PARTIAL: backend backup/restore seam; no settings buttons/dialogs. |
 | SET-66 | One-click official Lap import (`ImportOfficialLapDialog`) | — | `libraries-changed` | import official library copy | DONE: settings row polls official Lap process, disabled while running; backend copy/DB snapshot/cache merge verified prior; owner use pending. |
 | SET-67 | AI required models status/download/cancel | 5 bundled models | — | model status + download progress | DONE: `present=5/5`, in-flight progress screenshot `/tmp/lap-rune-ai-progress.png` (`0.1/1.0 MB 14%`), cancel `/tmp/lap-rune-ai-cancelled.png`, done `/tmp/lap-rune-ai-progress-done.png`, unknown length `/tmp/lap-rune-ai-indeterminate.png`. |
-| SET-68 | Map provider settings UI | — | same as SET-26/27 | provider/token | MISSING. |
-| SET-69 | Diagnostics/debug mode | — | same as SET-14 | debug info | MISSING UI; CLI `--diagnostics` only. |
-| SET-70 | Shortcuts viewer page (`SHORTCUTS`) | — | — | shortcut reference | MISSING: no in-settings shortcut page. |
-| SET-71 | About page (`SettingsAbout.vue`) | — | — | version/commit/license/links | PARTIAL: `关于` shows version/commit/models/DB version; missing build time/license/repo/issues/privacy links. |
+| SET-68 | Map provider settings UI | — | same as SET-26/27 | provider/token | PARTIAL: 浏览 tab provider/marker/theme selectors + 高级 tab token TextEdit/apply all wired/persisted with offline explanatory labels. |
+| SET-69 | Diagnostics/debug mode | — | same as SET-14 | debug info | PARTIAL: 高级 tab debug toggle persists; diagnostics UI still CLI `--diagnostics` only. |
+| SET-70 | Shortcuts viewer page (`SHORTCUTS`) | — | — | shortcut reference | DONE: 快捷键 tab renders Lap reference sections (global/browse/viewer/file/metadata) with key rows; screenshot `/tmp/settings-tab-7-shortcuts.png`; honest note marks partially unwired combos. |
+| SET-71 | About page (`SettingsAbout.vue`) | — | — | version/commit/license/links | PARTIAL: 关于 tab shows version/commit/models/DB/updater-disabled + repo/issues/privacy text; missing build time/license clickable links; screenshot `/tmp/settings-tab-8-about.png`. |
 
 ## 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框
 
@@ -301,7 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
-- `SET-*` — Lap settings surface far larger than Rune dialog; this batch migrates status bar / grid spacing / grid scaling / grid corners / viewer background / video loop; remaining rows explicitly PARTIAL/MISSING above, no claim of full settings parity.
+- `SET-*` — 2026-12-20 tabs batch: real 9 Lap tabs + persisted controls for all SET rows (remaining effect gaps explicitly PARTIAL; settings MISSING count 0, parity still not claimed because 58 rows PARTIAL). Screenshots `/tmp/settings-tab-0-general.png` .. `/tmp/settings-tab-8-about.png`, `/tmp/settings-tab-general-light-font.png`, `/tmp/settings-tab-advanced-token.png`; persistence `/tmp/settings-tabs.json`.
 
 ## Verification evidence index
 

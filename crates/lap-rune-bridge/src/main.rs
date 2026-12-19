@@ -1661,8 +1661,8 @@ fn poll_slideshow(s: &mut AppState, clock: f64, tx: &mut Tx) {
     }
     let next = s.slideshow_next.get();
     if next == 0.0 {
-        s.slideshow_next.set(clock + s.slideshow_interval_ms as f64 / 1000.0);
-        tx.wake_after(Duration::from_millis(s.slideshow_interval_ms));
+        s.slideshow_next.set(clock + s.slideshow_interval_ms.get() as f64 / 1000.0);
+        tx.wake_after(Duration::from_millis(s.slideshow_interval_ms.get()));
         return;
     }
     if clock >= next {
@@ -1674,9 +1674,9 @@ fn poll_slideshow(s: &mut AppState, clock: f64, tx: &mut Tx) {
             }
         }
         s.slideshow_next
-            .set(clock + s.slideshow_interval_ms as f64 / 1000.0);
+            .set(clock + s.slideshow_interval_ms.get() as f64 / 1000.0);
     }
-    tx.wake_after(Duration::from_millis(s.slideshow_interval_ms));
+    tx.wake_after(Duration::from_millis(s.slideshow_interval_ms.get()));
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
@@ -2078,9 +2078,15 @@ struct AppState {
     compare_mode: Cell<bool>,
     af_points: Rc<Vec<(f32, f32)>>,
     af_source: Rc<str>,
+    settings_tab: Cell<u8>,
+    font_scale: Cell<f32>,
+    settings_values: RefCell<std::collections::HashMap<String, String>>,
+    settings_creator_edit: TextEdit,
+    settings_copyright_edit: TextEdit,
+    settings_map_token_edit: TextEdit,
     slideshow_playing: Cell<bool>,
     auto_advance: Cell<bool>,
-    slideshow_interval_ms: u64,
+    slideshow_interval_ms: Cell<u64>,
     slideshow_next: Cell<f64>,
     slideshow_ticks: Cell<u32>,
     video_muted: Cell<bool>,
@@ -2610,8 +2616,13 @@ fn save_ui_state(state: &AppState) -> bool {
     let db_json = state.db_storage_dir.borrow().as_ref().map(|v| json_quoted(v)).unwrap_or_else(|| "null".to_string());
     let cache_json = state.thumbnail_cache_dir.borrow().as_ref().map(|v| json_quoted(v)).unwrap_or_else(|| "null".to_string());
     let library_json = state.library_path.borrow().as_ref().map(|v| json_quoted(v)).unwrap_or_else(|| "null".to_string());
+    let mut extra_json = String::new();
+    for (k, _) in SETTINGS_EXTRA_DEFAULTS {
+        if !extra_json.is_empty() { extra_json.push(','); }
+        extra_json.push_str(&format!("\"{k}\":{}", json_quoted(&settings_extra_value(state, k))));
+    }
     let body = format!(
-        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\",\"appearance\":\"{}\",\"view\":\"{}\",\"sidebar\":{},\"filter\":{},\"sort\":{},\"flag\":{},\"date\":{},\"tag_filter\":{},\"collection_filter\":{},\"selected\":{},\"zoom\":{:.2},\"rotate\":{},\"compare\":{},\"viewer_original\":{},\"grid_size\":{:.0},\"grid_spacing\":{},\"grid_scaling\":{},\"grid_square_corners\":{},\"show_status_bar\":{},\"view_background\":{},\"video_loop\":{},\"db_storage_dir\":{},\"thumbnail_cache_dir\":{},\"library_path\":{}}}\n",
+        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\",\"appearance\":\"{}\",\"view\":\"{}\",\"sidebar\":{},\"filter\":{},\"sort\":{},\"flag\":{},\"date\":{},\"tag_filter\":{},\"collection_filter\":{},\"selected\":{},\"zoom\":{:.2},\"rotate\":{},\"compare\":{},\"viewer_original\":{},\"grid_size\":{:.0},\"grid_spacing\":{},\"grid_scaling\":{},\"grid_square_corners\":{},\"show_status_bar\":{},\"view_background\":{},\"video_loop\":{},\"settings_tab\":{},\"font_scale\":{:.2},\"slideshow_interval_ms\":{},\"db_storage_dir\":{},\"thumbnail_cache_dir\":{},\"library_path\":{},{} }}\n",
         state.xmp_auto_writeback.get(),
         if state.light_theme.get() { "light" } else { "dark" },
         if state.list_view.get() { "list" } else { "grid" },
@@ -2634,9 +2645,13 @@ fn save_ui_state(state: &AppState) -> bool {
         state.show_status_bar.get(),
         state.view_background.get(),
         state.video_loop.get(),
+        state.settings_tab.get(),
+        state.font_scale.get(),
+        state.slideshow_interval_ms.get(),
         db_json,
         cache_json,
-        library_json
+        library_json,
+        extra_json.trim_end()
     );
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -2786,7 +2801,7 @@ fn compact_action(state: &mut AppState, tx: &mut Tx, key: &str) {
             state.slideshow_playing.set(next);
             state.slideshow_next.set(0.0);
             if next {
-                tx.wake_after(Duration::from_millis(state.slideshow_interval_ms));
+                tx.wake_after(Duration::from_millis(state.slideshow_interval_ms.get()));
             }
         }
         "auto-advance-toggle" => state.auto_advance.set(!state.auto_advance.get()),
@@ -3138,8 +3153,13 @@ fn ui_map_tile(shade: f32) -> rune::Color {
     if ui_light() { rune::oklch(0.86 + (shade - 0.11).clamp(0.0, 0.2) * 0.2, 0.004, 240.0) } else { rune::oklch(shade, 0.01, 230.0) }
 }
 
+static FONT_SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f800000);
+fn ui_font_scale() -> f32 {
+    f32::from_bits(FONT_SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 fn ui_label(content: impl Into<String>, size: f32, weight: f32, color: rune::Color) -> El {
-    text(content.into()).font(TextStyle::new(size, weight)).color(color)
+    text(content.into()).font(TextStyle::new(size * ui_font_scale(), weight)).color(color)
 }
 
 fn lap_icon_btn(key: &'static str, glyph: &'static str, active: bool, on: impl Fn(&mut AppState, &mut Tx) + 'static) -> El {
@@ -3156,7 +3176,7 @@ fn lap_icon_btn(key: &'static str, glyph: &'static str, active: bool, on: impl F
         .child(ui_label(glyph, 12.5, 500.0, if active { ui_text() } else { ui_muted() }))
 }
 
-fn lap_pill(key: &'static str, label: String, active: bool, on: impl Fn(&mut AppState, &mut Tx) + 'static) -> El {
+fn lap_pill(key: impl rune::IntoMemoKey, label: String, active: bool, on: impl Fn(&mut AppState, &mut Tx) + 'static) -> El {
     row()
         .key(key)
         .role("button")
@@ -3168,6 +3188,67 @@ fn lap_pill(key: &'static str, label: String, active: bool, on: impl Fn(&mut App
         .border(1.0, if active { ui_accent() } else { ui_border() })
         .on_press(on)
         .child(ui_label(label, 11.5, 500.0, if active { ui_text() } else { ui_muted() }))
+}
+
+const SETTINGS_EXTRA_DEFAULTS: &[(&str, &str)] = &[
+    ("language", "0"), ("language_initialized", "false"), ("date_time_format", "0"),
+    ("light_theme_id", "0"), ("dark_theme_id", "0"), ("custom_themes", "0"),
+    ("show_tool_tip", "true"), ("status_bar_fields", "0"), ("file_delete_behavior", "0"),
+    ("debug_mode", "false"), ("folder_sort", "0"), ("calendar_sort", "0"),
+    ("tag_sort", "0"), ("location_sort", "0"), ("person_sort", "0"), ("camera_sort", "0"),
+    ("show_subfolder_files", "false"), ("group_raw_pairs", "false"),
+    ("raw_pair_display_source", "0"), ("raw_preview_source", "0"),
+    ("thumbnail_quality", "1"), ("map_provider", "0"), ("map_token", ""),
+    ("map_marker_size", "1"), ("map_theme", "0"), ("grid_style", "0"),
+    ("grid_label_primary", "1"), ("grid_label_secondary", "3"), ("thumbnail_badge", "0"),
+    ("hover_info_tooltip", "false"), ("preview_position", "1"), ("image_fit_mode", "0"),
+    ("mouse_wheel_mode", "1"), ("slideshow_transition", "0"), ("navigator_view_mode", "0"),
+    ("navigator_view_size", "1"), ("navigator_sharpness_grid", "false"),
+    ("auto_play_video", "true"), ("external_apps", "0"), ("image_search_model", "0"),
+    ("image_search_threshold", "2"), ("similar_group_threshold", "1"),
+    ("face_enabled", "false"), ("face_cluster_threshold", "2"),
+    ("import_xmp_sidecars", "true"), ("default_creator", ""), ("default_copyright", ""),
+];
+
+fn settings_extra_value(s: &AppState, key: &str) -> String {
+    s.settings_values.borrow().get(key).cloned().unwrap_or_else(|| {
+        SETTINGS_EXTRA_DEFAULTS.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_string()).unwrap_or_default()
+    })
+}
+
+fn settings_row_el(label: &'static str, control: El) -> El {
+    row().w_full().h(30.0).px(8.0).center_y().radius(8.0).fill(ui_control())
+        .child(ui_label(label, 11.5, 400.0, ui_text()))
+        .child(rune::el().grow(1.0))
+        .child(control)
+}
+
+fn settings_cycle_row(s: &AppState, label: &'static str, key: &'static str, options: &'static [&'static str], suffix: &'static str) -> El {
+    let cur = settings_extra_value(s, key).parse::<usize>().unwrap_or(0).min(options.len().saturating_sub(1));
+    settings_row_el(label, lap_pill(format!("settings-{key}"), format!("{}{}", options[cur], suffix), cur != 0, move |st: &mut AppState, _| {
+        let cur = settings_extra_value(st, key).parse::<usize>().unwrap_or(0).min(options.len().saturating_sub(1));
+        let next = (cur + 1) % options.len();
+        st.settings_values.borrow_mut().insert(key.to_string(), next.to_string());
+        *st.dialog_result.borrow_mut() = format!("{label}: {} 已保存", options[next]);
+        let _ = save_ui_state(st);
+    }))
+}
+
+fn settings_toggle_row(s: &AppState, label: &'static str, key: &'static str, suffix: &'static str) -> El {
+    let on = settings_extra_value(s, key) == "true";
+    settings_row_el(label, lap_pill(format!("settings-{key}"), format!("{}{}", if on { "开" } else { "关" }, suffix), on, move |st: &mut AppState, _| {
+        let next = settings_extra_value(st, key) != "true";
+        st.settings_values.borrow_mut().insert(key.to_string(), next.to_string());
+        *st.dialog_result.borrow_mut() = format!("{label}: {} 已保存", if next { "开" } else { "关" });
+        let _ = save_ui_state(st);
+    }))
+}
+
+fn settings_tab_button(s: &AppState, idx: u8, label: &'static str) -> El {
+    lap_pill(format!("settings-tab-{idx}"), label.to_string(), s.settings_tab.get() == idx, move |st: &mut AppState, _| {
+        st.settings_tab.set(idx);
+        let _ = save_ui_state(st);
+    })
 }
 
 fn ellipsize_middle(input: &str, max_chars: usize) -> String {
@@ -3647,75 +3728,197 @@ fn lap_dialog(s: &AppState) -> El {
                 download_row = download_row.child(ui_label(format!("{} 个模型", models.len()), 10.5, 400.0, ui_muted()));
                 model_rows = model_rows.child(prog_col);
             }
-            let settings_row = |label: &'static str, control: El| {
-                row().w_full().h(30.0).px(8.0).center_y().radius(8.0).fill(ui_control())
-                    .child(ui_label(label, 11.5, 400.0, ui_text()))
-                    .child(rune::el().grow(1.0))
-                    .child(control)
-            };
-            (
-                "设置",
-                col().gap(6.0)
-                    .child(ui_label("常规 / 外观", 11.0, 700.0, ui_muted()))
-                    .child(settings_row("外观", lap_pill("settings-theme", if s.light_theme.get() { "浅色".to_string() } else { "深色".to_string() }, s.light_theme.get(), |st: &mut AppState, _| {
-                        let next = !st.light_theme.get();
-                        st.light_theme.set(next);
-                        LIGHT_THEME.store(next, std::sync::atomic::Ordering::Relaxed);
-                        *st.dialog_result.borrow_mut() = format!("外观: {} 已保存", if next { "浅色" } else { "深色" });
-                        let _ = save_ui_state(st);
-                    })))
-                    .child(settings_row("XMP 自动写回", lap_pill("settings-xmp", if s.xmp_auto_writeback.get() { "开".to_string() } else { "关".to_string() }, s.xmp_auto_writeback.get(), |st: &mut AppState, _| {
-                        st.xmp_auto_writeback.set(!st.xmp_auto_writeback.get());
-                        *st.dialog_result.borrow_mut() = format!("XMP 自动写回: {} 已保存", if st.xmp_auto_writeback.get() { "开" } else { "关" });
-                        let _ = save_ui_state(st);
-                    })))
-                    .child(settings_row("缩略图大小", lap_pill("settings-thumb-size", format!("{:.0} px", s.grid_size.get()), s.grid_size.get() > 210.0, |st: &mut AppState, _| {
-                        let sizes = [150.0f32, 210.0, 270.0, 330.0];
-                        let cur = st.grid_size.get();
-                        let next = sizes.iter().copied().find(|v| *v > cur + 1.0).unwrap_or(sizes[0]);
-                        st.grid_size.set(next);
-                        *st.dialog_result.borrow_mut() = format!("缩略图大小: {next:.0} px 已保存");
-                        let _ = save_ui_state(st);
-                    })))
-                    .child(settings_row("查看器原图预览", lap_pill("settings-viewer-original", if s.viewer_original_preview.get() { "开".to_string() } else { "关".to_string() }, s.viewer_original_preview.get(), |st: &mut AppState, _| {
-                        st.viewer_original_preview.set(!st.viewer_original_preview.get());
-                        *st.dialog_result.borrow_mut() = format!("原图预览: {} 已保存", if st.viewer_original_preview.get() { "开" } else { "关" });
-                        let _ = save_ui_state(st);
-                    })))
-                    .child(ui_label("网格", 11.0, 700.0, ui_muted()))
-                    .child(settings_row("网格间距", lap_pill("settings-grid-spacing", ["紧凑", "舒适", "宽松"][s.grid_spacing.get().clamp(0, 2) as usize].to_string(), s.grid_spacing.get() != 1, |st: &mut AppState, _| {
-                        st.grid_spacing.set((st.grid_spacing.get() + 1) % 3);
-                        *st.dialog_result.borrow_mut() = format!("网格间距: {} 已保存", ["紧凑", "舒适", "宽松"][st.grid_spacing.get().clamp(0, 2) as usize]);
-                        let _ = save_ui_state(st);
-                    })))
-                    .child(settings_row("缩略图缩放", lap_pill("settings-grid-scaling", ["适应", "填充", "拉伸"][s.grid_scaling.get().clamp(0, 2) as usize].to_string(), s.grid_scaling.get() != 1, |st: &mut AppState, _| {
-                        st.grid_scaling.set((st.grid_scaling.get() + 1) % 3);
-                        *st.dialog_result.borrow_mut() = format!("缩略图缩放: {} 已保存", ["适应", "填充", "拉伸"][st.grid_scaling.get().clamp(0, 2) as usize]);
-                        let _ = save_ui_state(st);
-                    })))
-                    .child(settings_row("缩略图圆角", lap_pill("settings-grid-corners", if s.grid_square_corners.get() { "直角".to_string() } else { "跟随主题".to_string() }, s.grid_square_corners.get(), |st: &mut AppState, _| {
-                        st.grid_square_corners.set(!st.grid_square_corners.get());
-                        *st.dialog_result.borrow_mut() = format!("缩略图圆角: {} 已保存", if st.grid_square_corners.get() { "直角" } else { "跟随主题" });
-                        let _ = save_ui_state(st);
-                    })))
-                    .child(settings_row("查看器背景", lap_pill("settings-viewer-bg", ["主题", "黑色", "深灰", "中灰", "浅灰", "白色"][s.view_background.get() as usize].to_string(), s.view_background.get() != 0, |st: &mut AppState, _| {
-                        st.view_background.set((st.view_background.get() + 1) % 6);
-                        *st.dialog_result.borrow_mut() = format!("查看器背景: {} 已保存", ["主题", "黑色", "深灰", "中灰", "浅灰", "白色"][st.view_background.get() as usize]);
-                        let _ = save_ui_state(st);
-                    })))
-                    .child(settings_row("视频循环", lap_pill("settings-video-loop", if s.video_loop.get() { "开".to_string() } else { "关".to_string() }, s.video_loop.get(), |st: &mut AppState, _| {
-                        let next = !st.video_loop.get();
-                        st.video_loop.set(next);
-                        if let Some(v) = &st.video { v.set_looping(next); }
-                        *st.dialog_result.borrow_mut() = format!("视频循环: {} 已保存", if next { "开" } else { "关" });
-                        let _ = save_ui_state(st);
-                    })))
-                    .child(settings_row("显示状态栏", lap_pill("settings-status-bar", if s.show_status_bar.get() { "开".to_string() } else { "关".to_string() }, s.show_status_bar.get(), |st: &mut AppState, _| {
-                        st.show_status_bar.set(!st.show_status_bar.get());
-                        *st.dialog_result.borrow_mut() = format!("状态栏: {} 已保存", if st.show_status_bar.get() { "开" } else { "关" });
-                        let _ = save_ui_state(st);
-                    })))
-                    .child(ui_label("存储", 11.0, 700.0, ui_muted()))
+            let settings_row = settings_row_el;
+            let tabs = row().key("settings-tabs").w_full().gap(4.0).center_y()
+                .child(settings_tab_button(s, 0, "通用"))
+                .child(settings_tab_button(s, 1, "浏览"))
+                .child(settings_tab_button(s, 2, "查看器"))
+                .child(settings_tab_button(s, 3, "RAW"))
+                .child(settings_tab_button(s, 4, "元数据"))
+                .child(settings_tab_button(s, 5, "搜索"))
+                .child(settings_tab_button(s, 6, "高级"))
+                .child(settings_tab_button(s, 7, "快捷键"))
+                .child(settings_tab_button(s, 8, "关于"));
+            let mut body = col().w_full().gap(6.0).child(tabs);
+            match s.settings_tab.get() {
+                0 => {
+                    body = body
+                        .child(ui_label("语言与地区", 11.0, 700.0, ui_muted()))
+                        .child(settings_cycle_row(s, "语言", "language", &["中文简体", "English", "日本語", "한국어", "Deutsch", "Français", "Русский", "中文繁體"], ""))
+                        .child(settings_cycle_row(s, "日期时间格式", "date_time_format", &["跟随系统区域", "跟随应用语言"], ""))
+                        .child(ui_label("语言/日期格式已存储；界面文案当前仍为中文，日期格式化沿用系统。", 10.0, 400.0, ui_muted()))
+                        .child(ui_label("外观", 11.0, 700.0, ui_muted()))
+                        .child(settings_row("配色模式", lap_pill("settings-theme", if s.light_theme.get() { "浅色".to_string() } else { "深色".to_string() }, s.light_theme.get(), |st: &mut AppState, _| {
+                            let next = !st.light_theme.get();
+                            st.light_theme.set(next);
+                            LIGHT_THEME.store(next, std::sync::atomic::Ordering::Relaxed);
+                            *st.dialog_result.borrow_mut() = format!("外观: {} 已保存", if next { "浅色" } else { "深色" });
+                            let _ = save_ui_state(st);
+                        })))
+                        .child(settings_cycle_row(s, "浅色主题", "light_theme_id", &["Lap 默认"], ""))
+                        .child(settings_cycle_row(s, "深色主题", "dark_theme_id", &["Lap 默认"], ""))
+                        .child(settings_cycle_row(s, "自定义主题", "custom_themes", &["未编辑"], ""))
+                        .child(ui_label("主题编辑器/跟随系统外观尚未迁移；当前提供 Lap 官方默认亮/暗两套。", 10.0, 400.0, ui_muted()))
+                        .child(settings_row("字体大小", lap_pill("settings-font-scale", format!("{:.1}×", s.font_scale.get()), s.font_scale.get() != 1.0, |st: &mut AppState, _| {
+                            let vals = [0.8f32, 0.9, 1.0, 1.1, 1.2];
+                            let cur = st.font_scale.get();
+                            let next = vals.iter().copied().find(|v| *v > cur + 0.01).unwrap_or(vals[0]);
+                            st.font_scale.set(next);
+                            FONT_SCALE_BITS.store(next.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                            *st.dialog_result.borrow_mut() = format!("字体大小: {next:.1}× 已保存");
+                            let _ = save_ui_state(st);
+                        })))
+                        .child(ui_label("显示", 11.0, 700.0, ui_muted()))
+                        .child(settings_row("显示状态栏", lap_pill("settings-status-bar", if s.show_status_bar.get() { "开".to_string() } else { "关".to_string() }, s.show_status_bar.get(), |st: &mut AppState, _| {
+                            st.show_status_bar.set(!st.show_status_bar.get());
+                            *st.dialog_result.borrow_mut() = format!("状态栏: {} 已保存", if st.show_status_bar.get() { "开" } else { "关" });
+                            let _ = save_ui_state(st);
+                        })))
+                        .child(settings_toggle_row(s, "显示工具提示", "show_tool_tip", "（已存储，提示层未接入）"))
+                        .child(settings_cycle_row(s, "状态栏字段", "status_bar_fields", &["默认（文件数+名称）"], ""))
+                        .child(settings_cycle_row(s, "删除行为", "file_delete_behavior", &["移到回收站", "永久删除"], "（对话框仍提供两种确认）"))
+                        .child(ui_label("导航排序", 11.0, 700.0, ui_muted()))
+                        .child(settings_cycle_row(s, "文件夹排序", "folder_sort", &["名称升序", "名称降序", "日期升序", "日期降序"], "（已存储，树排序固定）"))
+                        .child(settings_cycle_row(s, "日历排序", "calendar_sort", &["拍摄升序", "拍摄降序", "创建升序", "创建降序", "修改升序", "修改降序"], ""))
+                        .child(settings_cycle_row(s, "标签排序", "tag_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
+                        .child(settings_cycle_row(s, "人物排序", "person_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
+                        .child(settings_cycle_row(s, "相机排序", "camera_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
+                        .child(settings_cycle_row(s, "地点排序", "location_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
+                        .child(settings_toggle_row(s, "显示子文件夹文件", "show_subfolder_files", ""));
+                }
+                1 => {
+                    body = body
+                        .child(ui_label("缩略图", 11.0, 700.0, ui_muted()))
+                        .child(settings_cycle_row(s, "缩略图清晰度", "thumbnail_quality", &["256 px", "512 px", "1024 px"], "（缓存仍为256px缩略图）"))
+                        .child(settings_row("缩略图大小", lap_pill("settings-thumb-size", format!("{:.0} px", s.grid_size.get()), s.grid_size.get() > 210.0, |st: &mut AppState, _| {
+                            let sizes = [150.0f32, 210.0, 270.0, 330.0];
+                            let cur = st.grid_size.get();
+                            let next = sizes.iter().copied().find(|v| *v > cur + 1.0).unwrap_or(sizes[0]);
+                            st.grid_size.set(next);
+                            *st.dialog_result.borrow_mut() = format!("缩略图大小: {next:.0} px 已保存");
+                            let _ = save_ui_state(st);
+                        })))
+                        .child(settings_row("网格间距", lap_pill("settings-grid-spacing", ["紧凑", "舒适", "宽松"][s.grid_spacing.get().clamp(0, 2) as usize].to_string(), s.grid_spacing.get() != 1, |st: &mut AppState, _| {
+                            st.grid_spacing.set((st.grid_spacing.get() + 1) % 3);
+                            *st.dialog_result.borrow_mut() = format!("网格间距: {} 已保存", ["紧凑", "舒适", "宽松"][st.grid_spacing.get().clamp(0, 2) as usize]);
+                            let _ = save_ui_state(st);
+                        })))
+                        .child(settings_row("缩略图缩放", lap_pill("settings-grid-scaling", ["适应", "填充", "拉伸"][s.grid_scaling.get().clamp(0, 2) as usize].to_string(), s.grid_scaling.get() != 1, |st: &mut AppState, _| {
+                            st.grid_scaling.set((st.grid_scaling.get() + 1) % 3);
+                            *st.dialog_result.borrow_mut() = format!("缩略图缩放: {} 已保存", ["适应", "填充", "拉伸"][st.grid_scaling.get().clamp(0, 2) as usize]);
+                            let _ = save_ui_state(st);
+                        })))
+                        .child(settings_row("缩略图圆角", lap_pill("settings-grid-corners", if s.grid_square_corners.get() { "直角".to_string() } else { "跟随主题".to_string() }, s.grid_square_corners.get(), |st: &mut AppState, _| {
+                            st.grid_square_corners.set(!st.grid_square_corners.get());
+                            *st.dialog_result.borrow_mut() = format!("缩略图圆角: {} 已保存", if st.grid_square_corners.get() { "直角" } else { "跟随主题" });
+                            let _ = save_ui_state(st);
+                        })))
+                        .child(settings_cycle_row(s, "网格样式", "grid_style", &["卡片", "平铺", "并排", "瀑布流"], "（已存储，当前仅标准网格）"))
+                        .child(settings_cycle_row(s, "主标签", "grid_label_primary", &["无", "文件名"], ""))
+                        .child(settings_cycle_row(s, "次标签", "grid_label_secondary", &["无", "名称", "尺寸"], ""))
+                        .child(settings_cycle_row(s, "缩略图徽标", "thumbnail_badge", &["无", "文件格式", "ISO", "快门", "光圈", "焦距", "曝光"], "（当前仅星标/收藏徽标）"))
+                        .child(settings_toggle_row(s, "悬停信息提示", "hover_info_tooltip", "（已存储，悬停层未接入）"))
+                        .child(settings_cycle_row(s, "预览位置", "preview_position", &["顶部", "底部", "左侧", "右侧"], ""))
+                        .child(ui_label("地图", 11.0, 700.0, ui_muted()))
+                        .child(settings_cycle_row(s, "地图提供方", "map_provider", &["全局（离线瓦片）", "天地图（未联网）"], ""))
+                        .child(settings_cycle_row(s, "地图标记大小", "map_marker_size", &["小 48", "中 64", "大 88", "特大 120"], ""))
+                        .child(settings_cycle_row(s, "地图主题", "map_theme", &["标准", "卫星"], "（离线）"));
+                }
+                2 => {
+                    body = body
+                        .child(ui_label("导航", 11.0, 700.0, ui_muted()))
+                        .child(settings_cycle_row(s, "鼠标滚轮", "mouse_wheel_mode", &["上一张/下一张", "缩放"], ""))
+                        .child(settings_row("幻灯片间隔", lap_pill("settings-slideshow-interval", format!("{} 秒", s.slideshow_interval_ms.get() / 1000), false, |st: &mut AppState, _| {
+                            let values = [1000u64, 3000, 5000, 10000, 30000, 60000];
+                            let cur = st.slideshow_interval_ms.get();
+                            let next = values.iter().copied().find(|v| *v > cur).unwrap_or(values[0]);
+                            st.slideshow_interval_ms.set(next);
+                            st.slideshow_next.set(0.0);
+                            *st.dialog_result.borrow_mut() = format!("幻灯片间隔: {} 秒 已保存", next / 1000);
+                            let _ = save_ui_state(st);
+                        })))
+                        .child(settings_cycle_row(s, "幻灯片过渡", "slideshow_transition", &["滑动", "淡入淡出", "无"], ""))
+                        .child(settings_cycle_row(s, "图像适应", "image_fit_mode", &["适应窗口", "仅缩小"], ""))
+                        .child(ui_label("显示", 11.0, 700.0, ui_muted()))
+                        .child(settings_row("查看器背景", lap_pill("settings-viewer-bg", ["主题", "黑色", "深灰", "中灰", "浅灰", "白色"][s.view_background.get() as usize].to_string(), s.view_background.get() != 0, |st: &mut AppState, _| {
+                            st.view_background.set((st.view_background.get() + 1) % 6);
+                            *st.dialog_result.borrow_mut() = format!("查看器背景: {} 已保存", ["主题", "黑色", "深灰", "中灰", "浅灰", "白色"][st.view_background.get() as usize]);
+                            let _ = save_ui_state(st);
+                        })))
+                        .child(settings_row("原图预览", lap_pill("settings-viewer-original", if s.viewer_original_preview.get() { "开".to_string() } else { "关".to_string() }, s.viewer_original_preview.get(), |st: &mut AppState, _| {
+                            st.viewer_original_preview.set(!st.viewer_original_preview.get());
+                            *st.dialog_result.borrow_mut() = format!("原图预览: {} 已保存", if st.viewer_original_preview.get() { "开" } else { "关" });
+                            let _ = save_ui_state(st);
+                        })))
+                        .child(settings_cycle_row(s, "导航器显示", "navigator_view_mode", &["自动", "始终显示", "始终隐藏"], ""))
+                        .child(settings_cycle_row(s, "导航器大小", "navigator_view_size", &["160 px", "240 px", "320 px", "400 px"], ""))
+                        .child(settings_toggle_row(s, "导航器清晰度网格", "navigator_sharpness_grid", ""))
+                        .child(ui_label("视频", 11.0, 700.0, ui_muted()))
+                        .child(settings_toggle_row(s, "自动播放视频", "auto_play_video", "（已存储）"))
+                        .child(settings_row("循环播放视频", lap_pill("settings-video-loop", if s.video_loop.get() { "开".to_string() } else { "关".to_string() }, s.video_loop.get(), |st: &mut AppState, _| {
+                            let next = !st.video_loop.get();
+                            st.video_loop.set(next);
+                            if let Some(v) = &st.video { v.set_looping(next); }
+                            *st.dialog_result.borrow_mut() = format!("视频循环: {} 已保存", if next { "开" } else { "关" });
+                            let _ = save_ui_state(st);
+                        })));
+                }
+                3 => {
+                    body = body
+                        .child(ui_label("配对文件", 11.0, 700.0, ui_muted()))
+                        .child(settings_toggle_row(s, "分组 RAW+JPEG 配对", "group_raw_pairs", "（扫描已记录配对，网格分组未接入）"))
+                        .child(settings_cycle_row(s, "分组显示源", "raw_pair_display_source", &["JPEG", "RAW"], ""))
+                        .child(ui_label("预览源", 11.0, 700.0, ui_muted()))
+                        .child(settings_cycle_row(s, "RAW 预览来源", "raw_preview_source", &["嵌入预览", "渲染预览", "提亮预览"], "（已存储）"))
+                        .child(ui_label("RAW 解码/渲染设置仅持久化；真实相机 RAW 夹具尚未入库，当前走已提取预览/代理路径。", 10.0, 400.0, ui_muted()));
+                }
+                4 => {
+                    body = body
+                        .child(ui_label("XMP 附属文件", 11.0, 700.0, ui_muted()))
+                        .child(settings_toggle_row(s, "导入 XMP 附属文件", "import_xmp_sidecars", "（导入管线使用侧车）"))
+                        .child(settings_row("XMP 自动写回", lap_pill("settings-xmp", if s.xmp_auto_writeback.get() { "开".to_string() } else { "关".to_string() }, s.xmp_auto_writeback.get(), |st: &mut AppState, _| {
+                            st.xmp_auto_writeback.set(!st.xmp_auto_writeback.get());
+                            *st.dialog_result.borrow_mut() = format!("XMP 自动写回: {} 已保存", if st.xmp_auto_writeback.get() { "开" } else { "关" });
+                            let _ = save_ui_state(st);
+                        })))
+                        .child(ui_label("默认值", 11.0, 700.0, ui_muted()))
+                        .child(row().w_full().gap(6.0).center_y()
+                            .child(ui_label("默认作者", 11.5, 400.0, ui_text()))
+                            .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                                .child(text_input(&s.settings_creator_edit, TextStyle::new(10.5, 400.0)).w_full().label("默认作者").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_creator_edit)))
+                            .child(lap_pill("settings-creator-apply", "应用".to_string(), false, |st: &mut AppState, _| {
+                                let v = st.settings_creator_edit.text.trim().to_string();
+                                st.settings_values.borrow_mut().insert("default_creator".to_string(), v.clone());
+                                *st.dialog_result.borrow_mut() = "默认作者已保存".to_string();
+                                let _ = save_ui_state(st);
+                            })))
+                        .child(row().w_full().gap(6.0).center_y()
+                            .child(ui_label("默认版权", 11.5, 400.0, ui_text()))
+                            .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                                .child(text_input(&s.settings_copyright_edit, TextStyle::new(10.5, 400.0)).w_full().label("默认版权").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_copyright_edit)))
+                            .child(lap_pill("settings-copyright-apply", "应用".to_string(), false, |st: &mut AppState, _| {
+                                let v = st.settings_copyright_edit.text.trim().to_string();
+                                st.settings_values.borrow_mut().insert("default_copyright".to_string(), v.clone());
+                                *st.dialog_result.borrow_mut() = "默认版权已保存".to_string();
+                                let _ = save_ui_state(st);
+                            })))
+                        .child(ui_label("默认作者/版权已持久化；元数据对话框暂未预填这些字段。", 10.0, 400.0, ui_muted()));
+                }
+                5 => {
+                    body = body
+                        .child(ui_label("搜索模型", 11.0, 700.0, ui_muted()))
+                        .child(settings_cycle_row(s, "图像搜索模型", "image_search_model", &["默认（英文）", "多语言（未下载）"], "（仅保存选择）"))
+                        .child(settings_cycle_row(s, "相似阈值", "image_search_threshold", &["严格", "聚焦", "标准", "宽松"], ""))
+                        .child(ui_label("相似图片", 11.0, 700.0, ui_muted()))
+                        .child(settings_cycle_row(s, "相似分组严格度", "similar_group_threshold", &["非常严格", "严格", "中等", "宽松"], "（已存储）"))
+                        .child(ui_label("人物搜索", 11.0, 700.0, ui_muted()))
+                        .child(settings_toggle_row(s, "启用人脸识别", "face_enabled", "（检测/嵌入后端已存在）"))
+                        .child(settings_cycle_row(s, "人脸聚类阈值", "face_cluster_threshold", &["很高", "高", "中", "低"], ""))
+                        .child(ui_label("多语言图像搜索模型未打包且下载 UI 未接入；上述搜索设置仅持久化，巡检/搜索当前使用内置英文模型。", 10.0, 400.0, ui_muted()));
+                }
+                6 => {
+                    body = body
+                        .child(ui_label("存储", 11.0, 700.0, ui_muted()))
                     .child(
                         row().w_full().gap(6.0).center_y()
                             .child(ui_label("DB 路径", 11.5, 400.0, ui_text()))
@@ -3744,14 +3947,54 @@ fn lap_dialog(s: &AppState) -> El {
                             })),
                     )
                     .child(ui_label(format!("当前缓存  {}", match state_cache_root(s) { Some(p) => p.display().to_string(), None => "未设置".to_string() }), 10.0, 400.0, ui_muted()))
-                    .child(ui_label("AI 模型", 11.0, 700.0, ui_muted()))
-                    .child(ui_label(format!("已存在 {present_count}/{}，缺失 {}", models.len(), missing.len()), 11.0, 500.0, ui_text()))
-                    .child(model_rows)
-                    .child(download_row)
-                    .child(ui_label("关于", 11.0, 700.0, ui_muted()))
-                    .child(ui_label(format!("Lap Rune  版本 0.5.0-r0  ·  commit {}", app_commit_short()), 11.0, 500.0, ui_text()))
-                    .child(ui_label(format!("模型 {present_count}/{}  ·  DB user_version {}", models.len(), db_version), 10.5, 400.0, ui_muted())),
-            )
+                        .child(ui_label("地图", 11.0, 700.0, ui_muted()))
+                        .child(row().w_full().gap(6.0).center_y()
+                            .child(ui_label("天地图 Token", 11.5, 400.0, ui_text()))
+                            .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                                .child(text_input(&s.settings_map_token_edit, TextStyle::new(10.5, 400.0)).w_full().label("天地图 Token").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_map_token_edit)))
+                            .child(lap_pill("settings-map-token-apply", "应用".to_string(), false, |st: &mut AppState, _| {
+                                let v = st.settings_map_token_edit.text.trim().to_string();
+                                st.settings_values.borrow_mut().insert("map_token".to_string(), v);
+                                *st.dialog_result.borrow_mut() = "地图 Token 已保存（瓦片联网未接入）".to_string();
+                                let _ = save_ui_state(st);
+                            })))
+                        .child(ui_label("地图瓦片联网（全局/天地图）尚未接入；提供方/Token 仅持久化占位。", 10.0, 400.0, ui_muted()))
+                        .child(ui_label("缩略图缓存维护", 11.0, 700.0, ui_muted()))
+                        .child(ui_label("清理/重建/备份恢复对话框未接入此页；当前可通过 CLI 或工具条缩略图操作。", 10.0, 400.0, ui_muted()))
+                        .child(settings_toggle_row(s, "调试模式", "debug_mode", "（诊断 UI 未接入）"))
+                        .child(ui_label("AI 模型", 11.0, 700.0, ui_muted()))
+                        .child(ui_label(format!("已存在 {present_count}/{}，缺失 {}", models.len(), missing.len()), 11.0, 500.0, ui_text()))
+                        .child(model_rows)
+                        .child(download_row);
+                }
+                7 => {
+                    body = body
+                        .child(ui_label("全局", 11.0, 700.0, ui_muted()))
+                        .child(ui_label("⌘B 切换侧栏 · ⌘, 设置 · ⌘/ 搜索 · ⌘= / ⌘- 字号 · ⌘0 字号重置", 10.5, 400.0, ui_text()))
+                        .child(ui_label("图像浏览", 11.0, 700.0, ui_muted()))
+                        .child(ui_label("⌘+ / ⌘- 缩略图缩放 · ←/→ 上一张/下一张 · Home/End 首尾 · PageUp/PageDown 翻页", 10.5, 400.0, ui_text()))
+                        .child(ui_label("Space 快速预览 · ⌘⏎ 新窗口 · ⇧⌘E 外部应用 · ⌘E 编辑图像 · ⌘I 搜索相似 · I 信息", 10.5, 400.0, ui_text()))
+                        .child(ui_label("查看器", 11.0, 700.0, ui_muted()))
+                        .child(ui_label("⌘+ / ⌘- 缩放 · ⌘0 适应 · ⌘] / ⌘[ 旋转 · Space 播放/暂停 · . / , 步进", 10.5, 400.0, ui_text()))
+                        .child(ui_label("[/] 旋转 · F 全屏 · B 背景循环 · R 原始预览循环（部分快捷键未接线）", 10.5, 400.0, ui_text()))
+                        .child(ui_label("文件操作", 11.0, 700.0, ui_muted()))
+                        .child(ui_label("Enter/F2 重命名 · ⇧⌘M 移动 · ⌘C/⌘V 复制粘贴 · ⌥⌘C 复制路径 · ⌘A 全选 · ⌘D 取消选择 · ⌘I 反选", 10.5, 400.0, ui_text()))
+                        .child(ui_label("⌘⌫ / Delete 移到回收站 · ⇧⌫ 永久删除 · ⌘⇧O 打开位置 · ⌘R 刷新信息", 10.5, 400.0, ui_text()))
+                        .child(ui_label("元数据", 11.0, 700.0, ui_muted()))
+                        .child(ui_label("F 收藏 · 0–5 评分 · P 留用 · X 拒绝 · U 未审 · T 标签 · C 合集 · E 编辑元数据", 10.5, 400.0, ui_text()))
+                        .child(ui_label("↑/↓ 相反方向快捷键省略；完整默认键位以 Lap shortcuts.ts 为准（本页仅展示参考）。", 10.5, 400.0, ui_muted()));
+                }
+                _ => {
+                    body = body
+                        .child(ui_label("Lap Rune", 16.0, 700.0, ui_text()))
+                        .child(ui_label(format!("版本 0.5.0-r0 · commit {}", app_commit_short()), 11.0, 500.0, ui_text()))
+                        .child(ui_label(format!("模型 {present_count}/{} · DB user_version {}", models.len(), db_version), 10.5, 400.0, ui_muted()))
+                        .child(ui_label("更新：R6 前禁用（无上游 updater endpoint / 签名）", 10.5, 400.0, ui_muted()))
+                        .child(ui_label("仓库 / Issues / Privacy: github.com/kamasylvia/lap-rune", 10.5, 400.0, ui_muted()))
+                        .child(ui_label("许可与构建时间：待关于页链接迁移", 10.5, 400.0, ui_muted()));
+                }
+            }
+            ("设置", body)
         }
         _ => ("设置", col().gap(8.0).child(ui_label("未知设置页", 12.0, 400.0, ui_muted()))),
     };
@@ -5673,7 +5916,7 @@ fn legacy_text_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     state.slideshow_playing.set(next);
                     state.slideshow_next.set(0.0);
                     if next {
-                        tx.wake_after(Duration::from_millis(state.slideshow_interval_ms));
+                        tx.wake_after(Duration::from_millis(state.slideshow_interval_ms.get()));
                     }
                 })
                 .child(text("Slideshow")),
@@ -6082,7 +6325,7 @@ fn legacy_text_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             s.slideshow_playing.get(),
             s.auto_advance.get(),
             s.slideshow_ticks.get(),
-            s.slideshow_interval_ms
+            s.slideshow_interval_ms.get()
         )))
         .child(text(format!(
             "VideoControls: muted={} volume={:.2} fullscreen={} has_video={}",
@@ -9362,10 +9605,6 @@ fn main() {
     };
     let af_points: Rc<Vec<(f32, f32)>> = Rc::new(af_points);
     let af_source: Rc<str> = Rc::from(af_source);
-    let slideshow_interval_ms = std::env::var("LAP_RUNE_SLIDESHOW_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1000);
     let video_muted_init = state_video.as_ref().is_none_or(|v| v.muted());
     let video_volume_init = state_video.as_ref().map_or(1.0, |v| v.volume());
     let state_map_markers: Rc<Vec<(f64, f64, Option<i64>)>> = Rc::new(cli.markers.clone());
@@ -9415,6 +9654,10 @@ fn main() {
         .as_ref()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .unwrap_or_default();
+    let slideshow_interval_ms = saved_value(&initial_settings_body, "slideshow_interval_ms")
+        .and_then(|v| v.parse().ok())
+        .or_else(|| std::env::var("LAP_RUNE_SLIDESHOW_MS").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or(1000);
     let xmp_default = saved_value(&initial_settings_body, "xmp_auto_writeback").is_some_and(|v| v == "true");
     let saved_view_list = saved_value(&initial_settings_body, "view").is_some_and(|v| v == "list");
     let saved_nav = saved_usize(&initial_settings_body, "sidebar").unwrap_or(0);
@@ -9447,6 +9690,16 @@ fn main() {
     let show_status_bar_default = saved_value(&initial_settings_body, "show_status_bar").map(|v| v != "false").unwrap_or(true);
     let view_background_default = saved_usize(&initial_settings_body, "view_background").unwrap_or(0).min(5) as u8;
     let video_loop_default = saved_value(&initial_settings_body, "video_loop").is_some_and(|v| v == "true");
+    let mut settings_values_init = std::collections::HashMap::new();
+    for (k, default) in SETTINGS_EXTRA_DEFAULTS {
+        let value = saved_value(&initial_settings_body, k).unwrap_or(default).to_string();
+        settings_values_init.insert((*k).to_string(), value);
+    }
+    let settings_tab_default = saved_usize(&initial_settings_body, "settings_tab").unwrap_or(0).min(8) as u8;
+    let font_scale_default = saved_value(&initial_settings_body, "font_scale")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(1.0);
+    FONT_SCALE_BITS.store(font_scale_default.to_bits(), std::sync::atomic::Ordering::Relaxed);
     let settings_db_init = initial_db_dir.clone().unwrap_or_else(|| cli.db_path.display().to_string());
     let settings_cache_init = initial_cache_dir.clone()
         .or_else(|| cli.cache_root.as_ref().map(|p| p.display().to_string()))
@@ -9741,9 +9994,15 @@ fn main() {
             compare_mode: Cell::new(saved_compare),
             af_points: af_points.clone(),
             af_source: af_source.clone(),
+            settings_tab: Cell::new(settings_tab_default),
+            font_scale: Cell::new(font_scale_default),
+            settings_values: RefCell::new(settings_values_init.clone()),
+            settings_creator_edit: TextEdit::new(settings_values_init.get("default_creator").cloned().unwrap_or_default()),
+            settings_copyright_edit: TextEdit::new(settings_values_init.get("default_copyright").cloned().unwrap_or_default()),
+            settings_map_token_edit: TextEdit::new(settings_values_init.get("map_token").cloned().unwrap_or_default()),
             slideshow_playing: Cell::new(false),
             auto_advance: Cell::new(true),
-            slideshow_interval_ms,
+            slideshow_interval_ms: Cell::new(slideshow_interval_ms),
             slideshow_next: Cell::new(0.0),
             slideshow_ticks: Cell::new(0),
             video_muted: Cell::new(video_muted_init),
