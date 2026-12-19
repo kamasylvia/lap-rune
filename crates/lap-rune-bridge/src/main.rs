@@ -1470,6 +1470,54 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 s.dialog.set(4);
                 return true;
             }
+            "f" => {
+                s.flag_index.set((s.flag_index.get() + 1) % 3);
+                apply_filters(s);
+                let _ = save_ui_state(s);
+                return true;
+            }
+            "s" => {
+                s.sort_index.set((s.sort_index.get() + 1) % 5);
+                apply_filters(s);
+                let _ = save_ui_state(s);
+                return true;
+            }
+            "d" => {
+                s.date_index.set((s.date_index.get() + 1) % 3);
+                apply_filters(s);
+                let _ = save_ui_state(s);
+                return true;
+            }
+            "o" => {
+                let ids: Vec<i64> = s.folder_rows.iter().map(|r| r.id).collect();
+                let next = match s.folder_selected.get() {
+                    None => ids.first().copied(),
+                    Some(cur) => ids.iter().position(|&x| x == cur).and_then(|i| ids.get(i + 1).copied()),
+                };
+                s.folder_selected.set(next);
+                apply_filters(s);
+                let _ = save_ui_state(s);
+                return true;
+            }
+            "r" => {
+                s.filter_index.set(0);
+                s.flag_index.set(0);
+                s.date_index.set(0);
+                s.folder_selected.set(None);
+                s.tag_filter_edit.text.clear();
+                s.collection_filter_edit.text.clear();
+                apply_filters(s);
+                let _ = save_ui_state(s);
+                return true;
+            }
+            "z" => {
+                s.grid_size.set((s.grid_size.get() - 30.0).max(150.0));
+                return true;
+            }
+            "x" => {
+                s.grid_size.set((s.grid_size.get() + 30.0).min(330.0));
+                return true;
+            }
             _ => {}
         }
     }
@@ -1792,15 +1840,13 @@ fn apply_filters(s: &AppState) {
     let selected_ids_ref = s.sidebar_filter_ids.borrow();
     let selected_ids = selected_ids_ref.get(nav).and_then(|ids| ids.as_ref());
     let mut filter = lap_core::FileFilter::default();
-    match s.filter_index.get() % 3 {
+    match s.flag_index.get() % 3 {
         1 => filter.min_rating = Some(1),
         2 => filter.favorites_only = true,
         _ => {}
     }
-    match s.flag_index.get() % 3 {
-        1 => filter.culling_flag = Some(1),
-        2 => filter.culling_flag = Some(0),
-        _ => {}
+    if let Some(folder_id) = s.folder_selected.get() {
+        filter.folder_id = Some(folder_id);
     }
     match s.date_index.get() % 3 {
         1 => filter.date_from = Some(1_704_067_200), // 2024-01-01 UTC
@@ -1815,9 +1861,11 @@ fn apply_filters(s: &AppState) {
     } else if let Some(id) = album {
         filter.album_id = Some(id);
     }
-    let sort = match s.sort_index.get() % 3 {
-        1 => "date",
-        2 => "rating",
+    let sort = match s.sort_index.get() % 5 {
+        1 => "name_desc",
+        2 => "date_desc",
+        3 => "date_asc",
+        4 => "rating",
         _ => "name",
     };
     let q = FilesQuery {
@@ -2689,6 +2737,7 @@ fn lap_sidebar_row(index: usize, line: &str, selected_nav: usize) -> El {
         .hover(ui_control())
         .on_press(move |state: &mut AppState, _tx: &mut Tx| {
             state.selected_nav.set(index);
+            state.folder_selected.set(None);
             apply_filters(state);
             let _ = save_ui_state(state);
         })
@@ -2828,19 +2877,28 @@ fn lap_dialog(s: &AppState) -> El {
     if !result.is_empty() {
         card = card.child(ui_label(result, 10.5, 400.0, ui_muted()));
     }
-    card = card.child(
-        row().w_full().justify_end().gap(8.0)
-            .child(lap_dialog_button("dialog-cancel", "取消", false, |st: &mut AppState, _| {
-                st.dialog.set(0);
-                st.dialog_permanent_armed.set(false);
-            }))
-            .child(match dlg {
-                1 => lap_dialog_button("dialog-confirm", "导入", true, |st: &mut AppState, _| run_import_dialog(st)),
-                2 => lap_dialog_button("dialog-confirm", "保存", true, |st: &mut AppState, _| run_metadata_dialog(st)),
-                3 => lap_dialog_button("dialog-confirm", "移到回收站", true, |st: &mut AppState, _| run_delete_dialog(st, false)),
-                _ => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| st.dialog.set(0)),
-            }),
-    );
+    let mut footer = row().w_full().justify_end().gap(8.0)
+        .child(lap_dialog_button("dialog-cancel", "取消", false, |st: &mut AppState, _| {
+            st.dialog.set(0);
+            st.dialog_permanent_armed.set(false);
+        }));
+    if dlg == 3 {
+        footer = footer.child(lap_dialog_button("dialog-confirm-permanent", if s.dialog_permanent_armed.get() { "确认永久删除" } else { "永久删除" }, false, |st: &mut AppState, _| {
+            if st.dialog_permanent_armed.get() {
+                run_delete_dialog(st, true);
+            } else {
+                st.dialog_permanent_armed.set(true);
+                *st.dialog_result.borrow_mut() = "再次点击确认永久删除".to_string();
+            }
+        }));
+    }
+    footer = footer.child(match dlg {
+        1 => lap_dialog_button("dialog-confirm", "导入", true, |st: &mut AppState, _| run_import_dialog(st)),
+        2 => lap_dialog_button("dialog-confirm", "保存", true, |st: &mut AppState, _| run_metadata_dialog(st)),
+        3 => lap_dialog_button("dialog-confirm", "移到回收站", true, |st: &mut AppState, _| run_delete_dialog(st, false)),
+        _ => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| st.dialog.set(0)),
+    });
+    card = card.child(footer);
     card
 }
 
@@ -2953,7 +3011,11 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .radius(6.0)
                 .fill(if selected { ui_control() } else { rune::Color::TRANSPARENT })
                 .hover(ui_control())
-                .on_press(move |state: &mut AppState, _tx: &mut Tx| state.folder_selected.set(Some(fid)))
+                .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+                    state.folder_selected.set(Some(fid));
+                    apply_filters(state);
+                    let _ = save_ui_state(state);
+                })
                 .child(
                     rune::el()
                         .key(format!("folder-toggle-{fid}"))
@@ -3016,10 +3078,22 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     );
 
     // Main top bar: breadcrumb + Lap-style filter pills + zoom/view glyphs.
-    let filter_labels = ["全部", "已评分", "收藏"];
-    let sort_labels = ["名称", "拍摄日期", "评分"];
-    let flag_labels = ["标记", "已选取", "已排除"];
+    let sort_labels = ["名称 ↑", "名称 ↓", "日期 ↓", "日期 ↑", "评分 ↓"];
+    let flag_labels = ["标记", "已评级", "收藏"];
     let date_labels = ["日期", "2024+", "2024前"];
+    let selected_folder_name = s
+        .folder_selected
+        .get()
+        .and_then(|id| s.folder_rows.iter().find(|r| r.id == id).map(|r| r.name.clone()));
+    let breadcrumb = match &selected_folder_name {
+        Some(folder) => format!("…  ›  {selected_name}  ›  {folder}"),
+        None => format!("…  ›  {selected_name}"),
+    };
+    let filter_active = s.flag_index.get() > 0
+        || s.date_index.get() > 0
+        || s.folder_selected.get().is_some()
+        || !s.tag_filter_edit.text.trim().is_empty()
+        || !s.collection_filter_edit.text.trim().is_empty();
     let top_bar = if viewer_open {
         let filename = s.records.borrow().get(selected_file).map(|r| r.name.clone()).unwrap_or_default();
         row()
@@ -3085,10 +3159,12 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 rune::el().key("viewer-favorite").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
                     let next = !state.viewer_favorite.get();
                     state.viewer_favorite.set(next);
-                    let id = state.records.borrow().get(state.selected_file.get()).map(|r| r.id);
+                    let idx = state.selected_file.get();
+                    let id = state.records.borrow().get(idx).map(|r| r.id);
                     if let Some(id) = id {
                         let db = state.db_path.borrow().clone();
                         let _ = lap_core::set_file_favorite(&db, id, next);
+                        if let Some(record) = state.records.borrow_mut().get_mut(idx) { record.is_favorite = next; }
                     }
                 }).child(ui_label("♡", 16.0, 400.0, if s.viewer_favorite.get() { ui_accent() } else { ui_text() })),
             )
@@ -3096,10 +3172,12 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 rune::el().key("viewer-rating").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
                     let next = (state.viewer_rating.get() + 1) % 6;
                     state.viewer_rating.set(next);
-                    let id = state.records.borrow().get(state.selected_file.get()).map(|r| r.id);
+                    let idx = state.selected_file.get();
+                    let id = state.records.borrow().get(idx).map(|r| r.id);
                     if let Some(id) = id {
                         let db = state.db_path.borrow().clone();
                         let _ = lap_core::set_file_rating(&db, id, next as i64);
+                        if let Some(record) = state.records.borrow_mut().get_mut(idx) { record.rating = Some(next as i64); }
                     }
                 }).child(ui_label("★", 16.0, 400.0, if s.viewer_rating.get() > 0 { ui_accent() } else { ui_text() })),
             )
@@ -3124,10 +3202,15 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .center_y()
         .fill(ui_main())
         .child(ui_label("▱  ", 12.0, 400.0, ui_muted()))
-        .child(ui_label(format!("…  ›  {selected_name}"), 12.0, 500.0, ui_text()))
+        .child(ui_label(breadcrumb, 12.0, 500.0, ui_text()))
         .child(rune::el().grow(1.0))
-        .child(lap_pill("filter-control", format!("▦ {} ⌄", filter_labels[s.filter_index.get() as usize % 3]), s.filter_index.get() > 0, |state: &mut AppState, _tx| {
-            state.filter_index.set((state.filter_index.get() + 1) % 3);
+        .child(lap_pill("filter-control", "▦ 全部 ⌄".to_string(), filter_active, |state: &mut AppState, _tx| {
+            state.filter_index.set(0);
+            state.flag_index.set(0);
+            state.date_index.set(0);
+            state.folder_selected.set(None);
+            state.tag_filter_edit.text.clear();
+            state.collection_filter_edit.text.clear();
             apply_filters(state);
             let _ = save_ui_state(state);
         }))
@@ -3141,12 +3224,21 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             apply_filters(state);
             let _ = save_ui_state(state);
         }))
-        .child(lap_pill("sort-control", format!("↕ {} ⌄", sort_labels[s.sort_index.get() as usize % 3]), false, |state: &mut AppState, _tx| {
-            state.sort_index.set((state.sort_index.get() + 1) % 3);
+        .child(lap_pill("sort-control", format!("↕ {} ⌄", sort_labels[s.sort_index.get() as usize % 5]), false, |state: &mut AppState, _tx| {
+            state.sort_index.set((state.sort_index.get() + 1) % 5);
             apply_filters(state);
             let _ = save_ui_state(state);
         }))
-        .child(lap_pill("folder-filter", "▱ 文件夹 ⌄".to_string(), false, |_state: &mut AppState, _tx| {}))
+        .child(lap_pill("folder-filter", format!("▱ {} ⌄", selected_folder_name.as_deref().unwrap_or("文件夹")), selected_folder_name.is_some(), |state: &mut AppState, _tx| {
+            let ids: Vec<i64> = state.folder_rows.iter().map(|r| r.id).collect();
+            let next = match state.folder_selected.get() {
+                None => ids.first().copied(),
+                Some(cur) => ids.iter().position(|&x| x == cur).and_then(|i| ids.get(i + 1).copied()),
+            };
+            state.folder_selected.set(next);
+            apply_filters(state);
+            let _ = save_ui_state(state);
+        }))
         .child(lap_icon_btn("grid-smaller", "−", false, |state: &mut AppState, _tx| {
             state.grid_size.set((state.grid_size.get() - 30.0).max(150.0));
         }))
@@ -3266,7 +3358,21 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                             .child(rune::el().key("viewer-video-pause").role("viewer-button").px(8.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
                                 if let Some(v) = &state.video { v.pause(); state.playback.borrow_mut().pause(); }
                             }).child(ui_label("⏸", 13.0, 500.0, ui_text())))
-                            .child(ui_label("◀◀   ▶▶   🔊", 11.0, 400.0, ui_muted())),
+                            .child(rune::el().key("viewer-video-back").role("viewer-button").px(7.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                                if let Some(v) = &state.video { let t = (v.time() - 0.25).max(0.0); v.seek(t); state.playback.borrow_mut().seek_ms((t * 1000.0) as u64); }
+                            }).child(ui_label("◀◀", 10.0, 400.0, ui_muted())))
+                            .child(rune::el().key("viewer-video-forward").role("viewer-button").px(7.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                                if let Some(v) = &state.video { let dur = state.playback.borrow().duration_ms as f64 / 1000.0; let t = (v.time() + 0.25).min(dur); v.seek(t); state.playback.borrow_mut().seek_ms((t * 1000.0) as u64); }
+                            }).child(ui_label("▶▶", 10.0, 400.0, ui_muted())))
+                            .child(rune::el().key("viewer-video-vol-down").role("viewer-button").px(7.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                                let next = (state.video_volume.get() - 0.1).max(0.0); state.video_volume.set(next); if let Some(v) = &state.video { v.set_volume(next); }
+                            }).child(ui_label("🔉", 11.0, 400.0, ui_muted())))
+                            .child(rune::el().key("viewer-video-vol-up").role("viewer-button").px(7.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                                let next = (state.video_volume.get() + 0.1).min(1.0); state.video_volume.set(next); if let Some(v) = &state.video { v.set_volume(next); }
+                            }).child(ui_label("🔊", 11.0, 400.0, ui_muted())))
+                            .child(rune::el().key("viewer-video-mute").role("viewer-button").px(7.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                                let next = !state.video_muted.get(); state.video_muted.set(next); if let Some(v) = &state.video { v.set_muted(next); }
+                            }).child(ui_label(if s.video_muted.get() { "静音" } else { "声音" }, 10.0, 400.0, ui_muted()))),
                     );
                 } else if let Some(poster) = &s.video_poster {
                     let mut p = rune::el().key("viewer-video-poster").role("img").w(760.0).h(520.0);
@@ -3307,7 +3413,32 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         } else {
             stage = stage.child(ui_label("未选择文件", 14.0, 500.0, ui_muted()));
         }
-        col().w_full().grow(1.0).min_h(0.0).child(stage)
+        let mut vcol = col().w_full().grow(1.0).min_h(0.0).child(stage);
+        let recs = s.records.borrow();
+        if recs.len() > 1 {
+            let center = selected_file.min(recs.len() - 1);
+            let start = center.saturating_sub(4);
+            let mut strip = row().key("viewer-filmstrip").w_full().h(74.0).px(14.0).gap(6.0).center_y().fill(ui_main()).border_sides([1.0, 0.0, 0.0, 0.0], ui_border());
+            for (offset, i) in (start..(start + 9).min(recs.len())).enumerate() {
+                let record = &recs[i];
+                let selected = i == center;
+                let thumb_idx = i;
+                strip = strip.child(
+                    rune::el()
+                        .key(format!("viewer-film-{}", record.id))
+                        .role("film-thumb")
+                        .w(76.0)
+                        .h(54.0)
+                        .radius(6.0)
+                        .border(if selected { 2.0 } else { 1.0 }, if selected { ui_accent() } else { ui_border() })
+                        .on_press(move |state: &mut AppState, _tx: &mut Tx| state.selected_file.set(thumb_idx))
+                        .child(lap_thumb_el(s, i, record.id, 72.0, 48.0, SurfaceFit::Fill)),
+                );
+                let _ = offset;
+            }
+            vcol = vcol.child(strip);
+        }
+        vcol
     } else if s.records.borrow().is_empty() {
         col()
             .key("empty-state")
@@ -3370,6 +3501,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     // Right information panel for selected thumbnail.
     let recs = s.records.borrow();
     let sel = if recs.is_empty() { None } else { Some(recs[selected_file.min(recs.len() - 1)].clone()) };
+    let detail = sel.as_ref().and_then(|r| lap_core::file_detail_info(s.db_path.borrow().as_path(), r.id).ok());
     drop(recs);
     let mut info = col()
         .key("lap-info")
@@ -3425,10 +3557,23 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             "{} × {}   ·   {}",
             record.width.unwrap_or(0),
             record.height.unwrap_or(0),
-            record.file_type.map(|t| format!("类型 {t}")).unwrap_or_else(|| "文件".to_string())
+            detail.as_ref().map(|d| if d.format.is_empty() { format!("类型 {}", record.file_type.unwrap_or(0)) } else { d.format.clone() }).unwrap_or_else(|| "文件".to_string())
         ), 11.0, 400.0, ui_muted()));
-        if let Some(t) = record.taken_date {
-            info = info.child(ui_label(format!("拍摄时间  {t}"), 11.0, 400.0, ui_muted()));
+        if let Some(d) = &detail {
+            if d.file_size > 0 {
+                info = info.child(ui_label(format!("文件大小  {:.1} MB", d.file_size as f64 / 1_048_576.0), 11.0, 400.0, ui_muted()));
+            }
+            if !d.camera.is_empty() {
+                info = info.child(ui_label(format!("相机  {}", d.camera), 11.0, 400.0, ui_muted()));
+            }
+            if !d.lens.is_empty() {
+                info = info.child(ui_label(format!("镜头  {}", d.lens), 11.0, 400.0, ui_muted()));
+            }
+            if !d.taken.is_empty() {
+                info = info.child(ui_label(format!("拍摄时间  {}", d.taken), 11.0, 400.0, ui_muted()));
+            }
+        } else if let Some(t) = record.taken_date {
+            info = info.child(ui_label(format!("拍摄时间  {}", lap_core::date_string_from_unix(t)), 11.0, 400.0, ui_muted()));
         }
         info = info.child(ui_label(format!("文件 ID  {}", record.id), 11.0, 400.0, ui_muted()));
     } else {
@@ -3480,6 +3625,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .h_full()
             .fill(ui_bg())
             .child(shell)
+            .child(rune::el().key("dialog-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(rune::oklch(0.02, 0.0, 0.0)).opacity(0.55))
             .child(lap_dialog(s).absolute(430.0, 130.0))
     } else {
         shell

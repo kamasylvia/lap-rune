@@ -124,6 +124,8 @@ pub struct FileFilter {
     #[serde(default)]
     pub album_id: Option<i64>,
     #[serde(default)]
+    pub folder_id: Option<i64>,
+    #[serde(default)]
     pub file_ids: Option<Vec<i64>>,
 }
 
@@ -516,6 +518,14 @@ impl FileQueryBackend for SqliteFileQuery {
                 clauses.push("0".to_string());
             }
         }
+        if let Some(folder_id) = f.folder_id {
+            if has_folders {
+                clauses.push("a.folder_id = ?".to_string());
+                params.push(Box::new(folder_id));
+            } else {
+                clauses.push("0".to_string());
+            }
+        }
         if let Some(ids) = &f.file_ids {
             if ids.is_empty() {
                 clauses.push("0".to_string());
@@ -527,8 +537,10 @@ impl FileQueryBackend for SqliteFileQuery {
         }
         let where_clause = if clauses.is_empty() { String::new() } else { format!("WHERE {}", clauses.join(" AND ")) };
         let order = match query.sort.as_deref().unwrap_or("name") {
-            "date" => "a.taken_date DESC, a.id".to_string(),
+            "date" | "date_desc" => "a.taken_date DESC, a.id".to_string(),
+            "date_asc" => "a.taken_date ASC, a.id".to_string(),
             "rating" => format!("{rating_expr} DESC, a.id"),
+            "name_desc" => "a.name COLLATE NOCASE DESC, a.id DESC".to_string(),
             "id" => "a.id".to_string(),
             _ => "a.name COLLATE NOCASE, a.id".to_string(),
         };
@@ -3625,7 +3637,7 @@ pub fn collection_file_ids(db_path: &std::path::Path, collection_id: i64) -> Res
     Ok(ids)
 }
 
-fn date_string_from_unix(secs: i64) -> String {
+pub fn date_string_from_unix(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
     format!("{y:04}-{m:02}-{d:02}")
@@ -3705,6 +3717,40 @@ pub fn set_file_rating(db_path: &std::path::Path, file_id: i64, rating: i64) -> 
     let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
     let changed = conn.execute("UPDATE afiles SET rating=?1 WHERE id=?2", rusqlite::params![rating, file_id]).map_err(|e| e.to_string())?;
     Ok(changed > 0)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FileDetailInfo {
+    pub format: String,
+    pub file_size: u64,
+    pub camera: String,
+    pub lens: String,
+    pub taken: String,
+}
+
+pub fn file_detail_info(db_path: &std::path::Path, file_id: i64) -> Result<FileDetailInfo, String> {
+    let conn = read_only_conn(db_path)?;
+    let cols = table_columns(&conn, "afiles");
+    let expr = |name: &str| if cols.iter().any(|c| c == name) { format!("a.{name}") } else { "''".to_string() };
+    let sql = format!(
+        "SELECT COALESCE({},''), COALESCE({},''), COALESCE({},''), COALESCE({},''), a.taken_date FROM afiles a WHERE a.id=?1",
+        expr("e_make"), expr("e_model"), expr("e_lens_make"), expr("e_lens_model")
+    );
+    let (make, model, lmake, lmodel, taken): (String, String, String, String, Option<i64>) = conn
+        .query_row(&sql, [file_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .unwrap_or_default();
+    let path = original_file_path(db_path, file_id).ok().flatten();
+    let format = path
+        .as_ref()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_uppercase())
+        .unwrap_or_default();
+    let file_size = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+    let camera = format!("{make} {model}").trim().to_string();
+    let lens = format!("{lmake} {lmodel}").trim().to_string();
+    let taken = taken.map(date_string_from_unix).unwrap_or_default();
+    Ok(FileDetailInfo { format, file_size, camera, lens, taken })
 }
 
 pub fn original_file_path(db_path: &std::path::Path, file_id: i64) -> Result<Option<std::path::PathBuf>, String> {
