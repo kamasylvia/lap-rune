@@ -2318,10 +2318,15 @@ fn run_tag_dialog(state: &mut AppState) {
         lap_core::TagStore::detach(state.db_path.borrow().as_path(), file_id, &tag)
     };
     *state.dialog_result.borrow_mut() = match result {
-        Ok(changed) => format!(
-            "tag ok {} file={file_id} tag={tag} changed={changed}",
-            if attach { "attach" } else { "detach" }
-        ),
+        Ok(changed) => {
+            if changed {
+                xmp_sync_tags(state, file_id);
+            }
+            format!(
+                "tag ok {} file={file_id} tag={tag} changed={changed}",
+                if attach { "attach" } else { "detach" }
+            )
+        }
         Err(error) => format!("tag error: {error}"),
     };
     state.dialog.set(0);
@@ -2740,7 +2745,12 @@ fn quick_new_dialog(s: &AppState) -> El {
                 let file_id = selected_file_id(state);
                 *state.dialog_result.borrow_mut() = match file_id {
                     Some(file_id) => match lap_core::TagStore::attach(&db, file_id, &name) {
-                        Ok(changed) => format!("tag form attach file={file_id} tag={name} changed={changed}"),
+                        Ok(changed) => {
+                            if changed {
+                                xmp_sync_tags(state, file_id);
+                            }
+                            format!("tag form attach file={file_id} tag={name} changed={changed}")
+                        }
                         Err(e) => format!("tag form attach error: {e}"),
                     },
                     None => "tag form attach error: no file selected".to_string(),

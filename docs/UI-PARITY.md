@@ -126,7 +126,7 @@ Rune can render a real Lap-like library UI:
 ## 2026-12-19 tenth UI parity batch (XMP writeback on rating/favorite actions)
 
 - `xmp_sync` helper writes `<image>.xmp` when `xmp_auto_writeback` is on, preserving existing sidecar fields; wired into viewer keyboard/button favorite/rating, tile context menu favorite/★1–★5, and bulk favorite/★5 actions (metadata editor already writes description/rating). Window proof on `/tmp/settings-fixture.db` with `xmp_auto_writeback:true`: press `f` in viewer toggled DB `is_favorite=0` and sidecar gained `lap:Favorite="false"` (previous sidecar preserved rating 3 / description).
-- `xmp_sync_tags` helper reads DB tag paths via `TagStore::for_file` and writes `dc:subject` preserving favorite/rating/description; wired into context 添加标签 and bulk tag (key `t`). Verified bulk tag on `/tmp/settings-fixture.db`: DB tag `选中`, sidecar `<rdf:li>选中</rdf:li>` while preserving `lap:Favorite="false"` / `xmp:Rating="3"`. Admin tag dialogs attach action not yet wired to xmp_sync_tags (remaining gap).
+- `xmp_sync_tags` helper reads DB tag paths via `TagStore::for_file` and writes `dc:subject` preserving favorite/rating/description; wired into context 添加标签 and bulk tag (key `t`). Verified bulk tag on `/tmp/settings-fixture.db`: DB tag `选中`, sidecar `<rdf:li>选中</rdf:li>` while preserving `lap:Favorite="false"` / `xmp:Rating="3"`. Admin tag dialogs attach action now also calls xmp_sync_tags on successful change (new main UI has no admin-tag-dialog entry yet; legacy path only).
 
 ## Current Rune main-screen implementation notes
 
