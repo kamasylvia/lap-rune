@@ -1763,6 +1763,7 @@ struct AppState {
     search_status: RefCell<String>,
     semantic_query: RefCell<String>,
     semantic_results: RefCell<Vec<(i64, f32)>>,
+    pending_import: RefCell<Vec<PathBuf>>,
     viewer_zoom: Cell<f32>,
     viewer_rotate: Cell<i32>,
     viewer_rating: Cell<u8>,
@@ -2057,9 +2058,17 @@ fn switch_library(state: &mut AppState, idx: usize) {
 fn run_import_dialog(state: &mut AppState) {
     let src_text = state.import_source_edit.text.trim().to_string();
     let dest_text = state.import_dest_edit.text.trim().to_string();
+    let mut sources: Vec<PathBuf> = Vec::new();
     if !src_text.is_empty() {
-        state.op_path = Rc::new(PathBuf::from(src_text));
+        sources.push(PathBuf::from(src_text));
     }
+    sources.extend(state.pending_import.borrow_mut().drain(..));
+    if sources.is_empty() {
+        *state.dialog_result.borrow_mut() = "import error: no source".to_string();
+        state.dialog.set(0);
+        return;
+    }
+    state.op_path = Rc::new(sources[0].clone());
     if !dest_text.is_empty() {
         state.import_dest = Rc::new(PathBuf::from(dest_text));
     }
@@ -2070,7 +2079,7 @@ fn run_import_dialog(state: &mut AppState) {
         lap_core::ImportMode::Copy
     };
     let result = lap_core::import_and_organize(
-        std::slice::from_ref(state.op_path.as_ref()),
+        &sources,
         dest,
         mode,
     );
@@ -2848,35 +2857,39 @@ fn lap_thumb_el(s: &AppState, index: usize, record_id: i64, w: f32, h: f32, fit:
 
 fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f32) -> El {
     let db = s.db_path.borrow().clone();
-    if let Ok(Some(path)) = lap_core::original_file_path(&db, record.id) {
-        let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
-        if matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
-            let mut cache = s.original_cache.borrow_mut();
-            let loaded = cache.entry(record.id).or_insert_with(|| {
-                let preview = std::env::temp_dir().join(format!("lap-rune-preview-{}.jpg", record.id));
-                if !preview.is_file() {
-                    let ffmpeg = resource_ffmpeg(false).to_string_lossy().into_owned();
-                    let _ = std::process::Command::new(ffmpeg)
-                        .args(["-y", "-loglevel", "error", "-i", &path.to_string_lossy(), "-vf", "scale=1600:-1:flags=fast_bilinear", "-frames:v", "1", "-q:v", "2", &preview.to_string_lossy()])
-                        .output();
-                }
-                if let Ok(bytes) = std::fs::read(&preview) {
-                    let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
-                    let image = s.image_cache.load_scaled(bytes, 800.0, 2.0);
-                    let _ = image.wait();
-                    return Some(image);
-                }
-                None
-            });
-            if let Some(image) = loaded {
-                *s.viewer_source.borrow_mut() = format!("原图 {}", path.display());
-                let mut e = rune::el().w(w).h(h).role("img");
-                e = e.pixels_fit(image.pixels(), SurfaceFit::Fit);
-                return e;
+    if let Ok(Some(path)) = lap_core::original_file_path(&db, record.id)
+        && record.file_type != Some(2)
+    {
+        let mut cache = s.original_cache.borrow_mut();
+        let loaded = cache.entry(record.id).or_insert_with(|| {
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for b in path.to_string_lossy().as_bytes() {
+                hash ^= *b as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
             }
+            let preview = std::env::temp_dir().join(format!("lap-rune-preview-{}-{hash:x}.jpg", record.id));
+            if !preview.is_file() {
+                let ffmpeg = resource_ffmpeg(false).to_string_lossy().into_owned();
+                let _ = std::process::Command::new(ffmpeg)
+                    .args(["-y", "-loglevel", "error", "-i", &path.to_string_lossy(), "-vf", "scale=1600:-1:flags=fast_bilinear", "-frames:v", "1", "-q:v", "2", &preview.to_string_lossy()])
+                    .output();
+            }
+            if let Ok(bytes) = std::fs::read(&preview) {
+                let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+                let image = s.image_cache.load_scaled(bytes, 800.0, 2.0);
+                let _ = image.wait();
+                return Some(image);
+            }
+            None
+        });
+        if let Some(image) = loaded {
+            *s.viewer_source.borrow_mut() = format!("原图解码(1600px) ← {}", path.display());
+            let mut e = rune::el().w(w).h(h).role("img");
+            e = e.pixels_fit(image.pixels(), SurfaceFit::Fit);
+            return e;
         }
     }
-    *s.viewer_source.borrow_mut() = "缩略图".to_string();
+    *s.viewer_source.borrow_mut() = "缩略图(原图解码失败)".to_string();
     lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit)
 }
 
@@ -3207,6 +3220,7 @@ fn lap_search_view(s: &AppState) -> El {
                 *st.search_status.borrow_mut() = "请输入关键词".to_string();
                 return;
             }
+            *st.search_status.borrow_mut() = "语义搜索编码中…".to_string();
             let model = resource_models_dir().join("text_model.onnx");
             let tokenizer = resource_models_dir().join("tokenizer.json");
             match ai::embed_text_clip(&model, &tokenizer, &text)
@@ -3535,7 +3549,7 @@ fn lap_screen_view(s: &AppState) -> El {
                     .child(lap_icon_btn("map-zoom-in", "＋", false, |st: &mut AppState, _tx| st.map_zoom_ui.set((st.map_zoom_ui.get() * 1.25).min(4.0))))
                     .child(lap_icon_btn("map-pan-left", "←", false, |st: &mut AppState, _tx| { let (x, y) = st.map_pan_ui.get(); st.map_pan_ui.set((x + 60.0, y)); }))
                     .child(lap_icon_btn("map-pan-right", "→", false, |st: &mut AppState, _tx| { let (x, y) = st.map_pan_ui.get(); st.map_pan_ui.set((x - 60.0, y)); }))
-                    .child(ui_label(format!("地图 {:.0}%  ·  {} 个标记  ·  pan {:.0}/0", zoom * 100.0, markers.len(), px), 11.0, 400.0, ui_text())),
+                    .child(ui_label(format!("地图 {:.0}%  ·  {} 个标记  ·  pan {:.0}/0{}", zoom * 100.0, markers.len(), px, if s.map_images.is_empty() { "  ·  离线模式(无瓦片)" } else { "" }), 11.0, 400.0, ui_text())),
             );
             col().key("map-view").w_full().grow(1.0).min_h(0.0).fill(ui_main()).child(stage)
         }
@@ -3647,7 +3661,7 @@ fn lap_context_menu(s: &AppState, cid: i64) -> El {
             let mut stars = row().key("context-ratings").w_full().gap(2.0);
             for n in 1..=5i64 {
                 stars = stars.child(
-                    rune::el().key(format!("context-rating-{n}")).role("menu-item").w(30.0).h(26.0).center().radius(6.0)
+                    rune::el().key(format!("context-rating-{n}")).role("button").w(30.0).h(26.0).center().radius(6.0)
                         .fill(if rating == n { ui_control() } else { ui_side() }).border(1.0, ui_border())
                         .on_press(move |st: &mut AppState, _tx: &mut Tx| {
                             let db = st.db_path.borrow().clone();
@@ -3687,7 +3701,7 @@ fn lap_context_menu(s: &AppState, cid: i64) -> El {
 }
 
 fn lap_context_item(key: &'static str, label: &'static str, on: impl Fn(&mut AppState, &mut Tx) + 'static) -> El {
-    row().key(key).role("menu-item").w_full().h(28.0).px(8.0).center_y().radius(6.0).hover(ui_control()).on_press(on).child(ui_label(label, 12.0, 500.0, ui_text()))
+    row().key(key).role("button").w_full().h(28.0).px(8.0).center_y().radius(6.0).hover(ui_control()).on_press(on).child(ui_label(label, 12.0, 500.0, ui_text()))
 }
 
 fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
@@ -4504,12 +4518,13 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 }
 
 fn lap_handle_drop(s: &mut AppState, files: &[PathBuf]) {
-    if let Some(first) = files.first() {
+    if let Some((first, rest)) = files.split_first() {
         s.import_source_edit.text = first.display().to_string();
+        *s.pending_import.borrow_mut() = rest.to_vec();
         if s.import_dest_edit.text.trim().is_empty() {
             s.import_dest_edit.text = s.import_dest.display().to_string();
         }
-        *s.dialog_result.borrow_mut() = format!("已接收 {} 个拖入文件（导入当前首个：{}）", files.len(), first.display());
+        *s.dialog_result.borrow_mut() = format!("已接收 {} 个拖入文件（确认导入全部）", files.len());
         s.dialog.set(1);
     }
 }
@@ -8730,6 +8745,7 @@ fn main() {
             search_status: RefCell::new(String::new()),
             semantic_query: RefCell::new(String::new()),
             semantic_results: RefCell::new(Vec::new()),
+            pending_import: RefCell::new(Vec::new()),
             viewer_zoom: Cell::new(saved_zoom),
             viewer_rotate: Cell::new(saved_rotate),
             viewer_rating: Cell::new(0),
