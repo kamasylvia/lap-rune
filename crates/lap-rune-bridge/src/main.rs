@@ -1425,11 +1425,57 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
         if s.viewer_open.get() {
             s.viewer_open.set(false);
+            s.viewer_fullscreen.set(false);
             return true;
         }
         s.dialog.set(0);
         s.dialog_permanent_armed.set(false);
         return true;
+    }
+    if !s.viewer_open.get()
+        && let Key::Text(t) = &ev.key
+    {
+        match t.as_str() {
+            "g" => {
+                s.view_mode.set(0);
+                s.list_view.set(false);
+                return true;
+            }
+            "l" => {
+                s.view_mode.set(1);
+                s.list_view.set(true);
+                return true;
+            }
+            "m" => {
+                s.view_mode.set(2);
+                return true;
+            }
+            "i" => {
+                s.info_open.set(!s.info_open.get());
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if s.viewer_open.get()
+        && let Key::Text(t) = &ev.key
+    {
+        match t.as_str() {
+            "+" | "=" => {
+                s.viewer_zoom.set((s.viewer_zoom.get() * 1.25).min(8.0));
+                return true;
+            }
+            "-" => {
+                s.viewer_zoom.set((s.viewer_zoom.get() / 1.25).max(0.25));
+                return true;
+            }
+            "0" => {
+                s.viewer_zoom.set(1.0);
+                s.viewer_rotate.set(0);
+                return true;
+            }
+            _ => {}
+        }
     }
     if let Some(video) = &s.video {
         match &ev.key {
@@ -1527,6 +1573,14 @@ struct AppState {
     list_view: Cell<bool>,
     viewer_fit: Cell<bool>,
     viewer_open: Cell<bool>,
+    viewer_fullscreen: Cell<bool>,
+    viewer_source: RefCell<String>,
+    original_cache: Rc<RefCell<std::collections::HashMap<i64, Option<Image>>>>,
+    folder_rows: Rc<Vec<lap_core::SidebarFolderRow>>,
+    folder_search_edit: TextEdit,
+    grid_size: Cell<f32>,
+    view_mode: Cell<u8>,
+    info_open: Cell<bool>,
     viewer_zoom: Cell<f32>,
     viewer_rotate: Cell<i32>,
     viewer_rating: Cell<u8>,
@@ -2482,6 +2536,20 @@ fn ui_label(content: impl Into<String>, size: f32, weight: f32, color: rune::Col
     text(content.into()).font(TextStyle::new(size, weight)).color(color)
 }
 
+fn lap_icon_btn(key: &'static str, glyph: &'static str, active: bool, on: impl Fn(&mut AppState, &mut Tx) + 'static) -> El {
+    rune::el()
+        .key(key)
+        .role("viewer-button")
+        .h(26.0)
+        .px(7.0)
+        .center_y()
+        .radius(7.0)
+        .fill(if active { ui_control() } else { rune::Color::TRANSPARENT })
+        .border(1.0, if active { ui_accent() } else { rune::Color::TRANSPARENT })
+        .on_press(on)
+        .child(ui_label(glyph, 12.5, 500.0, if active { ui_text() } else { ui_muted() }))
+}
+
 fn lap_pill(key: &'static str, label: String, active: bool, on: impl Fn(&mut AppState, &mut Tx) + 'static) -> El {
     row()
         .key(key)
@@ -2521,6 +2589,40 @@ fn lap_thumb_el(s: &AppState, index: usize, record_id: i64, w: f32, h: f32, fit:
     }
     e = e.center().child(ui_label("▨", 28.0, 400.0, ui_muted()));
     e
+}
+
+fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f32) -> El {
+    let db = s.db_path.borrow().clone();
+    if let Ok(Some(path)) = lap_core::original_file_path(&db, record.id) {
+        let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+        if matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
+            let mut cache = s.original_cache.borrow_mut();
+            let loaded = cache.entry(record.id).or_insert_with(|| {
+                let preview = std::env::temp_dir().join(format!("lap-rune-preview-{}.jpg", record.id));
+                if !preview.is_file() {
+                    let ffmpeg = resource_ffmpeg(false).to_string_lossy().into_owned();
+                    let _ = std::process::Command::new(ffmpeg)
+                        .args(["-y", "-loglevel", "error", "-i", &path.to_string_lossy(), "-vf", "scale=1600:-1:flags=fast_bilinear", "-frames:v", "1", "-q:v", "2", &preview.to_string_lossy()])
+                        .output();
+                }
+                if let Ok(bytes) = std::fs::read(&preview) {
+                    let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+                    let image = s.image_cache.load_scaled(bytes, 800.0, 2.0);
+                    let _ = image.wait();
+                    return Some(image);
+                }
+                None
+            });
+            if let Some(image) = loaded {
+                *s.viewer_source.borrow_mut() = format!("原图 {}", path.display());
+                let mut e = rune::el().w(w).h(h).role("img");
+                e = e.pixels_fit(image.pixels(), SurfaceFit::Fit);
+                return e;
+            }
+        }
+    }
+    *s.viewer_source.borrow_mut() = "缩略图".to_string();
+    lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit)
 }
 
 fn lap_sidebar_parts(line: &str) -> (&'static str, String, String) {
@@ -2659,14 +2761,13 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .border(1.0, ui_border())
                 .child(ui_label("⌕", 13.0, 400.0, ui_muted()))
                 .child(
-                    text_input(&s.search_edit, TextStyle::new(12.0, 400.0))
+                    text_input(&s.folder_search_edit, TextStyle::new(12.0, 400.0))
                         .key("search-field")
                         .role("search-field")
                         .label("搜索文件夹")
                         .color(ui_text())
                         .grow(1.0)
-                        .on_edit(|state: &mut AppState| &mut state.search_edit)
-                        .on_input_change(|state: &mut AppState, _tx| apply_filters(state)),
+                        .on_edit(|state: &mut AppState| &mut state.folder_search_edit),
                 ),
         );
 
@@ -2679,6 +2780,30 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         } else if kind == "collection" {
             collections.push((index, line));
         }
+    }
+    let fq = s.folder_search_edit.text.trim().to_lowercase();
+    for frow in s.folder_rows.iter() {
+        if !fq.is_empty() && !frow.name.to_lowercase().contains(&fq) {
+            continue;
+        }
+        let glyph = if frow.depth == 0 { "⌄  ▱" } else { "▱" };
+        tree = tree.child(
+            row()
+                .key(format!("folder-{}", frow.id))
+                .role("folder-row")
+                .h(25.0)
+                .pl(6.0 + frow.depth as f32 * 14.0)
+                .pr(6.0)
+                .gap(5.0)
+                .center_y()
+                .radius(6.0)
+                .hover(ui_control())
+                .child(ui_label(glyph, 10.0, 400.0, ui_muted()))
+                .child(ui_label(frow.name.clone(), 11.5, 400.0, ui_text()))
+                .child(rune::el().grow(1.0))
+                .child(ui_label(if frow.count > 0 { frow.count.to_string() } else { String::new() }, 10.0, 400.0, ui_muted()))
+                .on_press(|_state: &mut AppState, _tx: &mut Tx| {}),
+        );
     }
     sidebar = sidebar.child(
         col()
@@ -2745,7 +2870,10 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .center()
                     .radius(8.0)
                     .fill(ui_control())
-                    .on_press(|state: &mut AppState, _tx: &mut Tx| state.viewer_open.set(false))
+                    .on_press(|state: &mut AppState, _tx: &mut Tx| {
+                        state.viewer_open.set(false);
+                        state.viewer_fullscreen.set(false);
+                    })
                     .child(ui_label("←", 15.0, 500.0, ui_text())),
             )
             .child(ui_label(filename, 12.5, 600.0, ui_text()))
@@ -2769,21 +2897,54 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 }).child(ui_label("↻", 16.0, 400.0, ui_text())),
             )
             .child(
+                rune::el().key("viewer-zoom-out").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                    state.viewer_zoom.set((state.viewer_zoom.get() / 1.25).max(0.25));
+                }).child(ui_label("⌕-", 13.0, 400.0, ui_text())),
+            )
+            .child(
                 rune::el().key("viewer-zoom").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
                     state.viewer_zoom.set((state.viewer_zoom.get() * 1.25).min(8.0));
                 }).child(ui_label("⌕+", 13.0, 400.0, ui_text())),
             )
             .child(
+                rune::el().key("viewer-fit").role("viewer-button").px(8.0).h(28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                    state.viewer_zoom.set(1.0);
+                    state.viewer_rotate.set(0);
+                }).child(ui_label("适应", 11.0, 500.0, ui_text())),
+            )
+            .child(
                 rune::el().key("viewer-favorite").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
-                    state.viewer_favorite.set(!state.viewer_favorite.get());
+                    let next = !state.viewer_favorite.get();
+                    state.viewer_favorite.set(next);
+                    let id = state.records.borrow().get(state.selected_file.get()).map(|r| r.id);
+                    if let Some(id) = id {
+                        let db = state.db_path.borrow().clone();
+                        let _ = lap_core::set_file_favorite(&db, id, next);
+                    }
                 }).child(ui_label("♡", 16.0, 400.0, if s.viewer_favorite.get() { ui_accent() } else { ui_text() })),
             )
             .child(
                 rune::el().key("viewer-rating").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
-                    state.viewer_rating.set((state.viewer_rating.get() + 1) % 6);
+                    let next = (state.viewer_rating.get() + 1) % 6;
+                    state.viewer_rating.set(next);
+                    let id = state.records.borrow().get(state.selected_file.get()).map(|r| r.id);
+                    if let Some(id) = id {
+                        let db = state.db_path.borrow().clone();
+                        let _ = lap_core::set_file_rating(&db, id, next as i64);
+                    }
                 }).child(ui_label("★", 16.0, 400.0, if s.viewer_rating.get() > 0 { ui_accent() } else { ui_text() })),
             )
-            .child(ui_label("⋯   ⛶   ⓘ   ×", 13.0, 400.0, ui_muted()))
+            .child(
+                rune::el().key("viewer-fullscreen").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                    state.viewer_fullscreen.set(!state.viewer_fullscreen.get());
+                }).child(ui_label("⛶", 15.0, 400.0, if s.viewer_fullscreen.get() { ui_accent() } else { ui_text() })),
+            )
+            .child(
+                rune::el().key("viewer-close-x").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                    state.viewer_open.set(false);
+                    state.viewer_fullscreen.set(false);
+                }).child(ui_label("×", 16.0, 400.0, ui_text())),
+            )
     } else {
         row()
         .key("lap-topbar")
@@ -2796,44 +2957,71 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(ui_label("▱  ", 12.0, 400.0, ui_muted()))
         .child(ui_label(format!("…  ›  {selected_name}"), 12.0, 500.0, ui_text()))
         .child(rune::el().grow(1.0))
-        .child(lap_pill("filter-control", filter_labels[s.filter_index.get() as usize % 3].to_string(), s.filter_index.get() > 0, |state: &mut AppState, _tx| {
+        .child(lap_pill("filter-control", format!("▦ {} ⌄", filter_labels[s.filter_index.get() as usize % 3]), s.filter_index.get() > 0, |state: &mut AppState, _tx| {
             state.filter_index.set((state.filter_index.get() + 1) % 3);
             apply_filters(state);
             let _ = save_ui_state(state);
         }))
-        .child(lap_pill("date-filter", date_labels[s.date_index.get() as usize % 3].to_string(), s.date_index.get() > 0, |state: &mut AppState, _tx| {
+        .child(lap_pill("date-filter", format!("◷ {} ⌄", date_labels[s.date_index.get() as usize % 3]), s.date_index.get() > 0, |state: &mut AppState, _tx| {
             state.date_index.set((state.date_index.get() + 1) % 3);
             apply_filters(state);
             let _ = save_ui_state(state);
         }))
-        .child(lap_pill("flag-filter", flag_labels[s.flag_index.get() as usize % 3].to_string(), s.flag_index.get() > 0, |state: &mut AppState, _tx| {
+        .child(lap_pill("flag-filter", format!("⚑ {} ⌄", flag_labels[s.flag_index.get() as usize % 3]), s.flag_index.get() > 0, |state: &mut AppState, _tx| {
             state.flag_index.set((state.flag_index.get() + 1) % 3);
             apply_filters(state);
             let _ = save_ui_state(state);
         }))
-        .child(lap_pill("sort-control", sort_labels[s.sort_index.get() as usize % 3].to_string(), false, |state: &mut AppState, _tx| {
+        .child(lap_pill("sort-control", format!("↕ {} ⌄", sort_labels[s.sort_index.get() as usize % 3]), false, |state: &mut AppState, _tx| {
             state.sort_index.set((state.sort_index.get() + 1) % 3);
             apply_filters(state);
             let _ = save_ui_state(state);
         }))
-        .child(ui_label("▦  ▧  ◉  ⓘ", 13.0, 400.0, ui_muted()))
+        .child(lap_pill("folder-filter", "▱ 文件夹 ⌄".to_string(), false, |_state: &mut AppState, _tx| {}))
+        .child(lap_icon_btn("grid-smaller", "−", false, |state: &mut AppState, _tx| {
+            state.grid_size.set((state.grid_size.get() - 30.0).max(150.0));
+        }))
+        .child(ui_label("●───", 10.0, 400.0, ui_muted()))
+        .child(lap_icon_btn("grid-larger", "+", false, |state: &mut AppState, _tx| {
+            state.grid_size.set((state.grid_size.get() + 30.0).min(330.0));
+        }))
+        .child(lap_icon_btn("view-grid", "▦", s.view_mode.get() == 0, |state: &mut AppState, _tx| {
+            state.view_mode.set(0);
+            state.list_view.set(false);
+        }))
+        .child(lap_icon_btn("view-list", "☰", s.view_mode.get() == 1, |state: &mut AppState, _tx| {
+            state.view_mode.set(1);
+            state.list_view.set(true);
+        }))
+        .child(lap_icon_btn("view-map", "◉", s.view_mode.get() == 2, |state: &mut AppState, _tx| {
+            state.view_mode.set(2);
+        }))
+        .child(lap_icon_btn("toggle-info", "ⓘ", s.info_open.get(), |state: &mut AppState, _tx| {
+            state.info_open.set(!state.info_open.get());
+        }))
     };
 
     // Thumbnail grid with real cached images.
+    let cell_w = s.grid_size.get();
+    let cell_h = cell_w - 26.0;
     let grid = col()
         .key("file-grid")
         .w_full()
         .gap(10.0)
         .virtual_grid(
             s.records.borrow().len(),
-            (210.0, 184.0),
+            (cell_w, cell_h),
             |s: &AppState, i| std::borrow::Cow::Owned(format!("file-{}", s.records.borrow()[i].id)),
-            |s: &AppState, i| {
+            move |s: &AppState, i| {
+                let cw = s.grid_size.get();
+                let ch = cw - 26.0;
                 let records = s.records.borrow();
                 let record = &records[i];
                 let selected = i == s.selected_file.get();
+                let rec_rating = record.rating.unwrap_or(0).clamp(0, 5) as u8;
+                let rec_fav = record.is_favorite;
                 let mut tile = col()
-                    .size(210.0, 184.0)
+                    .size(cw, ch)
                     .padding(4.0)
                     .gap(4.0)
                     .radius(12.0)
@@ -2842,12 +3030,24 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .on_press(move |state: &mut AppState, _tx: &mut Tx| {
                         if state.selected_file.get() == i {
                             state.viewer_open.set(true);
+                            state.viewer_zoom.set(1.0);
+                            state.viewer_rotate.set(0);
+                            state.viewer_favorite.set(rec_fav);
+                            state.viewer_rating.set(rec_rating);
                         } else {
                             state.selected_file.set(i);
                         }
                         state.dialog.set(0);
+                    })
+                    .on_double_press(move |state: &mut AppState| {
+                        state.selected_file.set(i);
+                        state.viewer_open.set(true);
+                        state.viewer_zoom.set(1.0);
+                        state.viewer_rotate.set(0);
+                        state.viewer_favorite.set(rec_fav);
+                        state.viewer_rating.set(rec_rating);
                     });
-                tile = tile.child(lap_thumb_el(s, i, record.id, 202.0, 140.0, SurfaceFit::Fill));
+                tile = tile.child(lap_thumb_el(s, i, record.id, cw - 8.0, ch - 44.0, SurfaceFit::Fill));
                 let mut meta = row().gap(4.0).center_y().px(2.0);
                 if record.rating.unwrap_or(0) > 0 {
                     meta = meta.child(ui_label(format!("★ {}", record.rating.unwrap_or(0)), 10.5, 500.0, ui_accent()));
@@ -2872,6 +3072,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .gap(10.0);
         if let Some(record) = &selected_record {
             let idx = selected_file.min(s.thumb_paths.len().saturating_sub(1));
+            let mut source_label = String::new();
             if record.file_type == Some(2) {
                 if let Some(video) = &s.video {
                     stage = stage.child(
@@ -2883,16 +3084,39 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                             .fill(rune::oklch(0.06, 0.0, 0.0))
                             .video(video, SurfaceFit::Fit),
                     );
+                    stage = stage.child(
+                        row().key("video-controls").gap(10.0).center_y()
+                            .child(rune::el().key("viewer-video-play").role("viewer-button").px(8.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                                if let Some(v) = &state.video { v.play(); state.playback.borrow_mut().play(); }
+                            }).child(ui_label("▶", 13.0, 500.0, ui_text())))
+                            .child(rune::el().key("viewer-video-pause").role("viewer-button").px(8.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                                if let Some(v) = &state.video { v.pause(); state.playback.borrow_mut().pause(); }
+                            }).child(ui_label("⏸", 13.0, 500.0, ui_text())))
+                            .child(ui_label("◀◀   ▶▶   🔊", 11.0, 400.0, ui_muted())),
+                    );
                 } else if let Some(poster) = &s.video_poster {
                     let mut p = rune::el().key("viewer-video-poster").role("img").w(760.0).h(520.0);
                     p = p.pixels_fit(poster.pixels(), SurfaceFit::Fit);
                     stage = stage.child(p);
                 }
             } else {
-                stage = stage.child(lap_thumb_el(s, idx, record.id, 760.0, 520.0, SurfaceFit::Fit));
+                let mut img = viewer_image_el(s, record, idx, 760.0, 520.0);
+                img = img
+                    .scale(s.viewer_zoom.get())
+                    .rotate((s.viewer_rotate.get() as f32).to_radians());
+                stage = stage.child(img);
+                source_label = s.viewer_source.borrow().clone();
             }
             stage = stage.child(ui_label(
-                format!("{}  ·  {} × {}  ·  {}°", record.name, record.width.unwrap_or(0), record.height.unwrap_or(0), s.viewer_rotate.get()),
+                format!(
+                    "{}  ·  {} × {}  ·  {}%  ·  {}°  ·  {}",
+                    record.name,
+                    record.width.unwrap_or(0),
+                    record.height.unwrap_or(0),
+                    (s.viewer_zoom.get() * 100.0).round() as i32,
+                    s.viewer_rotate.get(),
+                    source_label
+                ),
                 11.0,
                 400.0,
                 ui_muted(),
@@ -2912,8 +3136,42 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .child(ui_label("⌕", 34.0, 400.0, ui_muted()))
             .child(ui_label("未找到文件", 15.0, 500.0, ui_muted()))
             .child(ui_label("尝试浏览子文件夹，或在设置中启用显示子文件夹中的文件。", 11.0, 400.0, ui_muted()))
-    } else if s.list_view.get() {
-        col().key("list-view").w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: false }).child(grid)
+    } else if s.view_mode.get() == 1 {
+        let recs = s.records.borrow();
+        let mut list = col().key("list-view").w_full().gap(2.0).px(14.0).py(10.0);
+        for (i, record) in recs.iter().enumerate().take(120) {
+            let selected = i == s.selected_file.get();
+            list = list.child(
+                row()
+                    .key(format!("list-row-{}", record.id))
+                    .w_full()
+                    .h(64.0)
+                    .px(8.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(8.0)
+                    .fill(if selected { ui_control() } else { rune::Color::TRANSPARENT })
+                    .hover(ui_control())
+                    .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+                        if state.selected_file.get() == i { state.viewer_open.set(true); } else { state.selected_file.set(i); }
+                    })
+                    .child(lap_thumb_el(s, i, record.id, 96.0, 56.0, SurfaceFit::Fill))
+                    .child(ui_label(record.name.clone(), 12.0, 500.0, ui_text()))
+                    .child(rune::el().grow(1.0))
+                    .child(ui_label(format!("{} × {}", record.width.unwrap_or(0), record.height.unwrap_or(0)), 10.5, 400.0, ui_muted()))
+                    .child(ui_label(if record.rating.unwrap_or(0) > 0 { format!("★ {}", record.rating.unwrap_or(0)) } else { String::new() }, 10.5, 400.0, ui_accent())),
+            );
+        }
+        col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list)
+    } else if s.view_mode.get() == 2 {
+        let mut map = col().key("map-view").w_full().grow(1.0).min_h(0.0).fill(rune::oklch(0.10, 0.003, 270.0)).center().gap(8.0);
+        if let Some(image) = s.map_images.first() {
+            let mut img = rune::el().w(640.0).h(420.0).role("img");
+            img = img.pixels_fit(image.pixels(), SurfaceFit::Fit);
+            map = map.child(img);
+        }
+        map = map.child(ui_label("地图视图", 13.0, 500.0, ui_text()));
+        col().w_full().grow(1.0).min_h(0.0).child(map)
     } else {
         col()
             .key("file-scroll")
@@ -2945,7 +3203,16 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .center_y()
                 .child(ui_label("信息", 12.0, 600.0, ui_text()))
                 .child(rune::el().grow(1.0))
-                .child(ui_label("⟳  ☰  ×", 11.0, 400.0, ui_muted())),
+                .child(ui_label("⟳  ☰", 11.0, 400.0, ui_muted()))
+                .child(
+                    rune::el()
+                        .key("info-close")
+                        .role("viewer-button")
+                        .size(22.0, 22.0)
+                        .center()
+                        .on_press(|state: &mut AppState, _tx: &mut Tx| state.info_open.set(false))
+                        .child(ui_label("×", 13.0, 500.0, ui_muted())),
+                ),
         )
         .child(ui_label("预览", 10.5, 500.0, ui_muted()));
     if let Some(record) = &sel {
@@ -3009,15 +3276,20 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .child(ui_label(sel.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| "未找到文件".to_string()), 11.0, 400.0, ui_muted())),
         );
 
-    row()
+    let fullscreen = viewer_open && s.viewer_fullscreen.get();
+    let mut shell = row()
         .key("lap-shell")
         .w_full()
         .h_full()
-        .fill(ui_bg())
-        .child(lap_icon_rail())
-        .child(sidebar)
-        .child(main_col)
-        .child(info)
+        .fill(ui_bg());
+    if !fullscreen {
+        shell = shell.child(lap_icon_rail()).child(sidebar);
+    }
+    shell = shell.child(main_col);
+    if !fullscreen && s.info_open.get() {
+        shell = shell.child(info);
+    }
+    shell
 }
 
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -7211,6 +7483,14 @@ fn main() {
             list_view: Cell::new(saved_view_list),
             viewer_fit: Cell::new(true),
             viewer_open: Cell::new(false),
+            viewer_fullscreen: Cell::new(false),
+            viewer_source: RefCell::new(String::new()),
+            original_cache: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            folder_rows: Rc::new(lap_core::sidebar_folder_rows(&cli.db_path, 1, 2, 36).unwrap_or_default()),
+            folder_search_edit: TextEdit::new(String::new()),
+            grid_size: Cell::new(210.0),
+            view_mode: Cell::new(0),
+            info_open: Cell::new(true),
             viewer_zoom: Cell::new(saved_zoom),
             viewer_rotate: Cell::new(saved_rotate),
             viewer_rating: Cell::new(0),

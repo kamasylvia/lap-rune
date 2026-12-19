@@ -1561,6 +1561,45 @@ pub struct FolderRecord {
     pub file_count: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidebarFolderRow {
+    pub id: i64,
+    pub name: String,
+    pub depth: usize,
+    pub count: i64,
+}
+
+/// Lap-like nested folder rows for one album: path depth relative to album root, direct file counts,
+/// capped to top levels so the sidebar remains readable; read-only.
+pub fn sidebar_folder_rows(db_path: &std::path::Path, album_id: i64, max_depth: usize, limit: usize) -> Result<Vec<SidebarFolderRow>, String> {
+    let conn = read_only_conn(db_path)?;
+    let base: String = conn
+        .query_row("SELECT COALESCE(path, '') FROM albums WHERE id = ?1", [album_id], |r| r.get(0))
+        .unwrap_or_default();
+    let base = base.trim_end_matches('/').to_string();
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.name, f.path, (SELECT COUNT(*) FROM afiles a WHERE a.folder_id = f.id) \
+         FROM afolders f WHERE f.album_id = ?1 ORDER BY f.path COLLATE NOCASE",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([album_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, name, path, count) = row.map_err(|e| e.to_string())?;
+        let rel = if !base.is_empty() && path.starts_with(&base) {
+            path[base.len()..].trim_matches('/')
+        } else {
+            path.trim_matches('/')
+        };
+        let depth = rel.split('/').filter(|s| !s.is_empty()).count().saturating_sub(1);
+        if depth <= max_depth {
+            out.push(SidebarFolderRow { id, name, depth, count });
+            if limit > 0 && out.len() >= limit { break; }
+        }
+    }
+    Ok(out)
+}
+
 /// Folder tree read backend (R2 navigation pane).
 pub trait FolderQueryBackend {
     fn list_folders(&self, album_id: i64) -> Result<Vec<FolderRecord>, String>;
@@ -3660,6 +3699,28 @@ pub fn set_fold_search_excluded(db_path: &std::path::Path, folder_id: i64, exclu
     let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
     let changed = conn.execute("UPDATE afolders SET is_excluded_from_search=?1 WHERE id=?2", rusqlite::params![excluded as i64, folder_id]).map_err(|e| e.to_string())?;
     Ok(changed > 0)
+}
+
+pub fn set_file_rating(db_path: &std::path::Path, file_id: i64, rating: i64) -> Result<bool, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    let changed = conn.execute("UPDATE afiles SET rating=?1 WHERE id=?2", rusqlite::params![rating, file_id]).map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+pub fn original_file_path(db_path: &std::path::Path, file_id: i64) -> Result<Option<std::path::PathBuf>, String> {
+    let conn = read_only_conn(db_path)?;
+    let row = conn.query_row(
+        "SELECT f.path, a.name FROM afiles a JOIN afolders f ON f.id = a.folder_id WHERE a.id = ?1",
+        [file_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    );
+    match row {
+        Ok((dir, name)) => {
+            let path = std::path::Path::new(&dir).join(name);
+            Ok(path.is_file().then_some(path))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 pub fn set_file_favorite(db_path: &std::path::Path, file_id: i64, fav: bool) -> Result<bool, String> {
