@@ -1,0 +1,311 @@
+# Lap → Lap Rune Migration Completeness Checklist
+
+Status legend: **DONE** = implemented and verified with a real screenshot/headless proof listed; **PARTIAL** = partially implemented, missing bits listed; **MISSING** = not implemented; **INTENTIONAL-DROP** = fork decision with reason. Source refs are upstream Lap files (`src-vite/src/...`, `src-tauri/src/...`) present in this fork; Lap Rune refs are `crates/lap-rune-bridge/src/main.rs` (UI) or `crates/lap-core/src/lib.rs` (backend). Never flip a row to DONE without a real-window screenshot + observed verification in the same/previous recorded batch.
+
+## Summary counts
+
+| Group | DONE | PARTIAL | MISSING | INTENTIONAL-DROP |
+|---|---:|---:|---:|---:|
+| 1. 主壳 / 侧栏 / rail | 5 | 6 | 1 | 0 |
+| 2. 图库网格 / 浏览 | 1 | 11 | 1 | 0 |
+| 3. 查看器 | 5 | 10 | 0 | 0 |
+| 4. 搜索 | 2 | 2 | 2 | 0 |
+| 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
+| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 10 | 20 | 41 | 0 |
+| 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 10 | 6 | 0 |
+| 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 12 | 19 | 7 | 0 |
+| 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
+| 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 1 | 2 | 0 |
+| 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 4 | 5 | 1 | 0 |
+| 12. 关于 / 更新 / 发布 | 1 | 2 | 1 | 2 |
+| **Total** | **49** | **96** | **65** | **2** |
+
+## Per-batch gate (mandatory)
+
+Every UI/parity batch must: (1) update the affected rows in this file with current status + missing bits; (2) attach/record real-window screenshot path(s) or observed headless proof; (3) run `clippy --all-targets -- -D warnings` and `scripts/rune_bridge_gate.sh` (provisional local evidence, not CI green); (4) update `docs/UI-PARITY.md`, `#5/#8/#13`; (5) rebuild `/tmp/lap-rune-manual/Lap Rune.app` and report binary/zip sha256 when user-visible UI changed. A row may not flip to DONE from code inspection alone. Owner-reported defects stay tracked as open rows until fixed and freshly verified.
+
+## 1. 主壳 / 侧栏 / rail
+
+| ID | Lap source ref | Lap Rune status | Missing bits / verification |
+|---|---|---|---|
+| SHELL-01 | `App.vue`, `components/Content.vue` 3-pane shell | DONE | Dark/light 3-pane shell; screenshots `/tmp/lap-rune-light-main.png` (avg lum 178.6), `/tmp/nat-release-smooth.png`; clippy/gate recorded. |
+| SHELL-02 | `components/Library.vue` icon rail | DONE | `rail-0..7` 库/相册/合集/日历/标签/人物/地图/相机 + bottom `rail-8` settings gear; screenshots `/tmp/lap-rune-rail-{库,相册,合集,日历,标签,人物,地图,相机}.png`, `/tmp/lap-rune-rail-settings.png`. |
+| SHELL-03 | `Library.vue` nested folder sidebar | PARTIAL | Nested folder tree, collapse/expand, clipped rows, `合集` fixed; screenshots `/tmp/tree-frames2/sheet.png`, `/tmp/tree-collapse-test.png`, `/tmp/tree-frames3/sheet.png`. Missing: Lap folder sort/date sorting, showSubfolderFiles setting, full drag/drop into folders. |
+| SHELL-04 | `Library.vue` sidebar search/filter | PARTIAL | Folder name filter + search field `q`/toolbar; no Lap per-view category sort/filter parity. |
+| SHELL-05 | `Content.vue` top toolbar actions | DONE | Compact action toolbar Import/Metadata/Delete/Settings/Rename/Tags/Move/Libraries/Relink/AI/Thumbs/Albums/Tags admin/Collections/Folders/Compare/Slideshow/Auto-advance/Open external; packaged click Import/Cancel/Escape verified (`/tmp` tree evidence in #5); reset/toolbar keys in `main.rs:3419`. |
+| SHELL-06 | `Breadcrumb.vue` folder/album breadcrumb | DONE | Folder scope breadcrumb; `/tmp/lap-rune-folder-scope.png`; filter/sort selected scope resets scroll (`apply_filters`). |
+| SHELL-07 | `StatusBar.vue` status bar | PARTIAL | File count + selected filename; setting `show_status_bar` toggles bar (this batch, verified below). Missing: Lap configurable statusBarFields / customize dialog. |
+| SHELL-08 | `InfoTooltip.vue`, hover info tooltip | MISSING | No grid hover tooltip; `hoverInfoTooltip` setting not implemented. |
+| SHELL-09 | `ContextMenu.vue` context menu | PARTIAL | Right-click grid selection + context actions incl. rating/favorite/delete verified `/tmp/lap-rune-context-menu.png`; no full Lap menu entries (move/copy/paste/reveal/refresh). |
+| SHELL-10 | `SmartAlbumList.vue` smart albums | PARTIAL | Collections/label rail views exist; arbitrary SmartQueryParams rule DSL not migrated (FileFilter subset only; see `command-inventory.md`). |
+| SHELL-11 | `SelectionPanel.vue` selection panel | PARTIAL | Multi-select Cmd/Shift/Cmd+A + bulk favorite/rating/tag/trash; screenshot `/tmp/lap-rune-bulk-select.png`; no Lap selection-chunk panel details. |
+| SHELL-12 | `Image.vue` / lazy image render | DONE | Async `ImageCache::file_scaled` with stored `IMAGE_WAKER`, keyed/clipped tiles, no sync `.wait()` in render; native scroll frames 45/45 no black. |
+
+## 2. 图库网格 / 浏览
+
+| ID | Lap source ref | Lap Rune status | Missing bits / verification |
+|---|---|---|---|
+| GRID-01 | `GridView.vue`, `Content.vue` card/grid view | PARTIAL | Manual mounted window 12 rows/48 tiles + native scrolling; screenshots `/tmp/qp-final-scroll.png`, `/tmp/nat-release-smooth.png`; missing card/tile/justified/masonry styles + labelSecondary. |
+| GRID-02 | `GridView.vue` list/filmstrip/map modes | PARTIAL | grid/list/map toolbar toggle; screenshots `/tmp/lap-rune-rail-map.png`; list is simple list, not Lap filmstrip; no previewPosition. |
+| GRID-03 | `GridView.vue` zoom (`view.zoomIn/Out`), grid size | PARTIAL | toolbar `grid-smaller/grid-larger`, persisted `grid_size` 150–330; no Lap fine slider / 256-512-1024 quality setting. |
+| GRID-04 | `GridView.vue` thumbnail scaling | PARTIAL | `settings_grid_scaling` cycle Fit/Fill/Stretch wired + persisted (this batch); verify screenshot below. |
+| GRID-05 | `GridView.vue` thumbnail corners | PARTIAL | `settings-grid-corners` cycle 跟随主题/直角 wired + persisted (this batch); verify below. |
+| GRID-06 | `GridView.vue` spacing | PARTIAL | `settings-grid-spacing` 紧凑/舒适/宽松 changes grid gap 6/10/14 and layout stride (this batch); verify below. |
+| GRID-07 | `GridView.vue` labels/badges | PARTIAL | filename + star/favorite badges; no Lap labelPrimary/labelSecondary/thumbnailBadge selectors (format/ISO/shutter/aperture/focal/exposure). |
+| GRID-08 | `GridView.vue` hover preview/tooltip | MISSING | no hover preview/tooltip. |
+| GRID-09 | `GridView.vue` selection/click/double-click | DONE | click/double-click viewer, Cmd/Shift selection, `/tmp/scroll-selection-viewer.png`; viewer opened index 53/10000. |
+| GRID-10 | `FilterPanel.vue` multi-criteria filter | PARTIAL | rating/favorite/culling/date/tag/collection SQL filters; `/tmp/filter-test.db` results=5; no full Lap filter panel UI. |
+| GRID-11 | `SortMenuButton.vue` sorting | PARTIAL | name/date/rating sort cycles + SQL sort; no full Lap sort menu fields. |
+| GRID-12 | `GridView.vue` empty/loading/error states | PARTIAL | empty label/loading placeholders exist; no full Lap error/retry state. |
+| GRID-13 | Native wheel/trackpad + smooth scroll | PARTIAL | Native scroll viewport + on_scroll_offset + 12-row fixed window; gate scripted wheel offset 360; release notch recording `/tmp/natrec3.mov` 37/39 intervals one 60fps frame; 45 rig scroll frames min lum 20.6/0 black, gutter photo pixels 0 (`/tmp/qp-final-scroll.png`). Honest: rubber-band not automated; scroll offset not persisted. |
+
+## 3. 查看器
+
+| ID | Lap source ref | Lap Rune status | Missing bits / verification |
+|---|---|---|---|
+| VIEW-01 | `MediaViewer.vue` viewer open/close/navigation | DONE | viewer opens selected record, filmstrip/keys, Escape; `/tmp/scroll-selection-viewer.png`; native scroll selection verified. |
+| VIEW-02 | `MediaViewer.vue` image fit/zoom/rotate | PARTIAL | zoom/rotate buttons + keys, `.scale/.rotate`, clipped canvas; `/tmp/lap-rune-viewer-zoom.png`; imageFitMode setting missing (fit fixed). |
+| VIEW-03 | `MediaViewer.vue` caption/status bar | DONE | Dedicated opaque `viewer-caption-strip` sits below clipped `viewer-canvas`; name·dims·scale·angle primary, middle-ellipsized source path. Verified real-window screenshots: photo `/tmp/caption-photo.png`, 125%+90° `/tmp/caption-zoom-rotate.png`, fullscreen `/tmp/caption-fullscreen.png`, video `/tmp/caption-video.png`; caption strip never intersects image/video pixels (strip boundaries below canvas). Owner bug fixed. |
+| VIEW-04 | `MediaViewer.vue` EXIF/file info | DONE | EXIF/file info panel + `Info #`; `/tmp/lap-rune-viewer-filmstrip-exif.png`; dynamic SELECT fixed `Invalid column index: 9`. |
+| VIEW-05 | `MediaViewer.vue` filmstrip | DONE | 9-thumb filmstrip under viewer, selected highlight; `/tmp/lap-rune-viewer-filmstrip-exif.png`. |
+| VIEW-06 | `MediaViewer.vue` rating/favorite/culling | DONE | keys 1–5/0/f/p/x/u + buttons; XMP auto-writeback verified (`/tmp/settings-fixture.db` id 694 DB/sidecar; off unchanged sha). |
+| VIEW-07 | `MediaViewer.vue` video controls | PARTIAL | poster/video surface, play/pause/seek/step/volume/mute controls + keys; `/tmp/lap-rune-video-seek-dragged.png`; real-window AVFoundation readiness caveat remains (headless `Video: Loading` vs packaged Ready earlier). |
+| VIEW-08 | `MediaViewer.vue` slideshow/compare | PARTIAL | slideshow + compare seams/buttons and CLI env interval; no Lap interval/transition settings UI. |
+| VIEW-09 | `MediaViewer.vue` fullscreen | PARTIAL | fullscreen hides rail/sidebar/info; keys Escape exits; screenshot evidence limited; caption strip must stay outside image in fullscreen (verify below). |
+| VIEW-10 | `MediaViewer.vue` background | PARTIAL | `settings-viewer-bg` cycles 主题/黑/深灰/中灰/浅灰/白 and applies to canvas (this batch); verify below. |
+| VIEW-11 | `MediaViewer.vue` auto-play/loop video | PARTIAL | `settings-video-loop` toggles Player looping + persists; autoPlayVideo setting still MISSING (manual play). |
+| VIEW-12 | `MediaViewer.vue` image navigator/histogram/sharpness grid | PARTIAL | histogram + AF overlay/fallback exist; navigator view modes/size/sharpness grid MISSING. |
+| VIEW-13 | `MediaViewer.vue` original preview/RAW | PARTIAL | cached ffmpeg 1600px original preview toggle; RAW decoded proxy + 50MP soak (`/tmp/lap-50mp.jpg`, `image_soak_frames=8 p50 8.72ms max 9.65`); real camera RAW fixture absent. |
+| VIEW-14 | `MediaViewer.vue` compare | PARTIAL | compare mode seam/toggle; screenshot `/tmp/lap-rune-viewer-filmstrip-exif.png` shows chrome; no full side-by-side/zoom-sync verification. |
+| VIEW-15 | `ImageView` keyboard shortcuts | PARTIAL | Escape/arrows/Space/./,/,± zoom/rotate? subset verified; full Lap shortcut matrix in §14. |
+
+## 4. 搜索
+
+| ID | Lap source ref | Lap Rune status | Missing bits / verification |
+|---|---|---|---|
+| SEARCH-01 | `Search` view / `search` command | DONE | real text input + `search_file_ids` LIKE name/title/desc/tags; scripted `00002` → `Results: 1`; `/tmp/lap-rune-search.png`. |
+| SEARCH-02 | Semantic/CLIP search | DONE | async `SemanticSearchJob` worker, progress/cancel controls; verified `搜索中…`/`取消`, done 200 results `#1 0.307 LTM03190.ARW`; `/tmp/lap-rune-semantic-search.png`. Caveat: cancel only discards after inference returns. |
+| SEARCH-03 | `settings.imageSearch.model/thresholdIndex` | MISSING | single bundled text model; no multilingual download/model selector or threshold presets UI. |
+| SEARCH-04 | `similarPhotos` grouping threshold | MISSING | similar scan backend exists; no grouping setting UI. |
+| SEARCH-05 | face recognition toggle/threshold | PARTIAL | face detection/embedding/scan jobs (`det_500m`, `w600k_mbf`) + storage; no `face.enabled`/cluster threshold settings UI. |
+| SEARCH-06 | Smart/arbitrary query rules | PARTIAL | FileFilter subset; arbitrary `SmartQueryParams` rule DSL documented gap (`#4/#5`, `command-inventory.md`). |
+
+## 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机
+
+| ID | Lap source ref | Lap Rune status | Missing bits / verification |
+|---|---|---|---|
+| RAIL-01 | `AlbumList.vue`, `AlbumFolder.vue`, `AlbumEdit.vue` | PARTIAL | album rail view filters files (`album_file_ids`); album admin dialog create/rename/delete/reorder/cache cleanup via real forms verified prior (`#5`), GUI typed proof; missing full Lap album edit/cover UI. |
+| RAIL-02 | `AlbumFolder.vue` folder create/rename/move/delete | PARTIAL | quick/admin forms + backend ops wired; verified folder create/rename/move on `/tmp/folder-safe.db`; missing drag/drop folder tree and full dialog flows. |
+| RAIL-03 | `CollectionTray.vue`, `AddToCollectionDialog.vue` | PARTIAL | collections rail view + admin create/rename/delete/add/remove/clear/reorder and typed form proof; missing dedicated multi-select add-to-collection dialog UX? backend op exists; mark PARTIAL until dialog parity. |
+| RAIL-04 | `Calendar.vue`, `CalendarMonthly.vue`, `CalendarDaily.vue` | PARTIAL | calendar rail view months/day navigation + screenshots `/tmp/lap-rune-calendar.png`; missing year view/range picker parity and calendarSort setting. |
+| RAIL-05 | Tag rail / tag editor | PARTIAL | tags rail view, tag admin create/rename/move/delete/attach, typed forms, XMP tag writeback; screenshot `/tmp/lap-rune-tags.png`; missing full drag/tag edit dialog and tagSort setting. |
+| RAIL-06 | `Person.vue` people view | PARTIAL | people rail list/counts + backend rename/merge/delete/faces; screenshot `/tmp/lap-rune-people.png`; no face cluster UI/management beyond backend. |
+| RAIL-07 | `MapView.vue`, `PhotoMapView.vue` | PARTIAL | map view pan/zoom/pins/tiles offline; screenshots `/tmp/lap-rune-map-pins.png`, `/tmp/lap-rune-light-map.png` (avg lum 223.9); missing online providers (global/Tianditu), token setting, map theme, marker size setting. |
+| RAIL-08 | `Camera.vue`, `Location.vue` | PARTIAL | camera/lens filter rail view (`ILCE-7RM5` → 4000 files, `/tmp/lap-rune-rail-camera-filtered.png`); Location view and cameraSort/locationSort settings missing. |
+
+## 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`）
+
+Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Advanced 6, Shortcuts 7, About 8. Lap Rune currently renders the expanded settings as one scrollable dialog (rows below), not Lap tab layout. Persistence keys are Lap's keys where migrated; Rune-owned keys are marked.
+
+| ID | Lap setting / label | Default | Persistence key | Effect | Lap Rune status / evidence |
+|---|---|---|---|---|---|
+| SET-01 | Settings tabs (General/Grid/Viewer/RAW/Metadata/Search/Advanced/Shortcuts/About) | tabIndex 0 | `settings.tabIndex` | tab navigation | PARTIAL: single scroll body in dialog; rows grouped by headings; no Lap 9-tab nav. |
+| SET-02 | Language (`language`) | `en` | `settings.language` | UI locale | MISSING: Chinese-only UI; no locale switch. |
+| SET-03 | `languageInitialized` | false | `settings.languageInitialized` | first-run language init | MISSING (no language system). |
+| SET-04 | Date/time format (`dateTimeFormat`) | 0 follow system | `settings.dateTimeFormat` | date formatting locale | MISSING; dates use fixed formatter. |
+| SET-05 | Appearance (`appearance`) | 1 dark | `appearance` (Rune) | light/dark/system | PARTIAL: light/dark pill persisted (`settings-theme`); follow-system missing; light screenshots `/tmp/lap-rune-light-*.png`. |
+| SET-06 | Light theme (`lightThemeId`) | `light` | `settings.lightThemeId` | theme selection | MISSING: official default palette only. |
+| SET-07 | Dark theme (`darkThemeId`) | `dark` | `settings.darkThemeId` | theme selection | MISSING: official default palette only. |
+| SET-08 | `customThemes` / ThemeEditor | `{}` | `settings.customThemes` | per-theme color overrides | MISSING: no theme editor dialog. |
+| SET-09 | Font scale (`scale`) | 1 | `settings.scale` | root font-size scale | MISSING; fixed sizes. |
+| SET-10 | Show tooltips (`showToolTip`) | true | `settings.showToolTip` | hover tooltip | MISSING (see SHELL-08). |
+| SET-11 | Display status bar (`showStatusBar`) | true | `show_status_bar` (Rune) | hides/shows status bar | DONE: `settings-status-bar` toggle persists (`show_status_bar:false`), restart hides status line (`START_HAS_STATUS False`); `/tmp/settings-grid-effect.png` no bottom status bar. |
+| SET-12 | Status bar fields (`statusBarFields`) | null | `settings.statusBarFields` | customize fields | MISSING: fixed count + name only; no customize dialog. |
+| SET-13 | File delete behavior (`fileDeleteBehavior`) | `trash` | `settings.fileDeleteBehavior` | trash vs permanent | PARTIAL: native trash/permanent buttons in delete workflow; no persisted setting row. |
+| SET-14 | `debugMode` | false | `settings.debugMode` | debug diagnostics | MISSING (Lap hides debug UI by default). |
+| SET-15 | Folder sort (`folderSort`) | 0 name asc | `settings.folderSort` | folder tree order | MISSING: tree fixed DB/name order. |
+| SET-16 | Calendar sort (`calendarSort`) | 0 taken asc | `settings.calendarSort` | calendar grouping sort | MISSING. |
+| SET-17 | Tag sort (`tagSort`) | 0 name asc | `settings.tagSort` | tag order | MISSING. |
+| SET-18 | Location sort (`locationSort`) | 0 | `settings.locationSort` | location order | MISSING (Location view not migrated). |
+| SET-19 | Person sort (`personSort`) | 0 | `settings.personSort` | person order | MISSING. |
+| SET-20 | Camera/lens sort (`cameraSort`) | 0 | `settings.cameraSort` | camera order | MISSING. |
+| SET-21 | Show subfolder files (`showSubfolderFiles`) | false | `settings.showSubfolderFiles` | include subfolder files | MISSING. |
+| SET-22 | Group RAW+JPEG (`groupRawJpegPairs`) | false | `settings.groupRawJpegPairs` | raw pairing display | PARTIAL: raw_jpeg_pairs scan/index exists; no grouping display/setting row. |
+| SET-23 | RAW pair display source (`rawPairDisplaySource`) | `jpeg` | `settings.rawPairDisplaySource` | jpeg/raw when grouped | MISSING. |
+| SET-24 | RAW preview source (`rawPreviewSource`) | `embedded` | `settings.rawPreviewSource` | embedded/rendered/brightened | PARTIAL: embedded/preview seam + RAW proxy; no selector persisted. |
+| SET-25 | Thumbnail quality (`thumbnailSize`) | 512 | `settings.thumbnailSize` | 256/512/1024 quality | PARTIAL: `settings-thumb-size` cycles view size 150/210/270/330px (persisted `grid_size`), not quality presets. |
+| SET-26 | Map provider (`mapProvider`) | `global` | `settings.mapProvider` | global/Tianditu | MISSING: offline tiles only. |
+| SET-27 | Tianditu token (`tiandituToken`) | `''` | `settings.tiandituToken` | map auth token | MISSING. |
+| SET-28 | Map marker size (`mapMarkerSize`) | 64 | `settings.mapMarkerSize` | map pin size | MISSING (fixed pin size). |
+| SET-29 | Map theme (`mapTheme`) | 0 standard | `settings.mapTheme` | standard/satellite | MISSING. |
+| SET-30 | Grid size position (`grid.sizePosition`) | 0 | `settings.grid.sizePosition` | zoom slider | PARTIAL: toolbar +/- grid size 150–330 persisted (`grid_size`); no slider. |
+| SET-31 | Grid style (`grid.style`) | 0 card | `settings.grid.style` | card/tile/justified/masonry | PARTIAL: grid/list/map mode only; no styles. |
+| SET-32 | Grid view mode (`grid.viewMode`) | `grid` | `settings.grid.viewMode` | grid/filmstrip/map | PARTIAL: grid/list/map toggle; list is not Lap filmstrip. |
+| SET-33 | Grid scaling (`grid.scaling`) | 1 Crop to Fill | `grid_scaling` (Rune) | Fit/Fill/Stretch thumbs | PARTIAL: `settings-grid-scaling` wired + persists (`grid_scaling:2`), restart label `拉伸` verified; pixel crop difference not separately measured (blank thumbnail fixture). |
+| SET-34 | Thumbnail corners (`grid.thumbnailCorners`) | 0 follow theme | `grid_square_corners` (Rune) | square vs rounded corners | DONE: `settings-grid-corners` wired + persists (`grid_square_corners:true`), restart label `直角`; `/tmp/settings-grid-effect.png` shows square tile corners. |
+| SET-35 | Grid spacing (`grid.spacing`) | 1 Comfortable | `grid_spacing` (Rune) | 6/10/14 gap + stride | DONE: `settings-grid-spacing` wired + persists (`grid_spacing:2`), restart label `宽松`; `/tmp/settings-grid-effect.png` shows wide 14px gaps/stride. |
+| SET-36 | Primary grid label (`grid.labelPrimary`) | 1 Name | `settings.grid.labelPrimary` | card label | PARTIAL: name always shown; not selectable. |
+| SET-37 | Secondary grid label (`grid.labelSecondary`) | 3 Dimension | `settings.grid.labelSecondary` | secondary label | MISSING: no grid dimension label/selector. |
+| SET-38 | Thumbnail badge (`grid.thumbnailBadge`) | 0 empty | `settings.grid.thumbnailBadge` | format/ISO/shutter/etc badge | PARTIAL: star/favorite badges only; no selector. |
+| SET-39 | Hover info tooltip (`grid.hoverInfoTooltip`) | false | `settings.grid.hoverInfoTooltip` | tooltip on grid hover | MISSING. |
+| SET-40 | Filmstrip preview position (`grid.previewPosition`) | 1 bottom | `settings.grid.previewPosition` | viewer preview placement | MISSING. |
+| SET-41 | Viewer fit mode (`imageFitMode`) | `fit` | `settings.imageFitMode` | fit/shrink | PARTIAL: viewer fits via SurfaceFit; no selector. |
+| SET-42 | Mouse wheel mode (`mouseWheelMode`) | 1 zoom | `settings.mouseWheelMode` | wheel prev/next vs zoom | MISSING: wheel scrolls grid; viewer wheel mode not configurable. |
+| SET-43 | Slideshow interval (`slideShowInterval`) | 1s | `settings.slideShowInterval` | 1/3/5/10/30/60s | PARTIAL: env `LAP_RUNE_SLIDESHOW_MS`/default 1000ms; no setting row. |
+| SET-44 | Slideshow transition (`slideShowTransition`) | 0 Slide | `settings.slideShowTransition` | Slide/Fade/None | MISSING. |
+| SET-45 | Navigator view mode (`navigatorViewMode`) | 0 Auto | `settings.navigatorViewMode` | Auto/Always/Hide | MISSING. |
+| SET-46 | Navigator view size (`navigatorViewSize`) | 240 | `settings.navigatorViewSize` | 160/240/320/400 | MISSING. |
+| SET-47 | Navigator sharpness grid (`navigatorSharpnessGrid`) | false | `settings.navigatorSharpnessGrid` | grid overlay | MISSING. |
+| SET-48 | Viewer background (`viewBackground`) | 0 default | `view_background` (Rune) | theme/black/grays/white | DONE: `settings-viewer-bg` wired + persists (`view_background:1`), restart label `黑色`; `/tmp/caption-bg-black.png` shows black canvas while caption strip stays outside image area. |
+| SET-49 | Auto-play video (`autoPlayVideo`) | true | `settings.autoPlayVideo` | auto play on open | MISSING: manual play only. |
+| SET-50 | Loop video (`loopVideo`) | false | `video_loop` (Rune) | Player looping | PARTIAL: `settings-video-loop` wired + persists (`video_loop:true`), restart label `开`; `Player::set_looping` initialized/toggled; live looping playback frame not separately observed. |
+| SET-51 | External apps image/video (`externalApps`) | empty | `settings.externalApps` | default app mapping | MISSING UI: only `LAP_RUNE_OPEN_PROGRAM` seam. |
+| SET-52 | Image search model (`imageSearch.model`) | 0 English | `settings.imageSearch.model` | default/multilingual model | MISSING: bundled model only; no selector/download UI (`settings-ai-download` downloads required 5 models, not multilingual image-search model). |
+| SET-53 | Image search threshold (`imageSearch.thresholdIndex`) | 2 Standard | `settings.imageSearch.thresholdIndex` | similarity cutoff | MISSING. |
+| SET-54 | Similar-photo grouping threshold (`similarPhotos.groupingThresholdIndex`) | 1 Strict | `settings.similarPhotos.groupingThresholdIndex` | grouping strictness | MISSING. |
+| SET-55 | Face recognition enabled (`face.enabled`) | false | `settings.face.enabled` | enable face search | PARTIAL: face detection/embedding backend; no toggle (MISSING row). |
+| SET-56 | Face cluster threshold (`face.clusterThresholdIndex`) | 2 Medium | `settings.face.clusterThresholdIndex` | cluster cutoff | MISSING. |
+| SET-57 | Import XMP sidecars (`importXmpSidecars`) | true | `settings.importXmpSidecars` | sidecar import | PARTIAL: XMP import seam/dialog helpers; no setting row. |
+| SET-58 | Default creator (`defaultCreator`) | `''` | `settings.defaultCreator` | metadata default | MISSING. |
+| SET-59 | Default copyright (`defaultCopyright`) | `''` | `settings.defaultCopyright` | metadata default | MISSING. |
+| SET-60 | XMP auto-write (Lap runtime `set_xmp_auto_write`) | false | `xmp_auto_writeback` (Rune) | write sidecar on edits | DONE: `settings-xmp`, fixture proof DB/sidecar + off unchanged. |
+| SET-61 | Viewer original preview (Rune-specific seam) | true | `viewer_original` | ffmpeg 1600px original preview | DONE: `settings-viewer-original`; `/tmp/lap-rune-viewer-zoom.png`. |
+| SET-62 | Storage DB path (`advanced.data_storage`) | app default | `db_storage_dir`, `library_path` | live DB switch | DONE: `settings-db-apply` live switch `/tmp/five-db-new/library.db` → 3 files; invalid path rejected; `/tmp/lap-rune-live-storage-switch.png`. |
+| SET-63 | Thumbnail cache path (`advanced.thumbnail_cache`) | app default | `thumbnail_cache_dir` | live cache switch | DONE: `settings-cache-apply` label/persistence verified `缓存已切换: /tmp/settings-cache-new`; invalid path rejected; honest: state/persistence proof, not pixel diff. |
+| SET-64 | Thumbnail cache cleanup (`advanced.thumbnail_cache.cleanup`) | — | — | remove unused cache | PARTIAL: backend `--thumb-maint clean/clear/regen` + CLI proof; settings dialog has no cleanup button/confirmation UI. |
+| SET-65 | Database backup/restore (`BackupDialog`, `RestoreDialog`) | — | — | DB backup/restore | PARTIAL: backend backup/restore seam; no settings buttons/dialogs. |
+| SET-66 | One-click official Lap import (`ImportOfficialLapDialog`) | — | `libraries-changed` | import official library copy | DONE: settings row polls official Lap process, disabled while running; backend copy/DB snapshot/cache merge verified prior; owner use pending. |
+| SET-67 | AI required models status/download/cancel | 5 bundled models | — | model status + download progress | DONE: `present=5/5`, in-flight progress screenshot `/tmp/lap-rune-ai-progress.png` (`0.1/1.0 MB 14%`), cancel `/tmp/lap-rune-ai-cancelled.png`, done `/tmp/lap-rune-ai-progress-done.png`, unknown length `/tmp/lap-rune-ai-indeterminate.png`. |
+| SET-68 | Map provider settings UI | — | same as SET-26/27 | provider/token | MISSING. |
+| SET-69 | Diagnostics/debug mode | — | same as SET-14 | debug info | MISSING UI; CLI `--diagnostics` only. |
+| SET-70 | Shortcuts viewer page (`SHORTCUTS`) | — | — | shortcut reference | MISSING: no in-settings shortcut page. |
+| SET-71 | About page (`SettingsAbout.vue`) | — | — | version/commit/license/links | PARTIAL: `关于` shows version/commit/models/DB version; missing build time/license/repo/issues/privacy links. |
+
+## 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框
+
+| ID | Lap source ref | Lap Rune status | Missing bits / verification |
+|---|---|---|---|
+| DLG-01 | `ImportOrganizeDialog.vue` | PARTIAL | quick dialog 1 import copy/move destination fields + `run_import_dialog`; script/tree evidence; missing full organize preview/conflict choices. |
+| DLG-02 | `FileConflictDialog.vue` | PARTIAL | backend no-overwrite safe copy seam; no full conflict dialog UI. |
+| DLG-03 | `EditMetadataDialog.vue` / `FileInfoFieldsDialog.vue` | PARTIAL | metadata title/description/rating dialog save + DB proof `(4,'TypedTitle','Test')`; missing full Lap fields/custom field toggles. |
+| DLG-04 | `FileDeleteDialog.vue` | PARTIAL | delete confirm + permanent two-step + trash + XMP sidecar move; sidecar trash proof `/tmp/trash-xmp-out/...jpg.xmp`; no configurable fileDeleteBehavior setting. |
+| DLG-05 | `BatchRenameDialog.vue` | PARTIAL | rename preview dry-run / batch rename backend + `apply_batch_rename`; no full batch-rename dialog UI. |
+| DLG-06 | `AddToCollectionDialog.vue` | PARTIAL | collection admin add/remove files; no dedicated multi-select dialog. |
+| DLG-07 | `AlbumRelinkDialog.vue` | DONE | relink preview + confirm wired; official-copy fixture `updated_folders=351`; quick dialog 8 rows verified. |
+| DLG-08 | `ExternalAppsDialog.vue` | MISSING | no external apps settings UI. |
+| DLG-09 | `DedupSettings.vue` / `DedupPane.vue` | PARTIAL | duplicate counts + similar scan backend; no dedup pane/settings UI. |
+| DLG-10 | `BackupDialog.vue`, `RestoreDialog.vue` | PARTIAL | backend backup/restore seam; no dialogs. |
+| DLG-11 | `ChangeLocationDialog.vue` | MISSING | no dialog; cache migration CLI seam only. |
+| DLG-12 | `StatusBarFieldsDialog.vue` | MISSING | no status bar fields customization. |
+| DLG-13 | Theme editor dialog | MISSING | no theme editor. |
+| DLG-14 | `RefreshFileInfoDialog.vue` | PARTIAL | backend refresh info seam; no dialog UI. |
+| DLG-15 | `EditCaptureMetadataDialog.vue` | MISSING | no capture metadata edit dialog. |
+| DLG-16 | `IndexRecoveryDialog.vue` | MISSING | no index recovery dialog. |
+| DLG-17 | ImportOfficialLapDialog | DONE | Settings import row + backend copy/snapshot/collision/abort verified; quick dialog UI present. |
+| DLG-18 | Library switch / add / edit / remove dialog | PARTIAL | library list/switch/relink + `LibraryStore` backend; settings row; no full Lap library manager UI? switch dialog rows verified with fixture; mark PARTIAL for add/edit/hide/reorder UI. |
+| DLG-19 | Confirm / two-step delete | DONE | dangerous permanent two-click confirm + backdrop dim; tree proof in #5. |
+| DLG-20 | Generic dialog keyboard Escape/cancel | DONE | Escape closes top dialog + viewer/menu; verified import cancel/Escape packaged. |
+
+## 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections）
+
+| ID | Lap action(s) | Default Lap shortcut | Lap Rune status / missing |
+|---|---|---|---|
+| SC-01 | `app.sidebar.toggle` | ⌘B | PARTIAL: sidebar toggle button; no ⌘B key verified/handled? |
+| SC-02 | `app.scale.increase/decrease/reset` | ⌘=/⌘-/⌘0 | MISSING: font scale shortcuts not wired. |
+| SC-03 | `app.preferences` | ⌘, | PARTIAL: `e` key and gear open settings; ⌘, not verified. |
+| SC-04 | `app.search` | ⌘/ | PARTIAL: `q`/toolbar opens search; ⌘/ not verified. |
+| SC-05 | `view.zoomIn/zoomOut` (thumbnails) | arrows/± | PARTIAL: grid size toolbar buttons, no full wheel/key matrix parity. |
+| SC-06 | `view.previous/next/first/last/pageUp/pageDown` | arrows/Home/End/Page | PARTIAL: viewer arrows/prev next; Home/End/Page not all verified. |
+| SC-07 | `view.quickPreview` | Space (content) | MISSING: Space toggles video playback in viewer; quick preview overlay not implemented. |
+| SC-08 | `file.openNewWindow` | ⌘⏎ | MISSING. |
+| SC-09 | `file.openExternalApp` | ⇧⌘E | PARTIAL: toolbar `external-open`/env seam; shortcut not verified. |
+| SC-10 | `file.editImage` | ⌘E | MISSING. |
+| SC-11 | `file.searchSimilar` | shortcut from Lap | PARTIAL: similar backend only; UI/hotkey missing. |
+| SC-12 | `meta.info` | shortcut from Lap | PARTIAL: info panel toggle button; hotkey not verified. |
+| SC-13 | `view.zoomFit`, `meta.rotate`, `meta.rotateCounterclockwise` | viewer keys | PARTIAL: zoom/rotate buttons + `0` reset; single rotate key verified? not full matrix. |
+| SC-14 | `view.toggleAfAreas` | viewer key | PARTIAL: AF overlay/seam present; toggle key not verified. |
+| SC-15 | `view.togglePlayback` | Space | DONE: Space toggles PlaybackState + Player; headless verified `playing=true`. |
+| SC-16 | `view.seekBackward/seekForward` | ,/. | DONE: `.`/`,` ±250ms verified `pos=500→0`. |
+| SC-17 | `view.cycleBackground` / `view.background*` | viewer keys | PARTIAL: background setting row; cycle hotkey missing. |
+| SC-18 | `view.cycleRawPreview` | viewer key | MISSING. |
+| SC-19 | `view.toggleFullscreen` | viewer key | PARTIAL: fullscreen button+Escape; hotkey not fully verified. |
+| SC-20 | `file.rename` | F2 / Enter | DONE: rename dialog + typed rename proof DB/file updated. |
+| SC-21 | `file.moveTo` | ⇧⌘M | PARTIAL: toolbar Move + dialog; hotkey not verified. |
+| SC-22 | `file.copy/copyPath/paste` | ⌘C/⌥⌘C/⌘V | PARTIAL: clipboard/paste seam `--paste-text`; file copy/copyPath hotkeys missing. |
+| SC-23 | `file.reveal` | shortcut from Lap | PARTIAL: open external / external-open seam; reveal Finder path not fully verified. |
+| SC-24 | `file.refreshInfo` | shortcut from Lap | MISSING UI hotkey (backend seam exists). |
+| SC-25 | `file.trash` | ⌘⌫/Del | DONE: Delete opens trash/delete flow; sidecar move verified. |
+| SC-26 | `file.deletePermanently` | Lap shortcut | PARTIAL: permanent confirm button; dedicated hotkey not verified. |
+| SC-27 | `file.selectAll/selectNone/invertSelection` | ⌘A/⌘D/⌘I | PARTIAL: Cmd+A + Cmd-click/Shift-click verified; selectNone/invert missing. |
+| SC-28 | `meta.favorite` / `+next` | `f` | DONE: `f` favorite + DB/XMP verified (with auto-writeback); Shift variant not verified. |
+| SC-29 | `meta.rating.clear` and `meta.rating.one..five` | `0..5` | DONE: keys 1–5/0 rating + DB/XMP verified; Shift advance variant not verified. |
+| SC-30 | `meta.culling.pick/reject/unreviewed` | `p/x/u` | DONE: keys P/X/U + DB/sidecar pick/reject verified. |
+| SC-31 | `meta.tag` | `t` | DONE: `t` attaches tag; typed fixture `选中` in XMP; full tag edit dialog partial. |
+| SC-32 | `meta.collection` | shortcut from Lap | PARTIAL: collection admin dialog; hotkey missing. |
+| SC-33 | `meta.edit` | shortcut from Lap | DONE: metadata dialog shortcut/button verified DB `(4,'TypedTitle','Test')`. |
+| SC-34 | Grid context menu | right-click | DONE: context menu verified `/tmp/lap-rune-context-menu.png` (subset actions). |
+| SC-35 | Multi-select Cmd/Shift, drag/drop | mouse | PARTIAL: Cmd/Shift selection verified `/tmp/lap-rune-bulk-select.png`; real OS drag/drop unverified (`--drop-paths` seam only). |
+| SC-36 | Wheel/trackpad scrolling | native wheel | DONE: native scroll viewport, real CGEvent + gate proof (`dcf7b9784d`); rubber-band not automated. |
+| SC-37 | Viewer Escape / arrows / filmstrip click | keys/click | DONE: Escape/arrows/filmstrip selection wired; `/tmp/lap-rune-viewer-filmstrip-exif.png`. |
+| SC-38 | Shortcut reference UI | Settings Shortcuts tab | MISSING: no shortcut reference/editor page. |
+
+## 9. 拖放 / 原生集成
+
+| ID | Lap source ref | Lap Rune status | Missing bits / verification |
+|---|---|---|---|
+| DND-01 | Drag files into app | PARTIAL | `--drop-paths` seam verified dropped=2 accepted=1 rejected=1 imported=1; real Rune window drag/drop not verified. |
+| DND-02 | Drag out / drag to folder/sidebar | MISSING | not implemented. |
+| DND-03 | Paste file path (`--paste-text`) | PARTIAL | text path classification accepted/rejected verified; GUI paste into app not verified. |
+| DND-04 | Launch args / URL handler | DONE | `--handle-arg`, `--open-url` validation verified; no browser spawn. |
+| DND-05 | macOS NSOpenPanel / IME | MISSING / owner-gated | Tauri native dialogs/IME deferred; Rune text input supports ASCII typing/script; real Pinyin IME untested. |
+| DND-06 | Single-instance / OS file associations | MISSING | not implemented in Rune bridge. |
+
+## 10. AI 模型 / 搜索 / 人物 / 相似
+
+| ID | Lap source ref | Lap Rune status | Missing bits / verification |
+|---|---|---|---|
+| AI-01 | Five required ONNX models status | DONE | `ai_model_status` present=5/5, settings list; packaged probe verified from bundle `Contents/Resources/models`. |
+| AI-02 | Model download progress/cancel/atomic | DONE | streaming chunk progress, cancel leaves no temp/dest, SHA-256/manifest parser; `/tmp/lap-rune-ai-progress*.png`, `/tmp/lap-rune-ai-cancelled.png`. No live HTTPS GitHub fetch observed (local HTTP + compiled rustls path verified). |
+| AI-03 | CLIP image/text embed + nearest search + similar scan | DONE | `ort` CLIP 512 dims, similar top `1-2:0.9987`, nearest search results verified; async semantic UI `/tmp/lap-rune-semantic-search.png`. |
+| AI-04 | Face detect/embed (RetinaFace + MobileFaceNet) + storage | DONE | face self-match 1.0000 vs other 0.7638; `embeds`/`faces` storage; background job + cancel seams. |
+| AI-05 | Multilingual image-search model download | MISSING | only English text model bundled; no multilingual selector/download UI or live download proof. |
+| AI-06 | Image search / similar / face threshold settings UI | MISSING | see SET-52..56. |
+| AI-07 | AI indexing counts / background jobs | PARTIAL | AI-indexed counts + jobs (`--job-ai-embed`/`--job-face-index`) wired; full job center/cancel progress UI minimal. |
+
+## 11. 缩略图 / 缓存 / 维护 / 导入 / 备份
+
+| ID | Lap source ref | Lap Rune status | Missing bits / verification |
+|---|---|---|---|
+| CACHE-01 | `t_thumbnails` / thumbnail cache | DONE | stats/clean/regen/clear/folder-count/cloud; album 906 proof clean removed 1 file/7B+orphan, regen restored 1, clear 5/29042B; 256px JPEG cache layout. |
+| CACHE-02 | Thumbnail cache migration | PARTIAL | backend count/migrate/reject overlap/symlink/cancel; settings has path apply live; no full migration preview/cancel dialog. |
+| CACHE-03 | Album/directory indexing | DONE | `index_album_cached` recursive scan + EXIF + thumbs + cancellation; fixture 6 files/6 thumbs; real camera RAW fixture absent (libraw callback compiled). |
+| CACHE-04 | Directory thumbnails | PARTIAL | `generate_directory_thumbnails` 5/5 with HEIC callback; no UI trigger/settings row. |
+| CACHE-05 | Video cache prepare/clear | PARTIAL | Lap FNV cache path >32KB remux/transcode fallback verified (`prepare_video_cache`); cleanup button only, no cache management UI/setting. |
+| CACHE-06 | Database health/access diagnostics | PARTIAL | CLI `--diagnostics` official copy quick_check ok user_version 24 15678 files; no GUI diagnostics page. |
+| CACHE-07 | XMP sidecars | DONE | deterministic read/write/import, canonical `<file>.xmp`, shared-stem rejection, RAW+JPEG pair test, trash/rename move, non-ASCII read/import; embedded JPEG/PNG XMP not rewritten (documented limit). |
+| CACHE-08 | Backup / restore | PARTIAL | backend backup/restore seam exists; no settings dialog buttons. |
+| CACHE-09 | Library switch/import official | DONE | live switch fixture official→bench 10000; settings import official row disabled while official runs; backend snapshot/copy/abort cleanup verified. |
+| CACHE-10 | Thumbnail cleanup confirmation dialog | MISSING | no `ModalDialog` cleanup confirmation UI; CLI only. |
+
+## 12. 关于 / 更新 / 发布
+
+| ID | Lap source ref | Lap Rune status | Missing bits / verification |
+|---|---|---|---|
+| META-01 | SettingsAbout product/version/commit | PARTIAL | version 0.5.0-r0 + short commit + models/DB user_version; missing build time/license/links. |
+| META-02 | GitHub issues/privacy/sponsor links | MISSING | no clickable links in About (privacy/README documented). |
+| META-03 | Updater / update channel | INTENTIONAL-DROP (until R6) | Tauri updater removed; no upstream endpoint/pubkey; fork updater deferred to R6 owner-gated. |
+| META-04 | Telemetry | INTENTIONAL-DROP | Aptabase removed; no telemetry. |
+| META-05 | Release automation | PARTIAL | `.github/workflows/release-rune.yml` draft workflow_dispatch builds macOS bridge zip draft release; not executed; raw binary placeholder must be real `.app`; owner-gated R6. |
+| META-06 | Local bundle / release budget | DONE | `/tmp/lap-rune-manual/Lap Rune.app` rebuilt; `scripts/rune_release_budget.sh` provisional PASS; hashes recorded `#8/#13`; CI green not claimed. |
+
+## Open owner-reported rows
+
+- `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- `SET-*` — Lap settings surface far larger than Rune dialog; this batch migrates status bar / grid spacing / grid scaling / grid corners / viewer background / video loop; remaining rows explicitly PARTIAL/MISSING above, no claim of full settings parity.
+
+## Verification evidence index
+
+- Existing UI/feature evidence paths were recorded in `docs/UI-PARITY.md` and issues `#5/#8/#13` (search screen, folder scope, viewer filmstrip/EXIF, calendar, people, tags, collections, map pins, bulk select, context menu, scroll selection, viewer zoom).
+- Scroll P0 batch: `/tmp/scroll-frames10/f01..f45.png`, `/tmp/qp-final-scroll.png`, `/tmp/natrec3.mov`, `/tmp/nat-release-smooth.png`, gate `mounted_img=49 scrolled_mounted_img=49 wheel_scroll_offset_px=360.0`.
+- Caption/settings batch: `/tmp/caption-photo.png`, `/tmp/caption-zoom-rotate.png`, `/tmp/caption-fullscreen.png`, `/tmp/caption-video.png`, `/tmp/caption-bg-black.png`, `/tmp/settings-expanded.png`, `/tmp/settings-expanded-toggled.png`, `/tmp/settings-grid-effect.png`; persistence fixture `/tmp/settings-rows-test.json` recorded `grid_spacing:2, grid_scaling:2, grid_square_corners:true, show_status_bar:false, view_background:1, video_loop:true` and restart labels `宽松/拉伸/直角/黑色/开/关`.
+- New settings/caption batch: screenshots and fixture results are recorded in the batch report and `docs/UI-PARITY.md`; use those paths in #5/#8/#13.

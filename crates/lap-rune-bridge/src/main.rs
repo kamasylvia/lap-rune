@@ -2006,6 +2006,12 @@ struct AppState {
     folder_selected: Cell<Option<i64>>,
     folder_search_edit: TextEdit,
     grid_size: Cell<f32>,
+    grid_spacing: Cell<i64>,
+    grid_scaling: Cell<i64>,
+    grid_square_corners: Cell<bool>,
+    show_status_bar: Cell<bool>,
+    view_background: Cell<u8>,
+    video_loop: Cell<bool>,
     grid_top_row: Cell<usize>,
     grid_scroll_gen: Cell<u64>,
     grid_scroll_seeked: Cell<bool>,
@@ -2190,7 +2196,7 @@ fn on_bench_presented(s: &mut AppState, _outcome: PresentedOutcome, tx: &mut Tx)
     let step = s.bench_step.get();
     if step < POSITIONS.len() {
         s.bench_step.set(step + 1);
-        let stride = s.grid_size.get() - 26.0 + 10.0;
+        let stride = s.grid_size.get() - 26.0 + grid_gap(s);
         let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
         s.grid_top_row.set(grid_window_start_for(POSITIONS[step], stride, total_rows));
         tx.scroll_to_instant("file-scroll", 0.0, POSITIONS[step]);
@@ -2605,7 +2611,7 @@ fn save_ui_state(state: &AppState) -> bool {
     let cache_json = state.thumbnail_cache_dir.borrow().as_ref().map(|v| json_quoted(v)).unwrap_or_else(|| "null".to_string());
     let library_json = state.library_path.borrow().as_ref().map(|v| json_quoted(v)).unwrap_or_else(|| "null".to_string());
     let body = format!(
-        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\",\"appearance\":\"{}\",\"view\":\"{}\",\"sidebar\":{},\"filter\":{},\"sort\":{},\"flag\":{},\"date\":{},\"tag_filter\":{},\"collection_filter\":{},\"selected\":{},\"zoom\":{:.2},\"rotate\":{},\"compare\":{},\"viewer_original\":{},\"grid_size\":{:.0},\"db_storage_dir\":{},\"thumbnail_cache_dir\":{},\"library_path\":{}}}\n",
+        "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\",\"appearance\":\"{}\",\"view\":\"{}\",\"sidebar\":{},\"filter\":{},\"sort\":{},\"flag\":{},\"date\":{},\"tag_filter\":{},\"collection_filter\":{},\"selected\":{},\"zoom\":{:.2},\"rotate\":{},\"compare\":{},\"viewer_original\":{},\"grid_size\":{:.0},\"grid_spacing\":{},\"grid_scaling\":{},\"grid_square_corners\":{},\"show_status_bar\":{},\"view_background\":{},\"video_loop\":{},\"db_storage_dir\":{},\"thumbnail_cache_dir\":{},\"library_path\":{}}}\n",
         state.xmp_auto_writeback.get(),
         if state.light_theme.get() { "light" } else { "dark" },
         if state.list_view.get() { "list" } else { "grid" },
@@ -2622,6 +2628,12 @@ fn save_ui_state(state: &AppState) -> bool {
         state.compare_mode.get(),
         state.viewer_original_preview.get(),
         state.grid_size.get(),
+        state.grid_spacing.get(),
+        state.grid_scaling.get(),
+        state.grid_square_corners.get(),
+        state.show_status_bar.get(),
+        state.view_background.get(),
+        state.video_loop.get(),
         db_json,
         cache_json,
         library_json
@@ -3158,8 +3170,25 @@ fn lap_pill(key: &'static str, label: String, active: bool, on: impl Fn(&mut App
         .child(ui_label(label, 11.5, 500.0, if active { ui_text() } else { ui_muted() }))
 }
 
+fn ellipsize_middle(input: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    if chars.len() <= max_chars {
+        return input.to_string();
+    }
+    if max_chars <= 1 {
+        return "…".to_string();
+    }
+    let head = max_chars / 2 - 1;
+    let tail = max_chars - head - 1;
+    format!(
+        "{}…{}",
+        chars[..head].iter().collect::<String>(),
+        chars[chars.len() - tail..].iter().collect::<String>()
+    )
+}
+
 fn lap_thumb_el(s: &AppState, index: usize, record_id: i64, w: f32, h: f32, fit: SurfaceFit) -> El {
-    let mut e = rune::el().key(format!("file-thumb-{record_id}")).w(w).h(h).role("img").clip_rounded(8.0);
+    let mut e = rune::el().key(format!("file-thumb-{record_id}")).w(w).h(h).role("img").clip_rounded(if s.grid_square_corners.get() { 0.0 } else { 8.0 });
     let thumb_paths = s.thumb_paths.borrow();
     if let Some(path) = thumb_paths.get(index).and_then(|path| path.as_ref()) {
         let candidate = if path.is_file() { path.clone() } else { path.with_extension("png") };
@@ -3174,16 +3203,37 @@ fn lap_thumb_el(s: &AppState, index: usize, record_id: i64, w: f32, h: f32, fit:
     e
 }
 
+fn grid_gap(s: &AppState) -> f32 {
+    match s.grid_spacing.get() { 0 => 6.0, 2 => 14.0, _ => 10.0 }
+}
+
+fn lap_grid_fit(s: &AppState) -> SurfaceFit {
+    match s.grid_scaling.get() { 0 => SurfaceFit::Fit, 2 => SurfaceFit::Stretch, _ => SurfaceFit::Fill }
+}
+
+fn viewer_bg(s: &AppState) -> rune::Color {
+    match s.view_background.get() {
+        1 => rune::oklch(0.05, 0.0, 0.0),
+        2 => rune::oklch(0.22, 0.0, 0.0),
+        3 => rune::oklch(0.45, 0.0, 0.0),
+        4 => rune::oklch(0.72, 0.0, 0.0),
+        5 => rune::oklch(0.97, 0.0, 0.0),
+        _ => ui_stage(),
+    }
+}
+
 fn lap_grid_cols(s: &AppState) -> usize {
     let cell_w = s.grid_size.get();
+    let gap = grid_gap(s);
     let info_w: f32 = if s.info_open.get() { 286.0 } else { 0.0 };
-    let avail = (1504.0 - 48.0 - 236.0 - info_w - 28.0).max(cell_w + 10.0);
-    (((avail + 10.0) / (cell_w + 10.0)).floor() as usize).max(1)
+    let avail = (1504.0 - 48.0 - 236.0 - info_w - 28.0).max(cell_w + gap);
+    (((avail + gap) / (cell_w + gap)).floor() as usize).max(1)
 }
 
 fn lap_grid_tile(s: &AppState, i: usize) -> El {
     let cw = s.grid_size.get();
     let ch = cw - 26.0;
+    let tile_radius = if s.grid_square_corners.get() { 0.0 } else { 12.0 };
     let records = s.records.borrow();
     let record = &records[i];
     let selected = i == s.selected_file.get();
@@ -3197,8 +3247,8 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
         .size(cw, ch)
         .padding(4.0)
         .gap(4.0)
-        .radius(12.0)
-        .clip_rounded(12.0)
+        .radius(tile_radius)
+        .clip_rounded(tile_radius)
         .fill(if multi_on { ui_control() } else { ui_tile() })
         .border(if selected || multi_on { 2.0 } else { 1.0 }, if selected || multi_on { ui_accent() } else { ui_border() })
         .on_press(move |state: &mut AppState, _tx: &mut Tx| {
@@ -3244,7 +3294,7 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
             state.viewer_rating.set(rec_rating);
             state.viewer_culling.set(rec_culling);
         });
-    tile = tile.child(lap_thumb_el(s, i, record.id, cw - 8.0, ch - 44.0, SurfaceFit::Fill).on_secondary_press(move |state: &mut AppState, _press, _tx: &mut Tx| {
+    tile = tile.child(lap_thumb_el(s, i, record.id, cw - 8.0, ch - 44.0, lap_grid_fit(s)).on_secondary_press(move |state: &mut AppState, _press, _tx: &mut Tx| {
         state.selected_file.set(i);
         state.last_clicked.set(Some(i));
         state.context_file.set(Some(rec_id));
@@ -3632,6 +3682,39 @@ fn lap_dialog(s: &AppState) -> El {
                         *st.dialog_result.borrow_mut() = format!("原图预览: {} 已保存", if st.viewer_original_preview.get() { "开" } else { "关" });
                         let _ = save_ui_state(st);
                     })))
+                    .child(ui_label("网格", 11.0, 700.0, ui_muted()))
+                    .child(settings_row("网格间距", lap_pill("settings-grid-spacing", ["紧凑", "舒适", "宽松"][s.grid_spacing.get().clamp(0, 2) as usize].to_string(), s.grid_spacing.get() != 1, |st: &mut AppState, _| {
+                        st.grid_spacing.set((st.grid_spacing.get() + 1) % 3);
+                        *st.dialog_result.borrow_mut() = format!("网格间距: {} 已保存", ["紧凑", "舒适", "宽松"][st.grid_spacing.get().clamp(0, 2) as usize]);
+                        let _ = save_ui_state(st);
+                    })))
+                    .child(settings_row("缩略图缩放", lap_pill("settings-grid-scaling", ["适应", "填充", "拉伸"][s.grid_scaling.get().clamp(0, 2) as usize].to_string(), s.grid_scaling.get() != 1, |st: &mut AppState, _| {
+                        st.grid_scaling.set((st.grid_scaling.get() + 1) % 3);
+                        *st.dialog_result.borrow_mut() = format!("缩略图缩放: {} 已保存", ["适应", "填充", "拉伸"][st.grid_scaling.get().clamp(0, 2) as usize]);
+                        let _ = save_ui_state(st);
+                    })))
+                    .child(settings_row("缩略图圆角", lap_pill("settings-grid-corners", if s.grid_square_corners.get() { "直角".to_string() } else { "跟随主题".to_string() }, s.grid_square_corners.get(), |st: &mut AppState, _| {
+                        st.grid_square_corners.set(!st.grid_square_corners.get());
+                        *st.dialog_result.borrow_mut() = format!("缩略图圆角: {} 已保存", if st.grid_square_corners.get() { "直角" } else { "跟随主题" });
+                        let _ = save_ui_state(st);
+                    })))
+                    .child(settings_row("查看器背景", lap_pill("settings-viewer-bg", ["主题", "黑色", "深灰", "中灰", "浅灰", "白色"][s.view_background.get() as usize].to_string(), s.view_background.get() != 0, |st: &mut AppState, _| {
+                        st.view_background.set((st.view_background.get() + 1) % 6);
+                        *st.dialog_result.borrow_mut() = format!("查看器背景: {} 已保存", ["主题", "黑色", "深灰", "中灰", "浅灰", "白色"][st.view_background.get() as usize]);
+                        let _ = save_ui_state(st);
+                    })))
+                    .child(settings_row("视频循环", lap_pill("settings-video-loop", if s.video_loop.get() { "开".to_string() } else { "关".to_string() }, s.video_loop.get(), |st: &mut AppState, _| {
+                        let next = !st.video_loop.get();
+                        st.video_loop.set(next);
+                        if let Some(v) = &st.video { v.set_looping(next); }
+                        *st.dialog_result.borrow_mut() = format!("视频循环: {} 已保存", if next { "开" } else { "关" });
+                        let _ = save_ui_state(st);
+                    })))
+                    .child(settings_row("显示状态栏", lap_pill("settings-status-bar", if s.show_status_bar.get() { "开".to_string() } else { "关".to_string() }, s.show_status_bar.get(), |st: &mut AppState, _| {
+                        st.show_status_bar.set(!st.show_status_bar.get());
+                        *st.dialog_result.borrow_mut() = format!("状态栏: {} 已保存", if st.show_status_bar.get() { "开" } else { "关" });
+                        let _ = save_ui_state(st);
+                    })))
                     .child(ui_label("存储", 11.0, 700.0, ui_muted()))
                     .child(
                         row().w_full().gap(6.0).center_y()
@@ -3694,7 +3777,12 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(ui_label("×", 14.0, 500.0, ui_muted())),
                 ),
         )
-        .child(col().key("dialog-body").w_full().gap(6.0).child(body));
+        .child(if dlg == 4 {
+            col().key("settings-body-scroll").w_full().h(440.0).scroll(ScrollSpec { stick_bottom: false })
+                .child(col().key("dialog-body").w_full().gap(6.0).child(body))
+        } else {
+            col().key("dialog-body").w_full().gap(6.0).child(body)
+        });
     if !result.is_empty() {
         card = card.child(ui_label(result, 10.5, 400.0, ui_muted()).key("dialog-result"));
     }
@@ -4867,7 +4955,8 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 
     // Thumbnail grid with real cached images.
     let cell_h = s.grid_size.get() - 26.0;
-    let row_stride = cell_h + 10.0;
+    let gap = grid_gap(s);
+    let row_stride = cell_h + gap;
     let cols = lap_grid_cols(s);
     let total = s.records.borrow().len();
     let total_rows = total.div_ceil(cols);
@@ -4887,17 +4976,17 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         window_start = 0;
     }
     let window_end = (window_start + GRID_WINDOW_ROWS).min(total_rows);
-    let mut grid = col().key("grid-content").w_full().gap(10.0);
+    let mut grid = col().key("grid-content").w_full().gap(gap);
     if window_start > 0 {
         grid = grid.child(
             rune::el()
                 .key("grid-spacer-top")
                 .w_full()
-                .h((window_start as f32 * row_stride - 10.0).max(0.0)),
+                .h((window_start as f32 * row_stride - gap).max(0.0)),
         );
     }
     for r in window_start..window_end {
-        let mut row_el = row().key(format!("file-row-{r}")).w_full().gap(10.0);
+        let mut row_el = row().key(format!("file-row-{r}")).w_full().gap(gap);
         for c in 0..cols {
             let i = r * cols + c;
             if i >= total {
@@ -4912,7 +5001,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             rune::el()
                 .key("grid-spacer-bottom")
                 .w_full()
-                .h(((total_rows - window_end) as f32 * row_stride - 10.0).max(0.0)),
+                .h(((total_rows - window_end) as f32 * row_stride - gap).max(0.0)),
         );
     }
     let content = if !viewer_open && s.screen_mode.get() == 6 {
@@ -4921,21 +5010,25 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         lap_screen_view(s)
     } else if viewer_open {
         let selected_record = s.records.borrow().get(selected_file.min(s.records.borrow().len().saturating_sub(1))).cloned();
-        let mut stage = col()
-            .key("viewer-stage")
+        let mut canvas = col()
+            .key("viewer-canvas")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .fill(ui_stage())
+            .fill(viewer_bg(s))
             .clip_rounded(0.0)
             .center()
-            .gap(10.0);
+            .gap(10.0)
+            .px(12.0)
+            .py(10.0);
+        let mut caption_primary = String::new();
+        let mut caption_source = String::new();
         if let Some(record) = &selected_record {
             let idx = selected_file.min(s.thumb_paths.borrow().len().saturating_sub(1));
             let mut source_label = String::new();
             if record.file_type == Some(2) {
                 if let Some(video) = &s.video {
-                    stage = stage.child(
+                    canvas = canvas.child(
                         rune::el()
                             .key("motion-video")
                             .role("video")
@@ -4944,7 +5037,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                             .fill(ui_video_bg())
                             .video(video, SurfaceFit::Fit),
                     );
-                    stage = stage.child(
+                    canvas = canvas.child(
                         row().key("video-controls").gap(10.0).center_y()
                             .child({
                                 let dur_ms = s.playback.borrow().duration_ms.max(1) as f64;
@@ -4990,41 +5083,50 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 } else if let Some(poster) = &s.video_poster {
                     let mut p = rune::el().key("viewer-video-poster").role("img").w(760.0).h(520.0);
                     p = p.pixels_fit(poster.pixels(), SurfaceFit::Fit);
-                    stage = stage.child(p);
+                    canvas = canvas.child(p);
                 }
             } else {
                 let mut img = viewer_image_el(s, record, idx, 760.0, 520.0);
                 img = img
                     .scale(s.viewer_zoom.get())
                     .rotate((s.viewer_rotate.get() as f32).to_radians());
-                stage = stage.child(img);
+                canvas = canvas.child(img);
                 source_label = s.viewer_source.borrow().clone();
             }
+            caption_primary = format!(
+                "{} · {}×{} · {}% · {}°",
+                record.name,
+                record.width.unwrap_or(0),
+                record.height.unwrap_or(0),
+                (s.viewer_zoom.get() * 100.0).round() as i32,
+                s.viewer_rotate.get()
+            );
+            caption_source = ellipsize_middle(&source_label, 96);
+        } else {
+            canvas = canvas.child(ui_label("未选择文件", 14.0, 500.0, ui_muted()));
+        }
+        let mut stage = col().key("viewer-stage").w_full().grow(1.0).min_h(0.0).child(canvas);
+        if !caption_primary.is_empty() {
             stage = stage.child(
                 row()
-                    .key("viewer-caption")
-                    .px(12.0)
-                    .py(5.0)
-                    .radius(8.0)
-                    .fill(ui_side())
-                    .border(1.0, ui_border())
-                    .child(ui_label(
-                        format!(
-                            "{}  ·  {} × {}  ·  {}%  ·  {}°  ·  {}",
-                            record.name,
-                            record.width.unwrap_or(0),
-                            record.height.unwrap_or(0),
-                            (s.viewer_zoom.get() * 100.0).round() as i32,
-                            s.viewer_rotate.get(),
-                            source_label
-                        ),
-                        11.0,
-                        400.0,
-                        ui_muted(),
-                    )),
+                    .key("viewer-caption-strip")
+                    .w_full()
+                    .px(14.0)
+                    .py(6.0)
+                    .gap(12.0)
+                    .center_y()
+                    .fill(ui_main())
+                    .clip_rounded(0.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], ui_border())
+                    .child(ui_label(caption_primary, 11.0, 500.0, ui_text()))
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .clip_rounded(0.0)
+                            .child(ui_label(caption_source, 10.5, 400.0, ui_muted())),
+                    ),
             );
-        } else {
-            stage = stage.child(ui_label("未选择文件", 14.0, 500.0, ui_muted()));
         }
         let mut vcol = col().w_full().grow(1.0).min_h(0.0).child(stage);
         let recs = s.records.borrow();
@@ -5219,7 +5321,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         info = info.child(ui_label("未选择文件", 12.0, 400.0, ui_muted()));
     }
 
-    let main_col = col()
+    let mut main_col = col()
         .key("lap-main")
         .grow(1.0)
         .min_w(0.0)
@@ -5227,8 +5329,9 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .h_full()
         .fill(ui_main())
         .child(top_bar)
-        .child(content)
-        .child(
+        .child(content);
+    if s.show_status_bar.get() {
+        main_col = main_col.child(
             row()
                 .key("lap-status")
                 .w_full()
@@ -5242,6 +5345,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .child(rune::el().grow(1.0))
                 .child(ui_label(sel.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| "未找到文件".to_string()), 11.0, 400.0, ui_muted())),
         );
+    }
 
     let fullscreen = viewer_open && s.viewer_fullscreen.get();
     let mut shell = row()
@@ -6578,7 +6682,7 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
             }
         }
         if s.view_mode.get() == 0 && s.screen_mode.get() == 0 && !s.viewer_open.get() {
-            let stride = s.grid_size.get() - 26.0 + 10.0;
+            let stride = s.grid_size.get() - 26.0 + grid_gap(s);
             let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
             let start = s.grid_top_row.get();
             let end = (start + GRID_WINDOW_ROWS).min(total_rows);
@@ -9337,6 +9441,12 @@ fn main() {
     let grid_default = saved_value(&initial_settings_body, "grid_size")
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(210.0);
+    let grid_spacing_default = saved_usize(&initial_settings_body, "grid_spacing").unwrap_or(1) as i64;
+    let grid_scaling_default = saved_usize(&initial_settings_body, "grid_scaling").unwrap_or(1) as i64;
+    let grid_square_corners_default = saved_value(&initial_settings_body, "grid_square_corners").is_some_and(|v| v == "true");
+    let show_status_bar_default = saved_value(&initial_settings_body, "show_status_bar").map(|v| v != "false").unwrap_or(true);
+    let view_background_default = saved_usize(&initial_settings_body, "view_background").unwrap_or(0).min(5) as u8;
+    let video_loop_default = saved_value(&initial_settings_body, "video_loop").is_some_and(|v| v == "true");
     let settings_db_init = initial_db_dir.clone().unwrap_or_else(|| cli.db_path.display().to_string());
     let settings_cache_init = initial_cache_dir.clone()
         .or_else(|| cli.cache_root.as_ref().map(|p| p.display().to_string()))
@@ -9344,6 +9454,9 @@ fn main() {
     let initial_library_entries = cli.library_file.as_ref()
         .and_then(|p| lap_core::LibraryStore::list(p).ok())
         .unwrap_or_default();
+    if let Some(v) = &state_video {
+        v.set_looping(video_loop_default);
+    }
     let relink_album_init = std::env::var("LAP_RUNE_RELINK_ALBUM").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let relink_root_init = std::env::var("LAP_RUNE_RELINK_ROOT").unwrap_or_default();
     let model_dir_init = Rc::new(cli.model_dir.clone().unwrap_or_else(resource_models_dir));
@@ -9550,8 +9663,14 @@ fn main() {
             folder_collapsed: Rc::new(RefCell::new(std::collections::HashSet::new())),
             folder_selected: Cell::new(None),
             folder_search_edit: TextEdit::new(String::new()),
-            grid_size: Cell::new(grid_default),
-            grid_top_row: Cell::new(0),
+        grid_size: Cell::new(grid_default),
+        grid_spacing: Cell::new(grid_spacing_default),
+        grid_scaling: Cell::new(grid_scaling_default),
+        grid_square_corners: Cell::new(grid_square_corners_default),
+        show_status_bar: Cell::new(show_status_bar_default),
+        view_background: Cell::new(view_background_default),
+        video_loop: Cell::new(video_loop_default),
+        grid_top_row: Cell::new(0),
             grid_scroll_gen: Cell::new(u64::MAX),
             grid_scroll_seeked: Cell::new(false),
             grid_trace_last: Cell::new(-1.0),
