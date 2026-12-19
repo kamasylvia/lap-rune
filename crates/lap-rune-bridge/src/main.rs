@@ -1459,7 +1459,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 return true;
             }
             "2" => {
-                s.dialog.set(2);
+                open_metadata_dialog(s);
                 return true;
             }
             "3" => {
@@ -1504,6 +1504,8 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 s.flag_index.set(0);
                 s.date_index.set(0);
                 s.folder_selected.set(None);
+                s.custom_filter_ids.replace(None);
+                s.calendar_day.replace(None);
                 s.tag_filter_edit.text.clear();
                 s.collection_filter_edit.text.clear();
                 apply_filters(s);
@@ -1518,6 +1520,25 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 s.grid_size.set((s.grid_size.get() + 30.0).min(330.0));
                 return true;
             }
+            "c" => { s.screen_mode.set(1); return true; }
+            "p" => { s.screen_mode.set(2); return true; }
+            "t" => { s.screen_mode.set(3); return true; }
+            "b" => { s.screen_mode.set(4); return true; }
+            "v" => { s.screen_mode.set(5); return true; }
+            "0" => { s.screen_mode.set(0); return true; }
+            _ => {}
+        }
+    }
+    if !s.viewer_open.get() && s.screen_mode.get() == 5
+        && let Key::Text(t) = &ev.key
+    {
+        match t.as_str() {
+            "+" => { s.map_zoom_ui.set((s.map_zoom_ui.get() * 1.25).min(4.0)); return true; }
+            "-" => { s.map_zoom_ui.set((s.map_zoom_ui.get() / 1.25).max(0.5)); return true; }
+            "a" => { let (x, y) = s.map_pan_ui.get(); s.map_pan_ui.set((x + 60.0, y)); return true; }
+            "d" => { let (x, y) = s.map_pan_ui.get(); s.map_pan_ui.set((x - 60.0, y)); return true; }
+            "w" => { let (x, y) = s.map_pan_ui.get(); s.map_pan_ui.set((x, y + 50.0)); return true; }
+            "s" => { let (x, y) = s.map_pan_ui.get(); s.map_pan_ui.set((x, y - 50.0)); return true; }
             _ => {}
         }
     }
@@ -1569,28 +1590,59 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    if let Key::Text(t) = &ev.key {
-        match t.as_str() {
-            "f" => {
-                let next = !s.viewer_favorite.get();
-                s.viewer_favorite.set(next);
-                return true;
+    if s.viewer_open.get()
+        && let Some((id, _)) = selected_dialog_record(s)
+    {
+        let db = s.db_path.borrow().clone();
+            if let Key::Text(t) = &ev.key {
+                match t.as_str() {
+                    "f" => {
+                        let next = !s.viewer_favorite.get();
+                        if lap_core::set_file_favorite(&db, id, next).is_ok() {
+                            s.viewer_favorite.set(next);
+                            if let Some(rec) = s.records.borrow_mut().get_mut(s.selected_file.get()) { rec.is_favorite = next; }
+                        }
+                        return true;
+                    }
+                    "r" => {
+                        s.viewer_rotate.set(s.viewer_rotate.get() + 90);
+                        return true;
+                    }
+                    "m" => {
+                        s.viewer_fullscreen.set(!s.viewer_fullscreen.get());
+                        return true;
+                    }
+                    "1" | "2" | "3" | "4" | "5" => {
+                        let rating = t.parse::<i64>().unwrap_or(0);
+                        if lap_core::set_file_rating(&db, id, rating).is_ok() {
+                            s.viewer_rating.set(rating as u8);
+                            if let Some(rec) = s.records.borrow_mut().get_mut(s.selected_file.get()) { rec.rating = Some(rating); }
+                        }
+                        return true;
+                    }
+                    "[" => { s.viewer_rotate.set(s.viewer_rotate.get() - 90); return true; }
+                    "]" => { s.viewer_rotate.set(s.viewer_rotate.get() + 90); return true; }
+                    _ => {}
+                }
             }
-            "r" => {
-                let next = (s.viewer_rating.get() + 1) % 6;
-                s.viewer_rating.set(next);
-                return true;
+            match &ev.key {
+                Key::Left | Key::Right => {
+                    let n = s.records.borrow().len();
+                    if n > 0 {
+                        let cur = s.selected_file.get();
+                        let next = if matches!(ev.key, Key::Left) { cur.saturating_sub(1) } else { (cur + 1).min(n - 1) };
+                        s.selected_file.set(next);
+                        if let Some(rec) = s.records.borrow().get(next) {
+                            s.viewer_favorite.set(rec.is_favorite);
+                            s.viewer_rating.set(rec.rating.unwrap_or(0).clamp(0, 5) as u8);
+                        }
+                        s.viewer_zoom.set(1.0);
+                        s.viewer_rotate.set(0);
+                    }
+                    return true;
+                }
+                _ => {}
             }
-            "[" => {
-                s.viewer_rotate.set(s.viewer_rotate.get() - 90);
-                return true;
-            }
-            "]" => {
-                s.viewer_rotate.set(s.viewer_rotate.get() + 90);
-                return true;
-            }
-            _ => {}
-        }
     }
     let token = match &ev.key {
         Key::Right => "right",
@@ -1647,6 +1699,14 @@ struct AppState {
     grid_size: Cell<f32>,
     view_mode: Cell<u8>,
     info_open: Cell<bool>,
+    screen_mode: Cell<u8>,
+    calendar_month_index: Cell<usize>,
+    calendar_day: RefCell<Option<String>>,
+    custom_filter_ids: RefCell<Option<Vec<i64>>>,
+    map_zoom_ui: Cell<f32>,
+    map_pan_ui: Cell<(f32, f32)>,
+    import_source_edit: TextEdit,
+    import_dest_edit: TextEdit,
     viewer_zoom: Cell<f32>,
     viewer_rotate: Cell<i32>,
     viewer_rating: Cell<u8>,
@@ -1861,6 +1921,12 @@ fn apply_filters(s: &AppState) {
     } else if let Some(id) = album {
         filter.album_id = Some(id);
     }
+    if let Some(ids) = s.custom_filter_ids.borrow().as_ref() {
+        filter.file_ids = Some(ids.clone());
+    }
+    if let Some(day) = s.calendar_day.borrow().as_ref() {
+        filter.taken_date = Some(day.clone());
+    }
     let sort = match s.sort_index.get() % 5 {
         1 => "name_desc",
         2 => "date_desc",
@@ -1900,6 +1966,14 @@ fn selected_dialog_record(s: &AppState) -> Option<(i64, String)> {
 }
 
 fn run_import_dialog(state: &mut AppState) {
+    let src_text = state.import_source_edit.text.trim().to_string();
+    let dest_text = state.import_dest_edit.text.trim().to_string();
+    if !src_text.is_empty() {
+        state.op_path = Rc::new(PathBuf::from(src_text));
+    }
+    if !dest_text.is_empty() {
+        state.import_dest = Rc::new(PathBuf::from(dest_text));
+    }
     let dest = state.import_dest.as_ref();
     let mode = if state.import_move.get() {
         lap_core::ImportMode::Move
@@ -1922,6 +1996,26 @@ fn run_import_dialog(state: &mut AppState) {
     state.dialog.set(0);
 }
 
+fn open_metadata_dialog(state: &mut AppState) {
+    if let Some((file_id, name)) = selected_dialog_record(state) {
+        let db = state.db_path.borrow().clone();
+        state.meta_title_edit.text = name;
+        state.meta_description_edit.text.clear();
+        let (db_title, db_description, db_rating) = lap_core::file_metadata_fields(&db, file_id).unwrap_or_default();
+        if !db_title.is_empty() {
+            state.meta_title_edit.text = db_title;
+        }
+        state.meta_description_edit.text = db_description;
+        let rating = if db_rating > 0 { db_rating } else { state.records.borrow().get(state.selected_file.get()).and_then(|r| r.rating).unwrap_or(0) };
+        state.meta_rating.set(rating);
+        if let Ok(Some(path)) = lap_core::original_file_path(&db, file_id) {
+            state.op_path = Rc::new(path);
+        }
+    }
+    *state.dialog_result.borrow_mut() = String::new();
+    state.dialog.set(2);
+}
+
 fn run_metadata_dialog(state: &mut AppState) {
     let Some((file_id, _)) = selected_dialog_record(state) else {
         *state.dialog_result.borrow_mut() = "metadata error: no record".to_string();
@@ -1933,6 +2027,11 @@ fn run_metadata_dialog(state: &mut AppState) {
         title: Some(state.meta_title_edit.text.clone()),
         description: Some(state.meta_description_edit.text.clone()),
     };
+    if let Err(error) = lap_core::fs_mutation_guard(state.op_path.as_ref()) {
+        *state.dialog_result.borrow_mut() = format!("metadata error: {error}");
+        state.dialog.set(0);
+        return;
+    }
     match lap_core::update_metadata_batch(
         state.db_path.borrow().as_path(),
         &[(file_id, state.op_path.as_ref().clone())],
@@ -1940,6 +2039,7 @@ fn run_metadata_dialog(state: &mut AppState) {
     ) {
         Ok(updated) => {
             *state.dialog_result.borrow_mut() = format!("metadata ok file={file_id} updated={updated}");
+            apply_filters(state);
         }
         Err(error) => {
             *state.dialog_result.borrow_mut() = format!("metadata error: {error}");
@@ -2221,7 +2321,7 @@ fn compact_action(state: &mut AppState, tx: &mut Tx, key: &str) {
     state.dialog_permanent_armed.set(false);
     match key {
         "open-import" => state.dialog.set(1),
-        "open-metadata" => state.dialog.set(2),
+        "open-metadata" => open_metadata_dialog(state),
         "open-delete" => state.dialog.set(3),
         "open-settings" => state.dialog.set(4),
         "open-rename" => state.dialog.set(5),
@@ -2747,7 +2847,7 @@ fn lap_sidebar_row(index: usize, line: &str, selected_nav: usize) -> El {
         .child(ui_label(count, 10.5, 400.0, ui_muted()))
 }
 
-fn lap_icon_rail() -> El {
+fn lap_icon_rail(s: &AppState) -> El {
     let mut rail = col()
         .key("icon-rail")
         .w(48.0)
@@ -2757,8 +2857,17 @@ fn lap_icon_rail() -> El {
         .items_center()
         .fill(ui_rail())
         .border_sides([0.0, 1.0, 0.0, 0.0], ui_border());
-    for (i, glyph) in ["▦", "▱", "◉", "⌕", "◇", "▦", "◈", "◎", "⚙"].iter().enumerate() {
-        let active = i == 0;
+    for (i, glyph) in ["▦", "▣", "◎", "◇", "◈", "◉", "⌕", "▱", "⚙"].iter().enumerate() {
+        let mode = match i {
+            0 | 6 => Some(0),
+            1 => Some(1),
+            2 => Some(2),
+            3 => Some(3),
+            4 => Some(4),
+            5 => Some(5),
+            _ => None,
+        };
+        let active = if i == 8 { s.dialog.get() == 4 } else { mode.is_some_and(|m| s.screen_mode.get() == m) };
         rail = rail.child(
             rune::el()
                 .key(format!("rail-{i}"))
@@ -2767,6 +2876,19 @@ fn lap_icon_rail() -> El {
                 .center()
                 .radius(8.0)
                 .fill(if active { ui_control() } else { rune::Color::TRANSPARENT })
+                .border(if active { 1.0 } else { 0.0 }, if active { ui_accent() } else { rune::Color::TRANSPARENT })
+                .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+                    if i == 8 {
+                        state.dialog.set(4);
+                    } else if let Some(m) = mode {
+                        state.screen_mode.set(m);
+                        if m == 0 {
+                            state.custom_filter_ids.replace(None);
+                            state.calendar_day.replace(None);
+                            apply_filters(state);
+                        }
+                    }
+                })
                 .child(ui_label(*glyph, 16.0, 400.0, if active { ui_text() } else { ui_muted() })),
         );
     }
@@ -2787,31 +2909,22 @@ fn lap_dialog_button(key: &'static str, label: &'static str, primary: bool, on: 
         .child(ui_label(label, 12.0, 600.0, ui_text()))
 }
 
-fn lap_input_row(edit: &TextEdit, placeholder: &str) -> El {
-    row()
-        .w_full()
-        .h(34.0)
-        .px(10.0)
-        .center_y()
-        .radius(8.0)
-        .fill(ui_control())
-        .border(1.0, ui_border())
-        .child(
-            text_input(edit, TextStyle::new(12.0, 400.0))
-                .w_full()
-                .label(placeholder)
-                .color(ui_text()),
-        )
-}
-
 fn lap_dialog(s: &AppState) -> El {
     let dlg = s.dialog.get();
     let (title, body): (&str, El) = match dlg {
         1 => (
             "导入与整理",
             col().gap(10.0)
-                .child(ui_label(format!("源文件  {}", s.op_path.display()), 11.5, 400.0, ui_muted()))
-                .child(ui_label(format!("目标文件夹  {}", s.import_dest.display()), 11.5, 400.0, ui_muted()))
+                .child(ui_label("源文件", 11.0, 500.0, ui_muted()))
+                .child(
+                    row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.import_source_edit, TextStyle::new(12.0, 400.0)).w_full().label("源文件路径").color(ui_text()).on_edit(|st: &mut AppState| &mut st.import_source_edit)),
+                )
+                .child(ui_label("目标文件夹", 11.0, 500.0, ui_muted()))
+                .child(
+                    row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.import_dest_edit, TextStyle::new(12.0, 400.0)).w_full().label("目标文件夹路径").color(ui_text()).on_edit(|st: &mut AppState| &mut st.import_dest_edit)),
+                )
                 .child(
                     row().gap(8.0)
                         .child(lap_pill("import-copy", "复制".to_string(), !s.import_move.get(), |st: &mut AppState, _| st.import_move.set(false)))
@@ -2822,9 +2935,22 @@ fn lap_dialog(s: &AppState) -> El {
             "编辑元数据",
             col().gap(10.0)
                 .child(ui_label("标题", 11.0, 500.0, ui_muted()))
-                .child(lap_input_row(&s.meta_title_edit, "输入标题"))
+                .child(
+                    row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_title_edit, TextStyle::new(12.0, 400.0)).w_full().label("输入标题").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_title_edit)),
+                )
                 .child(ui_label("描述", 11.0, 500.0, ui_muted()))
-                .child(lap_input_row(&s.meta_description_edit, "输入描述")),
+                .child(
+                    row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_description_edit, TextStyle::new(12.0, 400.0)).w_full().label("输入描述").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_description_edit)),
+                )
+                .child(
+                    row().w_full().gap(8.0).center_y()
+                        .child(ui_label("评分", 11.0, 500.0, ui_muted()))
+                        .child(lap_pill("dialog-rating", format!("★ {}", s.meta_rating.get()), s.meta_rating.get() > 0, |st: &mut AppState, _| {
+                            st.meta_rating.set((st.meta_rating.get() + 1) % 6);
+                        })),
+                ),
         ),
         3 => {
             let name = selected_dialog_record(s).map(|(_, n)| n).unwrap_or_else(|| "未选择文件".to_string());
@@ -2900,6 +3026,227 @@ fn lap_dialog(s: &AppState) -> El {
     });
     card = card.child(footer);
     card
+}
+
+fn lap_screen_title(mode: u8) -> &'static str {
+    match mode {
+        1 => "日历",
+        2 => "人物",
+        3 => "标签",
+        4 => "合集",
+        5 => "地图",
+        _ => "所有文件",
+    }
+}
+
+fn lap_screen_view(s: &AppState) -> El {
+    let db = s.db_path.borrow().clone();
+    match s.screen_mode.get() {
+        1 => {
+            let dates = lap_core::taken_dates(&db).unwrap_or_default();
+            let mut months: Vec<String> = dates.iter().map(|(d, _)| d.get(..7).unwrap_or("").to_string()).collect();
+            months.sort();
+            months.dedup();
+            if months.is_empty() {
+                return col().key("calendar-view").w_full().grow(1.0).center().child(ui_label("暂无拍摄日期", 14.0, 500.0, ui_muted()));
+            }
+            let idx = s.calendar_month_index.get() % months.len();
+            let ym = months[idx].clone();
+            let (y, m) = (ym[..4].parse::<i32>().unwrap_or(2024), ym[5..7].parse::<u32>().unwrap_or(1));
+            let days_in_month = match m { 1|3|5|7|8|10|12 => 31, 4|6|9|11 => 30, _ => if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 } };
+            let counts: std::collections::HashMap<String, u64> = dates.into_iter().collect();
+            let header = row().w_full().center_y().gap(8.0)
+                .child(lap_icon_btn("calendar-prev", "‹", false, |st: &mut AppState, _tx| {
+                    let n = st.calendar_month_index.get();
+                    st.calendar_month_index.set(n.saturating_sub(1));
+                }))
+                .child(ui_label(format!("{} 年 {} 月", y, m), 16.0, 700.0, ui_text()))
+                .child(lap_icon_btn("calendar-next", "›", false, |st: &mut AppState, _tx| {
+                    st.calendar_month_index.set(st.calendar_month_index.get() + 1);
+                }))
+                .child(rune::el().grow(1.0))
+                .child(ui_label(format!("{} 个日期", counts.len()), 11.0, 400.0, ui_muted()));
+            let mut grid = col().key("calendar-grid").w_full().gap(6.0);
+            let mut day = 1u32;
+            while day <= days_in_month {
+                let mut week = row().w_full().gap(6.0);
+                for _ in 0..7 {
+                    if day > days_in_month {
+                        week = week.child(rune::el().grow(1.0).h(72.0));
+                    } else {
+                        let date = format!("{ym}-{day:02}");
+                        let count = counts.get(&date).copied().unwrap_or(0);
+                        let day_num = day;
+                        let date_click = date.clone();
+                        week = week.child(
+                            col()
+                                .key(format!("calendar-day-{date}"))
+                                .role("calendar-day")
+                                .grow(1.0)
+                                .h(72.0)
+                                .px(8.0)
+                                .py(8.0)
+                                .gap(2.0)
+                                .radius(9.0)
+                                .fill(if count > 0 { ui_tile() } else { ui_main() })
+                                .border(1.0, if count > 0 { ui_border() } else { rune::Color::TRANSPARENT })
+                                .on_press(move |st: &mut AppState, _tx: &mut Tx| {
+                                    st.calendar_day.replace(Some(date_click.clone()));
+                                    st.custom_filter_ids.replace(None);
+                                    st.screen_mode.set(0);
+                                    apply_filters(st);
+                                })
+                                .child(ui_label(format!("{day_num}"), 11.0, 500.0, if count > 0 { ui_text() } else { ui_muted() }))
+                                .child(ui_label(if count > 0 { format!("{count} 张") } else { String::new() }, 10.0, 400.0, ui_accent())),
+                        );
+                        day += 1;
+                    }
+                }
+                grid = grid.child(week);
+            }
+            col().key("calendar-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(12.0).fill(ui_main()).child(header).child(grid)
+        }
+        2 => {
+            let people = lap_core::SqlitePersonQuery::new(&db).list_people().unwrap_or_default();
+            let mut view = col().key("people-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(12.0).fill(ui_main());
+            view = view.child(row().w_full().center_y().child(ui_label(format!("人物  {}", people.len()), 16.0, 700.0, ui_text())));
+            if people.is_empty() {
+                return view.child(ui_label("暂无人物", 13.0, 400.0, ui_muted()));
+            }
+            let mut rows = col().w_full().gap(10.0);
+            for chunk in people.chunks(5) {
+                let mut r = row().w_full().gap(10.0);
+                for p in chunk {
+                    let pid = p.id;
+                    r = r.child(
+                        col().key(format!("person-card-{pid}")).role("person-card").w(170.0).h(170.0).px(12.0).py(12.0).gap(6.0).center().radius(12.0).fill(ui_tile()).border(1.0, ui_border())
+                            .on_press(move |st: &mut AppState, _tx: &mut Tx| {
+                                let db = st.db_path.borrow().clone();
+                                if let Ok(ids) = lap_core::person_file_ids(&db, pid) {
+                                    st.custom_filter_ids.replace(Some(ids));
+                                    st.calendar_day.replace(None);
+                                    st.screen_mode.set(0);
+                                    apply_filters(st);
+                                }
+                            })
+                            .child({
+                                let mut avatar = rune::el().size(70.0, 70.0).radius(35.0).fill(ui_control()).center();
+                                if let Some(bytes) = lap_core::person_thumbnail(&db, pid).unwrap_or(None) {
+                                    let bytes: std::sync::Arc<[u8]> = bytes.into();
+                                    let image = s.image_cache.load_scaled(bytes, 140.0, 2.0);
+                                    let _ = image.wait();
+                                    avatar = avatar.child(rune::el().size(70.0, 70.0).pixels_fit(image.pixels(), SurfaceFit::Fill));
+                                } else {
+                                    avatar = avatar.child(ui_label("◎", 28.0, 400.0, ui_muted()));
+                                }
+                                avatar
+                            })
+                            .child(ui_label(if p.name.is_empty() { format!("人物 {pid}") } else { p.name.clone() }, 12.0, 600.0, ui_text()))
+                            .child(ui_label(format!("{} 个文件", p.count), 10.5, 400.0, ui_muted())),
+                    );
+                }
+                rows = rows.child(r);
+            }
+            view.child(rows)
+        }
+        3 => {
+            let tags = lap_core::SqliteTagQuery::new(&db).list_tags().unwrap_or_default();
+            let mut view = col().key("tags-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(10.0).fill(ui_main());
+            view = view.child(ui_label(format!("标签  {}", tags.len()), 16.0, 700.0, ui_text()));
+            let mut wrap = col().w_full().gap(8.0);
+            for chunk in tags.chunks(5) {
+                let mut r = row().w_full().gap(8.0);
+                for t in chunk {
+                    let tid = t.id;
+                    r = r.child(
+                        row().key(format!("tag-row-{tid}")).role("tag-row").h(34.0).px(12.0).gap(6.0).center().radius(17.0).fill(ui_tile()).border(1.0, ui_border())
+                            .on_press(move |st: &mut AppState, _tx: &mut Tx| {
+                                let db = st.db_path.borrow().clone();
+                                if let Ok(ids) = lap_core::tag_file_ids(&db, tid) {
+                                    st.custom_filter_ids.replace(Some(ids));
+                                    st.calendar_day.replace(None);
+                                    st.screen_mode.set(0);
+                                    apply_filters(st);
+                                }
+                            })
+                            .child(ui_label("◇", 11.0, 400.0, ui_muted()))
+                            .child(ui_label(format!("{}  {}", t.name, t.count), 11.5, 500.0, ui_text())),
+                    );
+                }
+                wrap = wrap.child(r);
+            }
+            view.child(wrap)
+        }
+        4 => {
+            let cols = lap_core::SqliteCollectionQuery::new(&db).list_collections().unwrap_or_default();
+            let mut view = col().key("collections-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(10.0).fill(ui_main());
+            view = view.child(ui_label(format!("合集  {}", cols.len()), 16.0, 700.0, ui_text()));
+            let create_row = row().w_full().gap(8.0).center_y()
+                .child(
+                    row().w(300.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.collection_name_edit, TextStyle::new(12.0, 400.0)).w_full().label("新合集名称").color(ui_text()).on_edit(|st: &mut AppState| &mut st.collection_name_edit)),
+                )
+                .child(lap_pill("collection-create", "＋ 新建合集".to_string(), false, |st: &mut AppState, _tx| {
+                    let name = st.collection_name_edit.text.trim().to_string();
+                    if !name.is_empty() {
+                        let db = st.db_path.borrow().clone();
+                        let _ = lap_core::collection_create(&db, &name);
+                    }
+                }));
+            view = view.child(create_row);
+            for c in cols {
+                let cid = c.id;
+                view = view.child(
+                    row().key(format!("collection-row-{cid}")).role("collection-row").w_full().h(46.0).px(12.0).gap(10.0).center_y().radius(9.0).fill(ui_tile()).border(1.0, ui_border())
+                        .on_press(move |st: &mut AppState, _tx: &mut Tx| {
+                            let db = st.db_path.borrow().clone();
+                            if let Ok(ids) = lap_core::collection_file_ids(&db, cid) {
+                                st.custom_filter_ids.replace(Some(ids));
+                                st.calendar_day.replace(None);
+                                st.screen_mode.set(0);
+                                apply_filters(st);
+                            }
+                        })
+                        .child(ui_label("◈", 12.0, 400.0, ui_accent()))
+                        .child(ui_label(c.name.clone(), 12.5, 600.0, ui_text()))
+                        .child(rune::el().grow(1.0))
+                        .child(ui_label(format!("{} 个文件", c.count), 11.0, 400.0, ui_muted()))
+                        .child(lap_icon_btn("collection-delete", "×", false, move |st: &mut AppState, _tx| {
+                            let db = st.db_path.borrow().clone();
+                            let _ = lap_core::collection_delete(&db, cid);
+                        })),
+                );
+            }
+            view
+        }
+        5 => {
+            let (zoom, (px, py)) = (s.map_zoom_ui.get(), s.map_pan_ui.get());
+            let mut stage = col().key("map-stage").w_full().grow(1.0).min_h(0.0).clip_rounded(0.0).fill(rune::oklch(0.11, 0.01, 240.0));
+            if let Some(image) = s.map_images.first() {
+                let image_el = rune::el().key("map-image").role("img").w(900.0).h(650.0).pixels_fit(image.pixels(), SurfaceFit::Fit).scale(zoom);
+                stage = stage.child(rune::el().absolute(px, py).child(image_el));
+            } else {
+                for row_i in 0..3 {
+                    let mut tiles = row().gap(2.0);
+                    for col_i in 0..3 {
+                        let shade = 0.16 + ((row_i + col_i) % 2) as f32 * 0.03;
+                        tiles = tiles.child(col().key(format!("map-tile-{row_i}-{col_i}")).w(260.0).h(200.0).center().fill(rune::oklch(shade, 0.01, 230.0)).child(ui_label("离线瓦片", 10.0, 400.0, ui_muted())));
+                    }
+                    stage = stage.child(rune::el().absolute(px, py).child(tiles));
+                }
+            }
+            stage = stage.child(
+                row().absolute(14.0, 14.0).gap(6.0).padding(6.0).radius(10.0).fill(ui_side()).border(1.0, ui_border())
+                    .child(lap_icon_btn("map-zoom-out", "−", false, |st: &mut AppState, _tx| st.map_zoom_ui.set((st.map_zoom_ui.get() / 1.25).max(0.5))))
+                    .child(lap_icon_btn("map-zoom-in", "＋", false, |st: &mut AppState, _tx| st.map_zoom_ui.set((st.map_zoom_ui.get() * 1.25).min(4.0))))
+                    .child(lap_icon_btn("map-pan-left", "←", false, |st: &mut AppState, _tx| { let (x, y) = st.map_pan_ui.get(); st.map_pan_ui.set((x + 60.0, y)); }))
+                    .child(lap_icon_btn("map-pan-right", "→", false, |st: &mut AppState, _tx| { let (x, y) = st.map_pan_ui.get(); st.map_pan_ui.set((x - 60.0, y)); }))
+                    .child(ui_label(format!("地图 {:.0}%  ·  {} 个标记  ·  pan {:.0}/0", zoom * 100.0, s.map_markers.len(), px), 11.0, 400.0, ui_text())),
+            );
+            col().key("map-view").w_full().grow(1.0).min_h(0.0).fill(ui_main()).child(stage)
+        }
+        _ => col().key("screen-empty").w_full().grow(1.0).center().child(ui_label("所有文件", 14.0, 500.0, ui_muted())),
+    }
 }
 
 fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
@@ -3202,13 +3549,15 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .center_y()
         .fill(ui_main())
         .child(ui_label("▱  ", 12.0, 400.0, ui_muted()))
-        .child(ui_label(breadcrumb, 12.0, 500.0, ui_text()))
+        .child(ui_label(if s.screen_mode.get() != 0 { lap_screen_title(s.screen_mode.get()).to_string() } else { breadcrumb }, 12.0, 500.0, ui_text()))
         .child(rune::el().grow(1.0))
         .child(lap_pill("filter-control", "▦ 全部 ⌄".to_string(), filter_active, |state: &mut AppState, _tx| {
             state.filter_index.set(0);
             state.flag_index.set(0);
             state.date_index.set(0);
             state.folder_selected.set(None);
+            state.custom_filter_ids.replace(None);
+            state.calendar_day.replace(None);
             state.tag_filter_edit.text.clear();
             state.collection_filter_edit.text.clear();
             apply_filters(state);
@@ -3261,7 +3610,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             state.info_open.set(!state.info_open.get());
         }))
         .child(lap_icon_btn("open-import", "⤓", s.dialog.get() == 1, |state: &mut AppState, _tx| state.dialog.set(1)))
-        .child(lap_icon_btn("open-metadata", "✎", s.dialog.get() == 2, |state: &mut AppState, _tx| state.dialog.set(2)))
+        .child(lap_icon_btn("open-metadata", "✎", s.dialog.get() == 2, |state: &mut AppState, _tx| open_metadata_dialog(state)))
         .child(lap_icon_btn("open-delete", "⌦", s.dialog.get() == 3, |state: &mut AppState, _tx| state.dialog.set(3)))
         .child(lap_icon_btn("open-settings", "⚙", s.dialog.get() == 4, |state: &mut AppState, _tx| state.dialog.set(4)))
     };
@@ -3325,7 +3674,9 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 tile
             },
         );
-    let content = if viewer_open {
+    let content = if !viewer_open && s.screen_mode.get() != 0 {
+        lap_screen_view(s)
+    } else if viewer_open {
         let selected_record = s.records.borrow().get(selected_file.min(s.records.borrow().len().saturating_sub(1))).cloned();
         let mut stage = col()
             .key("viewer-stage")
@@ -3352,6 +3703,26 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     );
                     stage = stage.child(
                         row().key("video-controls").gap(10.0).center_y()
+                            .child({
+                                let dur_ms = s.playback.borrow().duration_ms.max(1) as f64;
+                                let pos_ms = s.playback.borrow().position_ms as f64;
+                                let frac = (pos_ms / dur_ms).clamp(0.0, 1.0);
+                                let mut slider = row().key("viewer-video-slider").role("slider").w(220.0).h(16.0).gap(1.0).center_y();
+                                for i in 0..20 {
+                                    let filled = (i as f64 + 0.5) / 20.0 <= frac;
+                                    slider = slider.child(
+                                        rune::el().key(format!("viewer-video-seek-{i}")).role("slider-segment").grow(1.0).h(if filled { 8.0 } else { 4.0 }).radius(2.0)
+                                            .fill(if filled { ui_accent() } else { ui_border() })
+                                            .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+                                                let dur = state.playback.borrow().duration_ms as f64 / 1000.0;
+                                                let t = dur * (i as f64 + 0.5) / 20.0;
+                                                if let Some(v) = &state.video { v.seek(t); }
+                                                state.playback.borrow_mut().seek_ms((t * 1000.0) as u64);
+                                            }),
+                                    );
+                                }
+                                slider
+                            })
                             .child(rune::el().key("viewer-video-play").role("viewer-button").px(8.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
                                 if let Some(v) = &state.video { v.play(); state.playback.borrow_mut().play(); }
                             }).child(ui_label("▶", 13.0, 500.0, ui_text())))
@@ -3431,7 +3802,15 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         .h(54.0)
                         .radius(6.0)
                         .border(if selected { 2.0 } else { 1.0 }, if selected { ui_accent() } else { ui_border() })
-                        .on_press(move |state: &mut AppState, _tx: &mut Tx| state.selected_file.set(thumb_idx))
+                        .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+                            state.selected_file.set(thumb_idx);
+                            if let Some(rec) = state.records.borrow().get(thumb_idx) {
+                                state.viewer_favorite.set(rec.is_favorite);
+                                state.viewer_rating.set(rec.rating.unwrap_or(0).clamp(0, 5) as u8);
+                            }
+                            state.viewer_zoom.set(1.0);
+                            state.viewer_rotate.set(0);
+                        })
                         .child(lap_thumb_el(s, i, record.id, 72.0, 48.0, SurfaceFit::Fill)),
                 );
                 let _ = offset;
@@ -3611,7 +3990,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .h_full()
         .fill(ui_bg());
     if !fullscreen {
-        shell = shell.child(lap_icon_rail()).child(sidebar);
+        shell = shell.child(lap_icon_rail(s)).child(sidebar);
     }
     shell = shell.child(main_col);
     if !fullscreen && s.info_open.get() {
@@ -7833,6 +8212,14 @@ fn main() {
             grid_size: Cell::new(210.0),
             view_mode: Cell::new(0),
             info_open: Cell::new(true),
+            screen_mode: Cell::new(0),
+            calendar_month_index: Cell::new(0),
+            calendar_day: RefCell::new(None),
+            custom_filter_ids: RefCell::new(None),
+            map_zoom_ui: Cell::new(1.0),
+            map_pan_ui: Cell::new((0.0, 0.0)),
+            import_source_edit: TextEdit::new(cli.import_files.first().map(|p| p.display().to_string()).unwrap_or_default()),
+            import_dest_edit: TextEdit::new(cli.import_dest.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
             viewer_zoom: Cell::new(saved_zoom),
             viewer_rotate: Cell::new(saved_rotate),
             viewer_rating: Cell::new(0),

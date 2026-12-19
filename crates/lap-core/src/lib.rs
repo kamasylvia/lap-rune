@@ -126,6 +126,8 @@ pub struct FileFilter {
     #[serde(default)]
     pub folder_id: Option<i64>,
     #[serde(default)]
+    pub taken_date: Option<String>,
+    #[serde(default)]
     pub file_ids: Option<Vec<i64>>,
 }
 
@@ -525,6 +527,10 @@ impl FileQueryBackend for SqliteFileQuery {
             } else {
                 clauses.push("0".to_string());
             }
+        }
+        if let Some(day) = &f.taken_date {
+            clauses.push("strftime('%Y-%m-%d', a.taken_date, 'unixepoch') = ?".to_string());
+            params.push(Box::new(day.clone()));
         }
         if let Some(ids) = &f.file_ids {
             if ids.is_empty() {
@@ -3627,6 +3633,38 @@ pub fn collection_stats(db_path: &std::path::Path, collection_id: i64) -> Result
         "SELECT COUNT(*), COALESCE(SUM(COALESCE(f.size,0)),0) FROM acollections_files cf LEFT JOIN afiles f ON f.id=cf.file_id WHERE cf.collection_id=?1",
         [collection_id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
     Ok((files.max(0) as u64, size))
+}
+
+pub fn tag_file_ids(db_path: &std::path::Path, tag_id: i64) -> Result<Vec<i64>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn.prepare("SELECT file_id FROM afile_tags WHERE tag_id=?1 ORDER BY file_id").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([tag_id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn file_metadata_fields(db_path: &std::path::Path, file_id: i64) -> Option<(String, String, i64)> {
+    let conn = read_only_conn(db_path).ok()?;
+    conn.query_row(
+        "SELECT COALESCE(e_title, ''), COALESCE(e_description, ''), COALESCE(rating, 0) FROM afiles WHERE id = ?1",
+        [file_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+    ).ok()
+}
+
+pub fn person_thumbnail(db_path: &std::path::Path, person_id: i64) -> Result<Option<Vec<u8>>, String> {
+    let conn = read_only_conn(db_path)?;
+    match conn.query_row("SELECT thumbnail FROM persons WHERE id=?1", [person_id], |r| r.get::<_, Option<Vec<u8>>>(0)) {
+        Ok(v) => Ok(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn person_file_ids(db_path: &std::path::Path, person_id: i64) -> Result<Vec<i64>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn.prepare("SELECT DISTINCT file_id FROM faces WHERE person_id=?1 ORDER BY file_id").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([person_id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
 pub fn collection_file_ids(db_path: &std::path::Path, collection_id: i64) -> Result<Vec<i64>, String> {
