@@ -2462,7 +2462,459 @@ fn quick_new_dialog(s: &AppState) -> El {
     }).child(text("Cancel")))
 }
 
-fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+fn ui_bg() -> rune::Color { rune::oklch(0.145, 0.004, 270.0) }
+fn ui_rail() -> rune::Color { rune::oklch(0.125, 0.004, 270.0) }
+fn ui_side() -> rune::Color { rune::oklch(0.175, 0.004, 270.0) }
+fn ui_main() -> rune::Color { rune::oklch(0.135, 0.004, 270.0) }
+fn ui_tile() -> rune::Color { rune::oklch(0.19, 0.004, 270.0) }
+fn ui_control() -> rune::Color { rune::oklch(0.215, 0.005, 270.0) }
+fn ui_border() -> rune::Color { rune::oklch(0.29, 0.005, 270.0) }
+fn ui_text() -> rune::Color { rune::oklch(0.93, 0.003, 270.0) }
+fn ui_muted() -> rune::Color { rune::oklch(0.63, 0.005, 270.0) }
+fn ui_accent() -> rune::Color { rune::oklch(0.68, 0.16, 285.0) }
+
+fn ui_label(content: impl Into<String>, size: f32, weight: f32, color: rune::Color) -> El {
+    text(content.into()).font(TextStyle::new(size, weight)).color(color)
+}
+
+fn lap_pill(key: &'static str, label: String, active: bool, on: impl Fn(&mut AppState, &mut Tx) + 'static) -> El {
+    row()
+        .key(key)
+        .role("pill")
+        .h(26.0)
+        .px(10.0)
+        .center_y()
+        .radius(13.0)
+        .fill(if active { ui_control() } else { ui_side() })
+        .border(1.0, if active { ui_accent() } else { ui_border() })
+        .on_press(on)
+        .child(ui_label(label, 11.5, 500.0, if active { ui_text() } else { ui_muted() }))
+}
+
+fn lap_thumb_el(s: &AppState, index: usize, record_id: i64, w: f32, h: f32, fit: SurfaceFit) -> El {
+    let mut e = rune::el().w(w).h(h).role("img");
+    if let Some(path) = s.thumb_paths.get(index).and_then(|path| path.as_ref()) {
+        let mut cache = s.thumb_cache.borrow_mut();
+        let loaded = cache.entry(path.clone()).or_insert_with(|| {
+            for candidate in [path.clone(), path.with_extension("png")] {
+                if let Ok(bytes) = std::fs::read(&candidate) {
+                    let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+                    let image = s.image_cache.load_scaled(bytes, 400.0, 2.0);
+                    let _ = image.wait();
+                    return Some(image);
+                }
+            }
+            None
+        });
+        if let Some(image) = loaded {
+            return e.pixels_fit(image.pixels(), fit);
+        }
+    }
+    if !s.images.is_empty() {
+        let image = &s.images[(record_id.max(0) as usize) % s.images.len()];
+        return e.pixels_fit(image.pixels(), fit);
+    }
+    e = e.center().child(ui_label("▨", 28.0, 400.0, ui_muted()));
+    e
+}
+
+fn lap_sidebar_parts(line: &str) -> (&'static str, String, String) {
+    if let Some(rest) = line.strip_prefix("Album [")
+        && let Some((id, tail)) = rest.split_once(']')
+    {
+        let tail = tail.trim();
+        let mut parts = tail.splitn(2, " — ");
+        let name = parts.next().unwrap_or(tail).trim().to_string();
+        let count = parts.next().unwrap_or("").trim().to_string();
+        if !id.is_empty() {
+            return ("album", name, count);
+        }
+    }
+    if let Some(rest) = line.strip_prefix("Collection [")
+        && let Some((_id, tail)) = rest.split_once(']')
+    {
+        let tail = tail.trim();
+        let mut parts = tail.splitn(2, " — ");
+        let name = parts.next().unwrap_or(tail).trim().to_string();
+        let count = parts.next().unwrap_or("").trim().to_string();
+        return ("collection", name, count);
+    }
+    (if line.contains("Person") || line.contains("Calendar") { "smart" } else { "other" }, line.to_string(), String::new())
+}
+
+fn lap_sidebar_row(index: usize, line: &str, selected_nav: usize) -> El {
+    let (kind, name, count) = lap_sidebar_parts(line);
+    let selected = index == selected_nav;
+    let glyph = match kind {
+        "album" => "▾  ▱",
+        "collection" => "◈",
+        "smart" => "▸",
+        _ => "·",
+    };
+    row()
+        .key(format!("nav-{index}"))
+        .role("nav-row")
+        .checked(selected)
+        .h(30.0)
+        .px(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(7.0)
+        .fill(if selected { ui_control() } else { rune::Color::TRANSPARENT })
+        .hover(ui_control())
+        .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+            state.selected_nav.set(index);
+            apply_filters(state);
+            let _ = save_ui_state(state);
+        })
+        .child(ui_label(glyph, 10.5, 400.0, if selected { ui_accent() } else { ui_muted() }))
+        .child(ui_label(name, 12.5, if selected { 600.0 } else { 400.0 }, ui_text()))
+        .child(rune::el().grow(1.0))
+        .child(ui_label(count, 10.5, 400.0, ui_muted()))
+}
+
+fn lap_icon_rail() -> El {
+    let mut rail = col()
+        .key("icon-rail")
+        .w(48.0)
+        .h_full()
+        .py(10.0)
+        .gap(4.0)
+        .items_center()
+        .fill(ui_rail())
+        .border_sides([0.0, 1.0, 0.0, 0.0], ui_border());
+    for (i, glyph) in ["▦", "▱", "◉", "⌕", "◇", "▦", "◈", "◎", "⚙"].iter().enumerate() {
+        let active = i == 0;
+        rail = rail.child(
+            rune::el()
+                .key(format!("rail-{i}"))
+                .role("rail-button")
+                .size(34.0, 34.0)
+                .center()
+                .radius(8.0)
+                .fill(if active { ui_control() } else { rune::Color::TRANSPARENT })
+                .child(ui_label(*glyph, 16.0, 400.0, if active { ui_text() } else { ui_muted() })),
+        );
+    }
+    rail
+}
+
+fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let selected_nav = s.selected_nav.get();
+    let visible_count = s.records.borrow().len();
+    let sidebar_text = s.sidebar.borrow().clone();
+    let selected_file = s.selected_file.get();
+    let selected_name = sidebar_text
+        .lines()
+        .nth(selected_nav)
+        .map(|line| lap_sidebar_parts(line).1)
+        .unwrap_or_else(|| "所有文件".to_string());
+
+    // Left sidebar: search, album/folder rows, collections.
+    let mut sidebar = col()
+        .key("lap-sidebar")
+        .w(236.0)
+        .h_full()
+        .py(12.0)
+        .gap(6.0)
+        .fill(ui_side())
+        .border_sides([0.0, 1.0, 0.0, 0.0], ui_border())
+        .child(
+            row()
+                .w_full()
+                .px(10.0)
+                .h(30.0)
+                .center_y()
+                .gap(4.0)
+                .child(ui_label("Default Library ⌄", 13.0, 600.0, ui_text()))
+                .child(rune::el().grow(1.0)),
+        )
+        .child(
+            row()
+                .w_full()
+                .px(12.0)
+                .h(24.0)
+                .center_y()
+                .gap(4.0)
+                .child(ui_label("相册 (1)", 11.0, 500.0, ui_muted()))
+                .child(rune::el().grow(1.0))
+                .child(ui_label("+   …", 12.0, 500.0, ui_muted())),
+        )
+        .child(
+            row()
+                .key("folder-search")
+                .mx(10.0)
+                .h(30.0)
+                .px(9.0)
+                .gap(6.0)
+                .center_y()
+                .radius(15.0)
+                .fill(ui_control())
+                .border(1.0, ui_border())
+                .child(ui_label("⌕", 13.0, 400.0, ui_muted()))
+                .child(
+                    text_input(&s.search_edit, TextStyle::new(12.0, 400.0))
+                        .key("search-field")
+                        .role("search-field")
+                        .label("搜索文件夹")
+                        .color(ui_text())
+                        .grow(1.0)
+                        .on_edit(|state: &mut AppState| &mut state.search_edit)
+                        .on_input_change(|state: &mut AppState, _tx| apply_filters(state)),
+                ),
+        );
+
+    let mut tree = col().key("lap-folder-tree").w_full().gap(1.0).px(8.0);
+    let mut collections: Vec<(usize, &str)> = Vec::new();
+    for (index, line) in sidebar_text.lines().enumerate() {
+        let (kind, _, _) = lap_sidebar_parts(line);
+        if kind == "album" {
+            tree = tree.child(lap_sidebar_row(index, line, selected_nav));
+        } else if kind == "collection" {
+            collections.push((index, line));
+        }
+    }
+    sidebar = sidebar.child(
+        col()
+            .key("folder-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .gap(2.0)
+            .child(tree)
+            .child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .pt(8.0)
+                    .gap(4.0)
+                    .center_y()
+                    .child(ui_label("合集", 11.0, 500.0, ui_muted()))
+                    .child(rune::el().grow(1.0))
+                    .child(ui_label("+   …", 12.0, 500.0, ui_muted())),
+            )
+            .child({
+                let mut list = col().w_full().px(8.0).gap(1.0);
+                if collections.is_empty() {
+                    list = list.child(
+                        col()
+                            .w_full()
+                            .px(8.0)
+                            .py(8.0)
+                            .gap(2.0)
+                            .child(ui_label("合集为空", 10.5, 400.0, ui_muted()))
+                            .child(ui_label("将文件拖放到这里", 10.5, 400.0, ui_muted())),
+                    );
+                } else {
+                    for (index, line) in collections {
+                        list = list.child(lap_sidebar_row(index, line, selected_nav));
+                    }
+                }
+                list
+            }),
+    );
+
+    // Main top bar: breadcrumb + Lap-style filter pills + zoom/view glyphs.
+    let filter_labels = ["全部", "已评分", "收藏"];
+    let sort_labels = ["名称", "拍摄日期", "评分"];
+    let flag_labels = ["标记", "已选取", "已排除"];
+    let date_labels = ["日期", "2024+", "2024前"];
+    let top_bar = row()
+        .key("lap-topbar")
+        .w_full()
+        .h(46.0)
+        .px(14.0)
+        .gap(8.0)
+        .center_y()
+        .fill(ui_main())
+        .child(ui_label("▱  ", 12.0, 400.0, ui_muted()))
+        .child(ui_label(format!("…  ›  {selected_name}"), 12.0, 500.0, ui_text()))
+        .child(rune::el().grow(1.0))
+        .child(lap_pill("filter-control", filter_labels[s.filter_index.get() as usize % 3].to_string(), s.filter_index.get() > 0, |state: &mut AppState, _tx| {
+            state.filter_index.set((state.filter_index.get() + 1) % 3);
+            apply_filters(state);
+            let _ = save_ui_state(state);
+        }))
+        .child(lap_pill("date-filter", date_labels[s.date_index.get() as usize % 3].to_string(), s.date_index.get() > 0, |state: &mut AppState, _tx| {
+            state.date_index.set((state.date_index.get() + 1) % 3);
+            apply_filters(state);
+            let _ = save_ui_state(state);
+        }))
+        .child(lap_pill("flag-filter", flag_labels[s.flag_index.get() as usize % 3].to_string(), s.flag_index.get() > 0, |state: &mut AppState, _tx| {
+            state.flag_index.set((state.flag_index.get() + 1) % 3);
+            apply_filters(state);
+            let _ = save_ui_state(state);
+        }))
+        .child(lap_pill("sort-control", sort_labels[s.sort_index.get() as usize % 3].to_string(), false, |state: &mut AppState, _tx| {
+            state.sort_index.set((state.sort_index.get() + 1) % 3);
+            apply_filters(state);
+            let _ = save_ui_state(state);
+        }))
+        .child(ui_label("▦  ▧  ◉  ⓘ", 13.0, 400.0, ui_muted()));
+
+    // Thumbnail grid with real cached images.
+    let grid = col()
+        .key("file-grid")
+        .w_full()
+        .gap(10.0)
+        .virtual_grid(
+            s.records.borrow().len(),
+            (210.0, 184.0),
+            |s: &AppState, i| std::borrow::Cow::Owned(format!("file-{}", s.records.borrow()[i].id)),
+            |s: &AppState, i| {
+                let records = s.records.borrow();
+                let record = &records[i];
+                let selected = i == s.selected_file.get();
+                let mut tile = col()
+                    .size(210.0, 184.0)
+                    .padding(4.0)
+                    .gap(4.0)
+                    .radius(12.0)
+                    .fill(ui_tile())
+                    .border(if selected { 2.0 } else { 1.0 }, if selected { ui_accent() } else { ui_border() })
+                    .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+                        state.selected_file.set(i);
+                        state.dialog.set(0);
+                    });
+                tile = tile.child(lap_thumb_el(s, i, record.id, 202.0, 140.0, SurfaceFit::Fill));
+                let mut meta = row().gap(4.0).center_y().px(2.0);
+                if record.rating.unwrap_or(0) > 0 {
+                    meta = meta.child(ui_label(format!("★ {}", record.rating.unwrap_or(0)), 10.5, 500.0, ui_accent()));
+                }
+                if record.is_favorite {
+                    meta = meta.child(ui_label("♥", 10.5, 400.0, ui_accent()));
+                }
+                meta = meta.child(ui_label(record.name.clone(), 11.5, 500.0, ui_text()));
+                tile = tile.child(meta);
+                tile
+            },
+        );
+    let content = if s.records.borrow().is_empty() {
+        col()
+            .key("empty-state")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(8.0)
+            .fill(ui_main())
+            .child(ui_label("⌕", 34.0, 400.0, ui_muted()))
+            .child(ui_label("未找到文件", 15.0, 500.0, ui_muted()))
+            .child(ui_label("尝试浏览子文件夹，或在设置中启用显示子文件夹中的文件。", 11.0, 400.0, ui_muted()))
+    } else if s.list_view.get() {
+        col().key("list-view").w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: false }).child(grid)
+    } else {
+        col()
+            .key("file-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(14.0)
+            .py(12.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(grid)
+    };
+
+    // Right information panel for selected thumbnail.
+    let recs = s.records.borrow();
+    let sel = if recs.is_empty() { None } else { Some(recs[selected_file.min(recs.len() - 1)].clone()) };
+    drop(recs);
+    let mut info = col()
+        .key("lap-info")
+        .w(286.0)
+        .h_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .fill(ui_side())
+        .border_sides([1.0, 0.0, 0.0, 0.0], ui_border())
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(ui_label("信息", 12.0, 600.0, ui_text()))
+                .child(rune::el().grow(1.0))
+                .child(ui_label("⟳  ☰  ×", 11.0, 400.0, ui_muted())),
+        )
+        .child(ui_label("预览", 10.5, 500.0, ui_muted()));
+    if let Some(record) = &sel {
+        let idx = selected_file.min(s.thumb_paths.len().saturating_sub(1));
+        info = info.child(
+            col()
+                .w_full()
+                .h(164.0)
+                .radius(10.0)
+                .fill(ui_tile())
+                .border(1.0, ui_border())
+                .child(lap_thumb_el(s, idx, record.id, 256.0, 164.0, SurfaceFit::Fit)),
+        );
+        info = info.child(ui_label("整理", 10.5, 500.0, ui_muted()));
+        info = info.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(ui_label("♥", 13.0, 400.0, if record.is_favorite { ui_accent() } else { ui_muted() }))
+                .child(ui_label("★★★★★", 13.0, 400.0, ui_accent()))
+                .child(ui_label("◧  ◫  ⚑", 12.0, 400.0, ui_muted())),
+        );
+        info = info.child(ui_label("文件", 10.5, 500.0, ui_muted()));
+        info = info.child(ui_label(record.name.clone(), 12.0, 500.0, ui_text()));
+        info = info.child(ui_label(format!(
+            "{} × {}   ·   {}",
+            record.width.unwrap_or(0),
+            record.height.unwrap_or(0),
+            record.file_type.map(|t| format!("类型 {t}")).unwrap_or_else(|| "文件".to_string())
+        ), 11.0, 400.0, ui_muted()));
+        if let Some(t) = record.taken_date {
+            info = info.child(ui_label(format!("拍摄时间  {t}"), 11.0, 400.0, ui_muted()));
+        }
+        info = info.child(ui_label(format!("文件 ID  {}", record.id), 11.0, 400.0, ui_muted()));
+    } else {
+        info = info.child(ui_label("未选择文件", 12.0, 400.0, ui_muted()));
+    }
+
+    let main_col = col()
+        .key("lap-main")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .fill(ui_main())
+        .child(top_bar)
+        .child(content)
+        .child(
+            row()
+                .key("lap-status")
+                .w_full()
+                .h(28.0)
+                .px(12.0)
+                .gap(8.0)
+                .center_y()
+                .fill(ui_side())
+                .border_sides([1.0, 0.0, 0.0, 0.0], ui_border())
+                .child(ui_label(format!("☰  {visible_count} 个文件"), 11.0, 400.0, ui_muted()))
+                .child(rune::el().grow(1.0))
+                .child(ui_label(sel.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| "未找到文件".to_string()), 11.0, 400.0, ui_muted())),
+        );
+
+    row()
+        .key("lap-shell")
+        .w_full()
+        .h_full()
+        .fill(ui_bg())
+        .child(lap_icon_rail())
+        .child(sidebar)
+        .child(main_col)
+        .child(info)
+}
+
+fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    lap_main_view(s, cx)
+}
+
+#[allow(dead_code)]
+fn legacy_text_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let selected_nav = s.selected_nav.get();
     let visible_count = s.records.borrow().len();
     let mut sidebar = col().px(12.0).py(24.0).gap(8.0).w(220.0).role("sidebar");
@@ -3777,6 +4229,8 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    rune::prewarm_gpu();
+    rune::text::prewarm_system_fonts();
     let mut cli = match parse_args() {
         Ok(cli) => cli,
         Err(error) => {
@@ -6609,7 +7063,7 @@ fn main() {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::without_init("Lap Rune Bridge POC", (960.0, 640.0), view)
+        ..AppSpec::without_init("Lap Rune Bridge POC", (1504.0, 816.0), view)
     };
     let mut app = App::new(spec).color_scheme(ColorScheme::Dark);
     if cli.window {
