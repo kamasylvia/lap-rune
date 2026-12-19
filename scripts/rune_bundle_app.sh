@@ -29,9 +29,13 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>LapRune</string>
+  <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 EOF
+mkdir -p "$APP/Contents/Resources"
+cp "$ROOT/crates/lap-rune-bridge/assets/lap-rune.icns" "$APP/Contents/Resources/LapRune.icns"
 if [ -d "$ROOT/src-tauri/resources/models" ]; then
   mkdir -p "$APP/Contents/Resources/models"
   cp -R "$ROOT/src-tauri/resources/models/." "$APP/Contents/Resources/models/"

@@ -3635,6 +3635,18 @@ pub fn collection_stats(db_path: &std::path::Path, collection_id: i64) -> Result
     Ok((files.max(0) as u64, size))
 }
 
+pub fn geo_markers(db_path: &std::path::Path, limit: usize) -> Result<Vec<(f64, f64, Option<i64>)>, String> {
+    let conn = read_only_conn(db_path)?;
+    let cols = table_columns(&conn, "afiles");
+    if !cols.iter().any(|c| c == "gps_latitude") || !cols.iter().any(|c| c == "gps_longitude") {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT gps_latitude, gps_longitude, id FROM afiles WHERE gps_latitude IS NOT NULL AND gps_longitude IS NOT NULL AND NOT (gps_latitude = 0 AND gps_longitude = 0) ORDER BY id LIMIT {limit}");
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?, Some(r.get::<_, i64>(2)?)))).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
 pub fn search_file_ids(db_path: &std::path::Path, query: &str) -> Result<Vec<i64>, String> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {

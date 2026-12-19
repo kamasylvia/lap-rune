@@ -1432,6 +1432,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             s.context_file.set(None);
             return true;
         }
+        if !s.multi_selected.borrow().is_empty() {
+            s.multi_selected.borrow_mut().clear();
+            return true;
+        }
         if s.dialog.get() == 0 && s.screen_mode.get() != 0 {
             s.screen_mode.set(0);
             return true;
@@ -1439,6 +1443,15 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         s.dialog.set(0);
         s.dialog_permanent_armed.set(false);
         return true;
+    }
+    if !s.viewer_open.get() && s.dialog.get() == 0 && !s.multi_selected.borrow().is_empty() {
+        match &ev.key {
+            Key::Delete | Key::Backspace => { lap_bulk_run(s, 4); return true; }
+            Key::Text(t) if t == "t" => { lap_bulk_run(s, 3); return true; }
+            Key::Text(t) if t == "f" => { lap_bulk_run(s, 1); return true; }
+            Key::Text(t) if t == "5" => { lap_bulk_run(s, 2); return true; }
+            _ => {}
+        }
     }
     if matches!(ev.key, Key::ContextMenu | Key::Function(10)) && !s.viewer_open.get() {
         if let Some(rec) = s.records.borrow().get(s.selected_file.get()) {
@@ -1548,16 +1561,19 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 s.grid_size.set((s.grid_size.get() - 30.0).max(150.0));
                 return true;
             }
-            "x" => {
-                s.grid_size.set((s.grid_size.get() + 30.0).min(330.0));
-                return true;
-            }
             "c" => { s.screen_mode.set(1); return true; }
             "p" => { s.screen_mode.set(2); return true; }
             "t" => { s.screen_mode.set(3); return true; }
             "b" => { s.screen_mode.set(4); return true; }
             "v" => { s.screen_mode.set(5); return true; }
             "q" => { s.screen_mode.set(6); return true; }
+            "x" => {
+                if let Some(rec) = s.records.borrow().get(s.selected_file.get()) {
+                    let id = rec.id;
+                    s.context_file.set(Some(id));
+                    return true;
+                }
+            }
             "0" => { s.screen_mode.set(0); return true; }
             _ => {}
         }
@@ -1745,6 +1761,8 @@ struct AppState {
     last_clicked: Cell<Option<usize>>,
     context_file: Cell<Option<i64>>,
     search_status: RefCell<String>,
+    semantic_query: RefCell<String>,
+    semantic_results: RefCell<Vec<(i64, f32)>>,
     viewer_zoom: Cell<f32>,
     viewer_rotate: Cell<i32>,
     viewer_rating: Cell<u8>,
@@ -3182,7 +3200,7 @@ fn lap_search_view(s: &AppState) -> El {
             row().w(430.0).h(36.0).px(12.0).center_y().radius(10.0).fill(ui_control()).border(1.0, ui_border())
                 .child(text_input(&s.search_edit, TextStyle::new(13.0, 400.0)).w_full().label("搜索文件名、标题、描述或标签").color(ui_text()).on_edit(|st: &mut AppState| &mut st.search_edit)),
         )
-        .child(lap_pill("search-semantic", "语义搜索".to_string(), false, |st: &mut AppState, _tx| {
+        .child(rune::el().key("search-semantic").role("button").h(28.0).px(10.0).center_y().radius(14.0).fill(ui_side()).border(1.0, ui_border()).on_press(|st: &mut AppState, _tx: &mut Tx| {
             let db = st.db_path.borrow().clone();
             let text = st.search_edit.text.trim().to_string();
             if text.is_empty() {
@@ -3195,19 +3213,19 @@ fn lap_search_view(s: &AppState) -> El {
                 .and_then(|embed| lap_core::nearest_embeddings(&db, &embed, 200).map_err(|e| e.to_string()))
             {
                 Ok(scored) => {
-                    let ids: Vec<i64> = scored.into_iter().map(|(id, _)| id).collect();
-                    *st.search_status.borrow_mut() = format!("语义搜索: {} 个结果", ids.len());
-                    st.custom_filter_ids.replace(Some(ids));
-                    st.calendar_day.replace(None);
-                    st.screen_mode.set(0);
-                    apply_filters(st);
+                    *st.search_status.borrow_mut() = format!("语义搜索: {} 个结果", scored.len());
+                    *st.semantic_query.borrow_mut() = text;
+                    *st.semantic_results.borrow_mut() = scored;
                 }
                 Err(error) => *st.search_status.borrow_mut() = format!("语义搜索错误: {error}"),
             }
-        }));
+        }).child(ui_label("语义搜索", 11.5, 500.0, ui_text())));
     let status = s.search_status.borrow().clone();
+    let semantic_active = !q.is_empty() && *s.semantic_query.borrow() == q && !s.semantic_results.borrow().is_empty();
+    let sem = s.semantic_results.borrow().clone();
+    let result_count = if semantic_active { sem.len() } else { ids.len() };
     if !q.is_empty() {
-        bar = bar.child(ui_label(format!("{} 个结果", ids.len()), 12.0, 600.0, ui_text()));
+        bar = bar.child(ui_label(format!("{result_count} 个结果"), 12.0, 600.0, ui_text()));
     }
     if !status.is_empty() {
         bar = bar.child(ui_label(status, 11.0, 400.0, ui_muted()));
@@ -3218,15 +3236,28 @@ fn lap_search_view(s: &AppState) -> El {
             .child(ui_label("⌕", 32.0, 400.0, ui_muted()))
             .child(ui_label("搜索文件名、标题、描述或标签", 14.0, 500.0, ui_muted())));
     }
-    if ids.is_empty() {
+    if result_count == 0 {
         return view.child(col().w_full().grow(1.0).center().gap(6.0)
             .child(ui_label("未找到匹配文件", 15.0, 500.0, ui_muted()))
             .child(ui_label(format!("没有与“{}”匹配的结果", q), 11.0, 400.0, ui_muted())));
     }
-    let query = FilesQuery { offset: 0, limit: 80, name_contains: None, filter: lap_core::FileFilter { file_ids: Some(ids.clone()), ..Default::default() }, sort: Some("name".to_string()) };
+    let (result_ids, score_by_id): (Vec<i64>, std::collections::HashMap<i64, f32>) = if semantic_active {
+        (sem.iter().map(|(id, _)| *id).collect(), sem.iter().copied().collect())
+    } else {
+        (ids.clone(), std::collections::HashMap::new())
+    };
+    let query = FilesQuery { offset: 0, limit: 80, name_contains: None, filter: lap_core::FileFilter { file_ids: Some(result_ids.clone()), ..Default::default() }, sort: Some("name".to_string()) };
     let found = SqliteFileQuery::new(&db).query_files(&query).unwrap_or_default();
     let mut list = col().key("search-results").w_full().gap(6.0);
-    for rec in found {
+    let mut ordered = found;
+    if semantic_active {
+        ordered.sort_by(|a, b| {
+            score_by_id.get(&b.id).copied().unwrap_or(0.0)
+                .partial_cmp(&score_by_id.get(&a.id).copied().unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    for (rank, rec) in ordered.into_iter().enumerate() {
         let rid = rec.id;
         let mut line = row().key(format!("search-result-{rid}")).role("search-result").w_full().h(40.0).px(12.0).gap(10.0).center_y().radius(8.0).fill(ui_tile()).border(1.0, ui_border())
             .on_press(move |st: &mut AppState, _tx: &mut Tx| {
@@ -3234,8 +3265,11 @@ fn lap_search_view(s: &AppState) -> El {
                 st.calendar_day.replace(None);
                 st.screen_mode.set(0);
                 apply_filters(st);
-            })
-            .child(ui_label(format!("▱ {}", rec.name), 12.0, 500.0, ui_text()))
+            });
+        if let Some(score) = score_by_id.get(&rid) {
+            line = line.child(ui_label(format!("#{}  {:.3}", rank + 1, score), 10.5, 600.0, ui_accent()));
+        }
+        line = line.child(ui_label(format!("▱ {}", rec.name), 12.0, 500.0, ui_text()))
             .child(rune::el().grow(1.0));
         if rec.rating.unwrap_or(0) > 0 {
             line = line.child(ui_label(format!("★ {}", rec.rating.unwrap_or(0)), 11.0, 500.0, ui_accent()));
@@ -3473,12 +3507,17 @@ fn lap_screen_view(s: &AppState) -> El {
                     stage = stage.child(rune::el().absolute(px, py).child(tiles));
                 }
             }
-            if !s.map_markers.is_empty() {
-                let min_lat = s.map_markers.iter().map(|m| m.0).fold(f64::INFINITY, f64::min);
-                let max_lat = s.map_markers.iter().map(|m| m.0).fold(f64::NEG_INFINITY, f64::max);
-                let min_lng = s.map_markers.iter().map(|m| m.1).fold(f64::INFINITY, f64::min);
-                let max_lng = s.map_markers.iter().map(|m| m.1).fold(f64::NEG_INFINITY, f64::max);
-                for (idx, (lat, lng, file_id)) in s.map_markers.iter().take(24).enumerate() {
+            let markers: Vec<(f64, f64, Option<i64>)> = if s.map_markers.is_empty() {
+                lap_core::geo_markers(&db, 200).unwrap_or_default()
+            } else {
+                (*s.map_markers).clone()
+            };
+            if !markers.is_empty() {
+                let min_lat = markers.iter().map(|m| m.0).fold(f64::INFINITY, f64::min);
+                let max_lat = markers.iter().map(|m| m.0).fold(f64::NEG_INFINITY, f64::max);
+                let min_lng = markers.iter().map(|m| m.1).fold(f64::INFINITY, f64::min);
+                let max_lng = markers.iter().map(|m| m.1).fold(f64::NEG_INFINITY, f64::max);
+                for (idx, (lat, lng, file_id)) in markers.iter().take(24).enumerate() {
                     let nx = if (max_lng - min_lng).abs() < 1e-9 { 0.5 } else { (lng - min_lng) / (max_lng - min_lng) };
                     let ny = if (max_lat - min_lat).abs() < 1e-9 { 0.5 } else { (max_lat - lat) / (max_lat - min_lat) };
                     let mx = 120.0 + nx as f32 * 620.0 + px * 0.2;
@@ -3496,7 +3535,7 @@ fn lap_screen_view(s: &AppState) -> El {
                     .child(lap_icon_btn("map-zoom-in", "＋", false, |st: &mut AppState, _tx| st.map_zoom_ui.set((st.map_zoom_ui.get() * 1.25).min(4.0))))
                     .child(lap_icon_btn("map-pan-left", "←", false, |st: &mut AppState, _tx| { let (x, y) = st.map_pan_ui.get(); st.map_pan_ui.set((x + 60.0, y)); }))
                     .child(lap_icon_btn("map-pan-right", "→", false, |st: &mut AppState, _tx| { let (x, y) = st.map_pan_ui.get(); st.map_pan_ui.set((x - 60.0, y)); }))
-                    .child(ui_label(format!("地图 {:.0}%  ·  {} 个标记  ·  pan {:.0}/0", zoom * 100.0, s.map_markers.len(), px), 11.0, 400.0, ui_text())),
+                    .child(ui_label(format!("地图 {:.0}%  ·  {} 个标记  ·  pan {:.0}/0", zoom * 100.0, markers.len(), px), 11.0, 400.0, ui_text())),
             );
             col().key("map-view").w_full().grow(1.0).min_h(0.0).fill(ui_main()).child(stage)
         }
@@ -3604,14 +3643,33 @@ fn lap_context_menu(s: &AppState, cid: i64) -> El {
             }
             st.context_file.set(None);
         }))
-        .child(lap_context_item("context-rating", if rating == 5 { "评分归零" } else { "评分 ★5" }, move |st: &mut AppState, _tx| {
-            let db = st.db_path.borrow().clone();
-            let next = if rating == 5 { 0 } else { 5 };
-            if lap_core::set_file_rating(&db, cid, next).is_ok()
-                && let Some(r) = st.records.borrow_mut().iter_mut().find(|r| r.id == cid)
-            {
-                r.rating = Some(next);
+        .child({
+            let mut stars = row().key("context-ratings").w_full().gap(2.0);
+            for n in 1..=5i64 {
+                stars = stars.child(
+                    rune::el().key(format!("context-rating-{n}")).role("menu-item").w(30.0).h(26.0).center().radius(6.0)
+                        .fill(if rating == n { ui_control() } else { ui_side() }).border(1.0, ui_border())
+                        .on_press(move |st: &mut AppState, _tx: &mut Tx| {
+                            let db = st.db_path.borrow().clone();
+                            if lap_core::set_file_rating(&db, cid, n).is_ok()
+                                && let Some(r) = st.records.borrow_mut().iter_mut().find(|r| r.id == cid)
+                            {
+                                r.rating = Some(n);
+                            }
+                            st.context_file.set(None);
+                        })
+                        .child(ui_label(format!("★{n}"), 11.0, 500.0, if rating == n { ui_accent() } else { ui_text() })),
+                );
             }
+            stars
+        })
+        .child(lap_context_item("context-tag", "添加标签", move |st: &mut AppState, _tx| {
+            let db = st.db_path.borrow().clone();
+            let tag = { let t = st.tag_filter_edit.text.trim().to_string(); if t.is_empty() { "选中".to_string() } else { t } };
+            *st.dialog_result.borrow_mut() = match lap_core::TagStore::apply_to_files(&db, &[cid], &tag) {
+                Ok(n) => format!("标签 {tag}: {n}"),
+                Err(e) => format!("标签错误: {e}"),
+            };
             st.context_file.set(None);
         }))
         .child(lap_context_item("context-reveal", "在访达中显示", move |st: &mut AppState, _tx| {
@@ -3621,7 +3679,7 @@ fn lap_context_menu(s: &AppState, cid: i64) -> El {
             }
             st.context_file.set(None);
         }))
-        .child(lap_context_item("context-delete", "删除…", move |st: &mut AppState, _tx| {
+        .child(lap_context_item("context-delete", "移到回收站…", move |st: &mut AppState, _tx| {
             st.selected_file.set(idx);
             st.dialog.set(3);
             st.context_file.set(None);
@@ -4445,8 +4503,19 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     }
 }
 
+fn lap_handle_drop(s: &mut AppState, files: &[PathBuf]) {
+    if let Some(first) = files.first() {
+        s.import_source_edit.text = first.display().to_string();
+        if s.import_dest_edit.text.trim().is_empty() {
+            s.import_dest_edit.text = s.import_dest.display().to_string();
+        }
+        *s.dialog_result.borrow_mut() = format!("已接收 {} 个拖入文件（导入当前首个：{}）", files.len(), first.display());
+        s.dialog.set(1);
+    }
+}
+
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
-    lap_main_view(s, cx)
+    lap_main_view(s, cx).on_drop_files(|st: &mut AppState, files, _tx: &mut Tx| lap_handle_drop(st, files))
 }
 
 #[allow(dead_code)]
@@ -8599,7 +8668,7 @@ fn main() {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::without_init("Lap Rune Bridge POC", (1504.0, 816.0), view)
+        ..AppSpec::without_init("Lap Rune", (1504.0, 816.0), view)
     };
     let mut app = App::new(spec).color_scheme(ColorScheme::Dark);
     if cli.window {
@@ -8659,6 +8728,8 @@ fn main() {
             last_clicked: Cell::new(None),
             context_file: Cell::new(None),
             search_status: RefCell::new(String::new()),
+            semantic_query: RefCell::new(String::new()),
+            semantic_results: RefCell::new(Vec::new()),
             viewer_zoom: Cell::new(saved_zoom),
             viewer_rotate: Cell::new(saved_rotate),
             viewer_rating: Cell::new(0),
