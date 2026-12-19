@@ -5048,35 +5048,72 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         map = map.child(ui_label("地图视图", 13.0, 500.0, ui_text()));
         col().w_full().grow(1.0).min_h(0.0).child(map)
     } else {
-        col()
-            .key("file-scroll")
+        let viewport_h = 730.0_f32;
+        let content_h = (total_rows as f32 * row_stride).max(viewport_h);
+        let thumb_h = (viewport_h * viewport_h / content_h).clamp(24.0, viewport_h);
+        let max_scroll = (content_h - viewport_h).max(1.0);
+        let thumb_top = (viewport_h - thumb_h) * ((top_row as f32 * row_stride) / max_scroll).clamp(0.0, 1.0);
+        let scrollbar = col()
+            .key("grid-scrollbar")
+            .role("scrollbar")
+            .w(12.0)
+            .h(viewport_h)
+            .fill(ui_bg())
+            .on_drag(|s: &mut AppState, drag: &mut rune::Drag, _tx: &mut Tx| {
+                let stride = s.grid_size.get() - 26.0 + 10.0;
+                let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
+                let content_h = (total_rows as f32 * stride).max(730.0);
+                let max_scroll = (content_h - 730.0).max(1.0);
+                let frac = (drag.y / drag.h.max(1.0)).clamp(0.0, 1.0);
+                let row = ((frac * max_scroll) / stride).round() as usize;
+                s.grid_top_row.set(row.min(total_rows.saturating_sub(1)));
+            })
+            .child(
+                rune::el()
+                    .key("grid-scrollbar-thumb")
+                    .absolute(2.0, thumb_top)
+                    .w(8.0)
+                    .h(thumb_h)
+                    .radius(4.0)
+                    .fill(ui_muted()),
+            );
+        row()
+            .key("grid-wrap")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .px(14.0)
-            .py(12.0)
-            .fill(ui_main())
-            .clip_rounded(0.0)
-            .on_wheel(|s: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
-                if s.view_mode.get() != 0 || s.screen_mode.get() != 0 || s.viewer_open.get() {
-                    return false;
-                }
-                let stride = s.grid_size.get() - 26.0 + 10.0;
-                let delta = -ev.dy;
-                let acc = s.grid_wheel_accum.get() + delta;
-                let rows = (acc / stride).trunc();
-                if rows.abs() < 1.0 {
-                    s.grid_wheel_accum.set(acc);
-                    return false;
-                }
-                let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
-                let max_row = total_rows.saturating_sub(1) as f32;
-                let next = (s.grid_top_row.get() as f32 + rows).clamp(0.0, max_row).round() as usize;
-                s.grid_top_row.set(next);
-                s.grid_wheel_accum.set(acc - rows * stride);
-                true
-            })
-            .child(grid)
+            .child(
+                col()
+                    .key("file-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .px(14.0)
+                    .py(12.0)
+                    .fill(ui_main())
+                    .clip_rounded(0.0)
+                    .on_wheel(|s: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
+                        if s.view_mode.get() != 0 || s.screen_mode.get() != 0 || s.viewer_open.get() {
+                            return false;
+                        }
+                        let stride = s.grid_size.get() - 26.0 + 10.0;
+                        let delta = -ev.dy;
+                        let acc = s.grid_wheel_accum.get() + delta;
+                        let rows = (acc / stride).trunc();
+                        if rows.abs() < 1.0 {
+                            s.grid_wheel_accum.set(acc);
+                            return false;
+                        }
+                        let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
+                        let max_row = total_rows.saturating_sub(1) as f32;
+                        let next = (s.grid_top_row.get() as f32 + rows).clamp(0.0, max_row).round() as usize;
+                        s.grid_top_row.set(next);
+                        s.grid_wheel_accum.set(acc - rows * stride);
+                        true
+                    })
+                    .child(grid),
+            )
+            .child(scrollbar)
     };
 
     // Right information panel for selected thumbnail.
