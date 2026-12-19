@@ -1454,6 +1454,22 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 s.info_open.set(!s.info_open.get());
                 return true;
             }
+            "1" => {
+                s.dialog.set(1);
+                return true;
+            }
+            "2" => {
+                s.dialog.set(2);
+                return true;
+            }
+            "3" => {
+                s.dialog.set(3);
+                return true;
+            }
+            "4" => {
+                s.dialog.set(4);
+                return true;
+            }
             _ => {}
         }
     }
@@ -1577,6 +1593,8 @@ struct AppState {
     viewer_source: RefCell<String>,
     original_cache: Rc<RefCell<std::collections::HashMap<i64, Option<Image>>>>,
     folder_rows: Rc<Vec<lap_core::SidebarFolderRow>>,
+    folder_collapsed: Rc<RefCell<std::collections::HashSet<i64>>>,
+    folder_selected: Cell<Option<i64>>,
     folder_search_edit: TextEdit,
     grid_size: Cell<f32>,
     view_mode: Cell<u8>,
@@ -2706,6 +2724,126 @@ fn lap_icon_rail() -> El {
     rail
 }
 
+fn lap_dialog_button(key: &'static str, label: &'static str, primary: bool, on: impl Fn(&mut AppState, &mut Tx) + 'static) -> El {
+    rune::el()
+        .key(key)
+        .role("button")
+        .h(32.0)
+        .px(14.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if primary { ui_accent() } else { ui_control() })
+        .border(1.0, if primary { ui_accent() } else { ui_border() })
+        .on_press(on)
+        .child(ui_label(label, 12.0, 600.0, ui_text()))
+}
+
+fn lap_input_row(edit: &TextEdit, placeholder: &str) -> El {
+    row()
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .center_y()
+        .radius(8.0)
+        .fill(ui_control())
+        .border(1.0, ui_border())
+        .child(
+            text_input(edit, TextStyle::new(12.0, 400.0))
+                .w_full()
+                .label(placeholder)
+                .color(ui_text()),
+        )
+}
+
+fn lap_dialog(s: &AppState) -> El {
+    let dlg = s.dialog.get();
+    let (title, body): (&str, El) = match dlg {
+        1 => (
+            "导入与整理",
+            col().gap(10.0)
+                .child(ui_label(format!("源文件  {}", s.op_path.display()), 11.5, 400.0, ui_muted()))
+                .child(ui_label(format!("目标文件夹  {}", s.import_dest.display()), 11.5, 400.0, ui_muted()))
+                .child(
+                    row().gap(8.0)
+                        .child(lap_pill("import-copy", "复制".to_string(), !s.import_move.get(), |st: &mut AppState, _| st.import_move.set(false)))
+                        .child(lap_pill("import-move", "移动".to_string(), s.import_move.get(), |st: &mut AppState, _| st.import_move.set(true))),
+                ),
+        ),
+        2 => (
+            "编辑元数据",
+            col().gap(10.0)
+                .child(ui_label("标题", 11.0, 500.0, ui_muted()))
+                .child(lap_input_row(&s.meta_title_edit, "输入标题"))
+                .child(ui_label("描述", 11.0, 500.0, ui_muted()))
+                .child(lap_input_row(&s.meta_description_edit, "输入描述")),
+        ),
+        3 => {
+            let name = selected_dialog_record(s).map(|(_, n)| n).unwrap_or_else(|| "未选择文件".to_string());
+            (
+                "删除文件",
+                col().gap(10.0)
+                    .child(ui_label(format!("将删除  {name}"), 12.0, 500.0, ui_text()))
+                    .child(ui_label("删除后文件将进入回收站；永久删除不可恢复。", 11.0, 400.0, ui_muted())),
+            )
+        }
+        _ => (
+            "设置",
+            col().gap(10.0)
+                .child(
+                    row().w_full().h(38.0).px(10.0).center_y().radius(8.0).fill(ui_control())
+                        .child(ui_label("自动写入 XMP", 12.0, 400.0, ui_text()))
+                        .child(rune::el().grow(1.0))
+                        .child(lap_pill("settings-xmp", if s.xmp_auto_writeback.get() { "开".to_string() } else { "关".to_string() }, s.xmp_auto_writeback.get(), |st: &mut AppState, _| {
+                            st.xmp_auto_writeback.set(!st.xmp_auto_writeback.get());
+                            let _ = save_ui_state(st);
+                        })),
+                )
+                .child(ui_label(format!("数据库  {}", s.db_path.borrow().display()), 11.0, 400.0, ui_muted()))
+                .child(ui_label(format!("缩略图缓存  {}", match &*s.cache_root { Some(p) => p.display().to_string(), None => "未设置".to_string() }), 11.0, 400.0, ui_muted())),
+        ),
+    };
+    let result = s.dialog_result.borrow().clone();
+    let mut card = col()
+        .key(format!("lap-dialog-{dlg}"))
+        .role("dialog")
+        .w(620.0)
+        .px(22.0)
+        .py(18.0)
+        .gap(12.0)
+        .radius(16.0)
+        .fill(ui_side())
+        .border(1.0, ui_accent())
+        .shadow(14.0, 36.0, rune::oklch(0.02, 0.0, 0.0))
+        .child(
+            row().w_full().center_y()
+                .child(ui_label(title, 15.0, 700.0, ui_text()))
+                .child(rune::el().grow(1.0))
+                .child(
+                    rune::el().key("dialog-title-close").role("button").size(24.0, 24.0).center()
+                        .on_press(|st: &mut AppState, _tx: &mut Tx| { st.dialog.set(0); st.dialog_permanent_armed.set(false); })
+                        .child(ui_label("×", 14.0, 500.0, ui_muted())),
+                ),
+        )
+        .child(body);
+    if !result.is_empty() {
+        card = card.child(ui_label(result, 10.5, 400.0, ui_muted()));
+    }
+    card = card.child(
+        row().w_full().justify_end().gap(8.0)
+            .child(lap_dialog_button("dialog-cancel", "取消", false, |st: &mut AppState, _| {
+                st.dialog.set(0);
+                st.dialog_permanent_armed.set(false);
+            }))
+            .child(match dlg {
+                1 => lap_dialog_button("dialog-confirm", "导入", true, |st: &mut AppState, _| run_import_dialog(st)),
+                2 => lap_dialog_button("dialog-confirm", "保存", true, |st: &mut AppState, _| run_metadata_dialog(st)),
+                3 => lap_dialog_button("dialog-confirm", "移到回收站", true, |st: &mut AppState, _| run_delete_dialog(st, false)),
+                _ => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| st.dialog.set(0)),
+            }),
+    );
+    card
+}
+
 fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let selected_nav = s.selected_nav.get();
     let visible_count = s.records.borrow().len();
@@ -2782,27 +2920,58 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         }
     }
     let fq = s.folder_search_edit.text.trim().to_lowercase();
-    for frow in s.folder_rows.iter() {
+    let mut hide_below: Option<usize> = None;
+    for (idx, frow) in s.folder_rows.iter().enumerate() {
         if !fq.is_empty() && !frow.name.to_lowercase().contains(&fq) {
             continue;
         }
-        let glyph = if frow.depth == 0 { "⌄  ▱" } else { "▱" };
+        if fq.is_empty()
+            && let Some(d) = hide_below
+        {
+            if frow.depth > d {
+                continue;
+            }
+            hide_below = None;
+        }
+        let fid = frow.id;
+        let has_child = s.folder_rows.get(idx + 1).is_some_and(|n| n.depth > frow.depth);
+        let collapsed = fq.is_empty() && s.folder_collapsed.borrow().contains(&fid);
+        if collapsed {
+            hide_below = Some(frow.depth);
+        }
+        let glyph = if has_child { if collapsed { "›" } else { "⌄" } } else { " " };
+        let selected = s.folder_selected.get() == Some(fid);
         tree = tree.child(
             row()
-                .key(format!("folder-{}", frow.id))
+                .key(format!("folder-{}", fid))
                 .role("folder-row")
                 .h(25.0)
-                .pl(6.0 + frow.depth as f32 * 14.0)
+                .pl(4.0 + frow.depth as f32 * 14.0)
                 .pr(6.0)
-                .gap(5.0)
+                .gap(4.0)
                 .center_y()
                 .radius(6.0)
+                .fill(if selected { ui_control() } else { rune::Color::TRANSPARENT })
                 .hover(ui_control())
-                .child(ui_label(glyph, 10.0, 400.0, ui_muted()))
+                .on_press(move |state: &mut AppState, _tx: &mut Tx| state.folder_selected.set(Some(fid)))
+                .child(
+                    rune::el()
+                        .key(format!("folder-toggle-{fid}"))
+                        .role("folder-toggle")
+                        .size(15.0, 21.0)
+                        .center()
+                        .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+                            let mut c = state.folder_collapsed.borrow_mut();
+                            if !c.remove(&fid) {
+                                c.insert(fid);
+                            }
+                        })
+                        .child(ui_label(glyph, 11.0, 500.0, ui_muted())),
+                )
+                .child(ui_label("▱", 10.0, 400.0, ui_muted()))
                 .child(ui_label(frow.name.clone(), 11.5, 400.0, ui_text()))
                 .child(rune::el().grow(1.0))
-                .child(ui_label(if frow.count > 0 { frow.count.to_string() } else { String::new() }, 10.0, 400.0, ui_muted()))
-                .on_press(|_state: &mut AppState, _tx: &mut Tx| {}),
+                .child(ui_label(if frow.count > 0 { frow.count.to_string() } else { String::new() }, 10.0, 400.0, ui_muted())),
         );
     }
     sidebar = sidebar.child(
@@ -2999,6 +3168,10 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(lap_icon_btn("toggle-info", "ⓘ", s.info_open.get(), |state: &mut AppState, _tx| {
             state.info_open.set(!state.info_open.get());
         }))
+        .child(lap_icon_btn("open-import", "⤓", s.dialog.get() == 1, |state: &mut AppState, _tx| state.dialog.set(1)))
+        .child(lap_icon_btn("open-metadata", "✎", s.dialog.get() == 2, |state: &mut AppState, _tx| state.dialog.set(2)))
+        .child(lap_icon_btn("open-delete", "⌦", s.dialog.get() == 3, |state: &mut AppState, _tx| state.dialog.set(3)))
+        .child(lap_icon_btn("open-settings", "⚙", s.dialog.get() == 4, |state: &mut AppState, _tx| state.dialog.set(4)))
     };
 
     // Thumbnail grid with real cached images.
@@ -3068,6 +3241,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .grow(1.0)
             .min_h(0.0)
             .fill(rune::oklch(0.095, 0.003, 270.0))
+            .clip_rounded(0.0)
             .center()
             .gap(10.0);
         if let Some(record) = &selected_record {
@@ -3107,20 +3281,29 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 stage = stage.child(img);
                 source_label = s.viewer_source.borrow().clone();
             }
-            stage = stage.child(ui_label(
-                format!(
-                    "{}  ·  {} × {}  ·  {}%  ·  {}°  ·  {}",
-                    record.name,
-                    record.width.unwrap_or(0),
-                    record.height.unwrap_or(0),
-                    (s.viewer_zoom.get() * 100.0).round() as i32,
-                    s.viewer_rotate.get(),
-                    source_label
-                ),
-                11.0,
-                400.0,
-                ui_muted(),
-            ));
+            stage = stage.child(
+                row()
+                    .key("viewer-caption")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(ui_side())
+                    .border(1.0, ui_border())
+                    .child(ui_label(
+                        format!(
+                            "{}  ·  {} × {}  ·  {}%  ·  {}°  ·  {}",
+                            record.name,
+                            record.width.unwrap_or(0),
+                            record.height.unwrap_or(0),
+                            (s.viewer_zoom.get() * 100.0).round() as i32,
+                            s.viewer_rotate.get(),
+                            source_label
+                        ),
+                        11.0,
+                        400.0,
+                        ui_muted(),
+                    )),
+            );
         } else {
             stage = stage.child(ui_label("未选择文件", 14.0, 500.0, ui_muted()));
         }
@@ -3289,7 +3472,18 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     if !fullscreen && s.info_open.get() {
         shell = shell.child(info);
     }
-    shell
+    let dlg = s.dialog.get();
+    if (1..=4).contains(&dlg) {
+        col()
+            .key("lap-root")
+            .w_full()
+            .h_full()
+            .fill(ui_bg())
+            .child(shell)
+            .child(lap_dialog(s).absolute(430.0, 130.0))
+    } else {
+        shell
+    }
 }
 
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -7487,6 +7681,8 @@ fn main() {
             viewer_source: RefCell::new(String::new()),
             original_cache: Rc::new(RefCell::new(std::collections::HashMap::new())),
             folder_rows: Rc::new(lap_core::sidebar_folder_rows(&cli.db_path, 1, 2, 36).unwrap_or_default()),
+            folder_collapsed: Rc::new(RefCell::new(std::collections::HashSet::new())),
+            folder_selected: Cell::new(None),
             folder_search_edit: TextEdit::new(String::new()),
             grid_size: Cell::new(210.0),
             view_mode: Cell::new(0),
