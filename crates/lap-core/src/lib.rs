@@ -2172,8 +2172,7 @@ pub fn apply_batch_rename(
         }
         std::fs::rename(&from, &target)
             .map_err(|e| format!("rename {} -> {}: {}", from.display(), target.display(), e))?;
-        let from_sidecar = XmpSidecar::path_for(&from);
-        if from_sidecar.exists() {
+        if let Some(from_sidecar) = XmpSidecar::read_path(&from) {
             let to_sidecar = XmpSidecar::path_for(&target);
             std::fs::rename(&from_sidecar, &to_sidecar).map_err(|e| {
                 let _ = std::fs::rename(&target, &from);
@@ -4281,14 +4280,54 @@ pub struct XmpSidecar;
 
 impl XmpSidecar {
     pub fn path_for(image: &std::path::Path) -> PathBuf {
-        image.with_extension("xmp")
+        let parent = image.parent().unwrap_or_else(|| std::path::Path::new(""));
+        let file = image.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        parent.join(format!("{file}.xmp"))
+    }
+
+    pub fn read_path(image: &std::path::Path) -> Option<PathBuf> {
+        let canonical = Self::path_for(image);
+        if canonical.is_file() {
+            return Some(canonical);
+        }
+        let stem = image.with_extension("xmp");
+        if stem.is_file() { Some(stem) } else { None }
+    }
+
+    fn shared_stem_media(image: &std::path::Path) -> bool {
+        let Some(parent) = image.parent() else { return false; };
+        let Some(stem) = image.file_stem() else { return false; };
+        let count = std::fs::read_dir(parent).ok().map(|dir| {
+            dir.flatten().filter(|entry| {
+                let path = entry.path();
+                path.is_file()
+                    && path.extension().is_some()
+                    && !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
+                    && path.file_stem() == Some(stem)
+            }).count()
+        }).unwrap_or(0);
+        count > 1
+    }
+
+    pub fn write_path(image: &std::path::Path) -> Result<PathBuf, String> {
+        let canonical = Self::path_for(image);
+        if canonical.is_file() {
+            return Ok(canonical);
+        }
+        let stem = image.with_extension("xmp");
+        if stem.is_file() {
+            if Self::shared_stem_media(image) {
+                return Err("The stem-only XMP is shared by multiple files; use a file-specific sidecar before saving".to_string());
+            }
+            return Ok(stem);
+        }
+        Ok(canonical)
     }
 
     pub fn read(image: &std::path::Path) -> Result<Option<String>, String> {
-        let path = Self::path_for(image);
+        let Some(path) = Self::read_path(image) else { return Ok(None); };
         match std::fs::read_to_string(&path) {
             Ok(text) => Ok(Some(text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!("read {}: {}", path.display(), error)),
         }
     }
@@ -4401,7 +4440,7 @@ impl XmpSidecar {
 </x:xmpmeta>\n\
 <?xpacket end=\"w\"?>"
         );
-        let path = Self::path_for(image);
+        let path = Self::write_path(image)?;
         fs_mutation_guard(&path)?;
         let tmp = path.with_file_name(format!(
             ".{}.tmp-{}",

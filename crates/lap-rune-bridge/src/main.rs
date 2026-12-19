@@ -1339,6 +1339,16 @@ fn persist_setting_key(state: &AppState, key: &str, value: Option<&str>) -> bool
     std::fs::write(path.as_ref(), next).is_ok()
 }
 #[derive(Debug, Clone, Default)]
+struct SemanticSearchJob {
+    running: bool,
+    cancelled: bool,
+    query: String,
+    results: Vec<(i64, f32)>,
+    message: String,
+    version: u64,
+}
+
+#[derive(Debug, Clone, Default)]
 struct AiDownloadProgress {
     running: bool,
     finished: bool,
@@ -1993,8 +2003,8 @@ struct AppState {
     last_clicked: Cell<Option<usize>>,
     context_file: Cell<Option<i64>>,
     search_status: RefCell<String>,
-    semantic_query: RefCell<String>,
-    semantic_results: RefCell<Vec<(i64, f32)>>,
+    semantic_job: RefCell<Option<std::sync::Arc<std::sync::Mutex<SemanticSearchJob>>>>,
+    semantic_seen_version: Cell<u64>,
     pending_import: RefCell<Vec<PathBuf>>,
     light_theme: Cell<bool>,
     viewer_original_preview: Cell<bool>,
@@ -2435,9 +2445,8 @@ fn run_delete_dialog(state: &mut AppState, permanent: bool) {
             }
             std::fs::rename(src, &dest)
                 .map_err(|e| format!("trash {} -> {}: {e}", src.display(), dest.display()))?;
-            let sidecar = src.with_extension("xmp");
-            if sidecar.is_file() {
-                let _ = std::fs::rename(&sidecar, dest.with_extension("xmp"));
+            if let Some(sidecar) = lap_core::XmpSidecar::read_path(src) {
+                let _ = std::fs::rename(&sidecar, lap_core::XmpSidecar::path_for(&dest));
             }
             Ok(())
         },
@@ -3072,6 +3081,7 @@ fn ui_map_bg() -> rune::Color { if ui_light() { rune::oklch(0.89, 0.006, 250.0) 
 fn ui_map_view_bg() -> rune::Color { if ui_light() { rune::oklch(0.91, 0.004, 270.0) } else { rune::oklch(0.10, 0.003, 270.0) } }
 fn ui_overlay() -> rune::Color { if ui_light() { rune::oklch(0.20, 0.004, 270.0) } else { rune::oklch(0.02, 0.0, 0.0) } }
 fn ui_shadow() -> rune::Color { if ui_light() { rune::oklch(0.55, 0.006, 270.0) } else { rune::oklch(0.02, 0.0, 0.0) } }
+fn ui_on_accent() -> rune::Color { rune::oklch(0.985, 0.002, 270.0) }
 fn ui_map_tile(shade: f32) -> rune::Color {
     if ui_light() { rune::oklch(0.86 + (shade - 0.11).clamp(0.0, 0.2) * 0.2, 0.004, 240.0) } else { rune::oklch(shade, 0.01, 230.0) }
 }
@@ -3276,6 +3286,22 @@ fn lap_icon_rail(s: &AppState) -> El {
                 .child(ui_label(*glyph, 16.0, 400.0, if active { ui_text() } else { ui_muted() })),
         );
     }
+    rail = rail.child(rune::el().grow(1.0));
+    let settings_active = s.dialog.get() == 4;
+    rail = rail.child(
+        rune::el()
+            .key("rail-8")
+            .role("button")
+            .label("设置")
+            .description_static("设置")
+            .size(34.0, 34.0)
+            .center()
+            .radius(8.0)
+            .fill(if settings_active { ui_control() } else { rune::Color::TRANSPARENT })
+            .border(if settings_active { 1.0 } else { 0.0 }, if settings_active { ui_accent() } else { rune::Color::TRANSPARENT })
+            .on_press(|state: &mut AppState, _tx: &mut Tx| state.dialog.set(4))
+            .child(ui_label("⚙", 16.0, 400.0, if settings_active { ui_text() } else { ui_muted() })),
+    );
     rail
 }
 
@@ -3423,12 +3449,23 @@ fn lap_dialog(s: &AppState) -> El {
             }
             if let Some(progress) = s.ai_progress.borrow().clone() {
                 let p = progress.lock().unwrap().clone();
+                let known = p.total.unwrap_or(0) > 0;
                 let total = p.total.unwrap_or(0).max(1);
-                let pct = (p.written as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
+                let pct = if known { (p.written as f64 / total as f64 * 100.0).clamp(0.0, 100.0) } else { 0.0 };
                 let mut bar = row().key("settings-ai-progress-bar").role("progressbar").w_full().h(10.0).radius(5.0).fill(ui_control());
-                bar = bar.child(rune::el().h(10.0).w((640.0 * pct as f32 / 100.0).max(2.0)).radius(5.0).fill(ui_accent()));
+                let bar_width = if known {
+                    (640.0 * pct as f32 / 100.0).max(2.0)
+                } else if p.running {
+                    let phase = ((p.version % 24) as f32 / 24.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                    160.0 + phase * 320.0
+                } else { 2.0 };
+                bar = bar.child(rune::el().h(10.0).w(bar_width).radius(5.0).fill(ui_accent()));
                 let label = if p.running {
-                    format!("{} ({}/{})  {:.1}/{:.1} MB  {:.0}%", p.current, p.done_models + 1, p.total_models.max(1), p.written as f64 / 1_048_576.0, p.total.unwrap_or(0) as f64 / 1_048_576.0, pct)
+                    if known {
+                        format!("{} ({}/{})  {:.1}/{:.1} MB  {:.0}%", p.current, p.done_models + 1, p.total_models.max(1), p.written as f64 / 1_048_576.0, p.total.unwrap_or(0) as f64 / 1_048_576.0, pct)
+                    } else {
+                        format!("{} ({}/{})  {:.1} MB  总大小未知", p.current, p.done_models + 1, p.total_models.max(1), p.written as f64 / 1_048_576.0)
+                    }
                 } else {
                     p.message.clone()
                 };
@@ -3618,30 +3655,78 @@ fn lap_search_view(s: &AppState) -> El {
             row().w(430.0).h(36.0).px(12.0).center_y().radius(10.0).fill(ui_control()).border(1.0, ui_border())
                 .child(text_input(&s.search_edit, TextStyle::new(13.0, 400.0)).w_full().label("搜索文件名、标题、描述或标签").color(ui_text()).on_edit(|st: &mut AppState| &mut st.search_edit)),
         )
-        .child(rune::el().key("search-semantic").role("button").h(28.0).px(10.0).center_y().radius(14.0).fill(ui_side()).border(1.0, ui_border()).on_press(|st: &mut AppState, _tx: &mut Tx| {
-            let db = st.db_path.borrow().clone();
-            let text = st.search_edit.text.trim().to_string();
-            if text.is_empty() {
-                *st.search_status.borrow_mut() = "请输入关键词".to_string();
-                return;
-            }
-            *st.search_status.borrow_mut() = "语义搜索编码中…".to_string();
-            let model = resource_models_dir().join("text_model.onnx");
-            let tokenizer = resource_models_dir().join("tokenizer.json");
-            match ai::embed_text_clip(&model, &tokenizer, &text)
-                .and_then(|embed| lap_core::nearest_embeddings(&db, &embed, 200).map_err(|e| e.to_string()))
-            {
-                Ok(scored) => {
-                    *st.search_status.borrow_mut() = format!("语义搜索: {} 个结果", scored.len());
-                    *st.semantic_query.borrow_mut() = text;
-                    *st.semantic_results.borrow_mut() = scored;
+        .child({
+            let running = s.semantic_job.borrow().as_ref().is_some_and(|j| j.lock().unwrap().running);
+            rune::el().key("search-semantic").role("button").h(28.0).px(10.0).center_y().radius(14.0).fill(ui_side()).border(1.0, ui_border()).on_press(|st: &mut AppState, tx: &mut Tx| {
+                if st.semantic_job.borrow().as_ref().is_some_and(|j| j.lock().unwrap().running) {
+                    return;
                 }
-                Err(error) => *st.search_status.borrow_mut() = format!("语义搜索错误: {error}"),
-            }
-        }).child(ui_label("语义搜索", 11.5, 500.0, ui_text())));
-    let status = s.search_status.borrow().clone();
-    let semantic_active = !q.is_empty() && *s.semantic_query.borrow() == q && !s.semantic_results.borrow().is_empty();
-    let sem = s.semantic_results.borrow().clone();
+                let db = st.db_path.borrow().clone();
+                let text = st.search_edit.text.trim().to_string();
+                if text.is_empty() {
+                    *st.search_status.borrow_mut() = "请输入关键词".to_string();
+                    return;
+                }
+                let model = resource_models_dir().join("text_model.onnx");
+                let tokenizer = resource_models_dir().join("tokenizer.json");
+                let job = std::sync::Arc::new(std::sync::Mutex::new(SemanticSearchJob {
+                    running: true,
+                    query: text.clone(),
+                    results: Vec::new(),
+                    message: "语义搜索编码中…".to_string(),
+                    version: 1,
+                    ..Default::default()
+                }));
+                *st.semantic_job.borrow_mut() = Some(job.clone());
+                std::thread::spawn(move || {
+                    let result = ai::embed_text_clip(&model, &tokenizer, &text)
+                        .and_then(|embed| lap_core::nearest_embeddings(&db, &embed, 200).map_err(|e| e.to_string()));
+                    let mut g = job.lock().unwrap();
+                    if g.cancelled {
+                        g.message = "语义搜索已取消".to_string();
+                        g.results.clear();
+                    } else {
+                        match result {
+                            Ok(scored) => {
+                                g.message = format!("语义搜索: {} 个结果", scored.len());
+                                g.results = scored;
+                            }
+                            Err(error) => g.message = format!("语义搜索错误: {error}"),
+                        }
+                    }
+                    g.running = false;
+                    g.version += 1;
+                });
+                tx.wake_after(Duration::from_millis(100));
+            }).child(ui_label(if running { "搜索中…" } else { "语义搜索" }, 11.5, 500.0, ui_text()))
+        })
+        .child({
+            let running_job = s.semantic_job.borrow().clone().filter(|j| j.lock().unwrap().running);
+            if running_job.is_some() {
+                rune::el().key("search-semantic-cancel").role("button").h(28.0).px(10.0).center_y().radius(14.0).fill(ui_side()).border(1.0, ui_border()).on_press(move |st: &mut AppState, _tx: &mut Tx| {
+                    if let Some(active) = st.semantic_job.borrow().clone() {
+                        let mut g = active.lock().unwrap();
+                        if g.running {
+                            g.cancelled = true;
+                            g.message = "取消中…".to_string();
+                            g.version += 1;
+                        }
+                    }
+                }).child(ui_label("取消", 11.5, 500.0, ui_text()))
+            } else { rune::el() }
+        });
+    let job_state = s.semantic_job.borrow().clone().map(|j| {
+        let g = j.lock().unwrap();
+        (g.query.clone(), g.results.clone(), g.running, g.message.clone())
+    });
+    let semantic_running = job_state.as_ref().is_some_and(|x| x.2);
+    let semantic_active = !semantic_running && !q.is_empty() && job_state.as_ref().is_some_and(|x| x.0 == q && !x.1.is_empty());
+    let sem = if semantic_active { job_state.as_ref().map(|x| x.1.clone()).unwrap_or_default() } else { Vec::new() };
+    let status = if let Some(job) = &job_state {
+        job.3.clone()
+    } else {
+        s.search_status.borrow().clone()
+    };
     let result_count = if semantic_active { sem.len() } else { ids.len() };
     if !q.is_empty() {
         bar = bar.child(ui_label(format!("{result_count} 个结果"), 12.0, 600.0, ui_text()));
@@ -3914,7 +3999,10 @@ fn lap_screen_view(s: &AppState) -> El {
             let (zoom, (px, py)) = (s.map_zoom_ui.get(), s.map_pan_ui.get());
             let mut stage = col().key("map-stage").w_full().grow(1.0).min_h(0.0).clip_rounded(0.0).fill(ui_map_bg());
             if let Some(image) = s.map_images.first() {
-                let image_el = rune::el().key("map-image").role("img").w(900.0).h(650.0).pixels_fit(image.pixels(), SurfaceFit::Fit).scale(zoom);
+                let mut image_el = rune::el().key("map-image").role("img").w(900.0).h(650.0).pixels_fit(image.pixels(), SurfaceFit::Fit).scale(zoom);
+                if ui_light() {
+                    image_el = image_el.opacity(0.82);
+                }
                 stage = stage.child(rune::el().absolute(px, py).child(image_el));
             } else {
                 for row_i in 0..3 {
@@ -3944,7 +4032,7 @@ fn lap_screen_view(s: &AppState) -> El {
                     let label = file_id.map(|id| format!("◉ {id}")).unwrap_or_else(|| format!("◉ {lat:.2},{lng:.2}"));
                     stage = stage.child(
                         row().key(format!("map-pin-{idx}")).role("map-pin").absolute(mx, my).h(24.0).px(8.0).gap(4.0).center_y().radius(12.0).fill(ui_accent()).border(1.0, ui_side())
-                            .child(ui_label(label, 10.5, 600.0, ui_text())),
+                            .child(ui_label(label, 10.5, 600.0, ui_on_accent())),
                     );
                 }
             }
@@ -4143,9 +4231,8 @@ fn lap_bulk_run(s: &mut AppState, action: u8) {
                 let mut suffix = 1u32;
                 while dest.exists() { dest = trash_dir.join(format!("{suffix}-{base}")); suffix += 1; }
                 std::fs::rename(src, &dest).map_err(|e| format!("trash: {e}"))?;
-                let sidecar = src.with_extension("xmp");
-                if sidecar.is_file() {
-                    let _ = std::fs::rename(&sidecar, dest.with_extension("xmp"));
+                if let Some(sidecar) = lap_core::XmpSidecar::read_path(src) {
+                    let _ = std::fs::rename(&sidecar, lap_core::XmpSidecar::path_for(&dest));
                 }
                 Ok(())
             }) {
@@ -6360,6 +6447,19 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
     }
     poll_slideshow(s, clock, tx);
     if s.window_mode {
+        if let Some(job) = s.semantic_job.borrow().clone() {
+            let (version, running) = {
+                let g = job.lock().unwrap();
+                (g.version, g.running)
+            };
+            if running {
+                tx.wake_after(Duration::from_millis(100));
+            }
+            if version != s.semantic_seen_version.get() {
+                s.semantic_seen_version.set(version);
+                return true;
+            }
+        }
         if let Some(progress) = s.ai_progress.borrow().clone() {
             let (version, running) = {
                 let p = progress.lock().unwrap();
@@ -9337,8 +9437,8 @@ fn main() {
             last_clicked: Cell::new(None),
             context_file: Cell::new(None),
             search_status: RefCell::new(String::new()),
-            semantic_query: RefCell::new(String::new()),
-            semantic_results: RefCell::new(Vec::new()),
+            semantic_job: RefCell::new(None),
+            semantic_seen_version: Cell::new(0),
             pending_import: RefCell::new(Vec::new()),
             light_theme: Cell::new(light_default),
             viewer_original_preview: Cell::new(viewer_original_default),
