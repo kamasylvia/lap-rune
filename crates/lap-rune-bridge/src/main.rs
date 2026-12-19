@@ -3380,14 +3380,32 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
         state.last_clicked.set(Some(i));
         state.context_file.set(Some(rec_id));
     }));
-    let mut meta = row().gap(4.0).center_y().px(2.0);
+    let primary_mode = settings_extra_value(s, "grid_label_primary").parse::<usize>().unwrap_or(1);
+    let secondary_mode = settings_extra_value(s, "grid_label_secondary").parse::<usize>().unwrap_or(2).min(2);
+    let badge_mode = settings_extra_value(s, "thumbnail_badge").parse::<usize>().unwrap_or(0);
+    let ext = record.name.rsplit_once('.').map(|(_, e)| e.to_ascii_uppercase()).unwrap_or_default();
+    let mut meta = row().gap(4.0).center_y().px(2.0).clip_rounded(0.0);
+    if badge_mode == 1 && !ext.is_empty() {
+        meta = meta.child(ui_label(ext.clone(), 9.5, 600.0, ui_muted()));
+    }
     if record.rating.unwrap_or(0) > 0 {
         meta = meta.child(ui_label(format!("★ {}", record.rating.unwrap_or(0)), 10.5, 500.0, ui_accent()));
     }
     if record.is_favorite {
         meta = meta.child(ui_label("♥", 10.5, 400.0, ui_accent()));
     }
-    meta = meta.child(ui_label(record.name.clone(), 11.5, 500.0, ui_text()));
+    let primary_text = if primary_mode == 0 { String::new() } else { record.name.clone() };
+    if !primary_text.is_empty() {
+        meta = meta.child(ui_label(primary_text, 11.5, 500.0, ui_text()));
+    }
+    let secondary_text = match secondary_mode {
+        2 => format!("{}×{}", record.width.unwrap_or(0), record.height.unwrap_or(0)),
+        1 if primary_mode == 0 => record.name.clone(),
+        _ => String::new(),
+    };
+    if !secondary_text.is_empty() {
+        meta = meta.child(ui_label(secondary_text, 10.0, 400.0, ui_muted()));
+    }
     tile = tile.child(meta);
     tile
 }
@@ -4047,7 +4065,15 @@ fn lap_dialog(s: &AppState) -> El {
     footer = footer.child(match dlg {
         1 => lap_dialog_button("dialog-confirm", "导入", true, |st: &mut AppState, _| run_import_dialog(st)),
         2 => lap_dialog_button("dialog-confirm", "保存", true, |st: &mut AppState, _| run_metadata_dialog(st)),
-        3 => lap_dialog_button("dialog-confirm", "移到回收站", true, |st: &mut AppState, _| run_delete_dialog(st, false)),
+        3 => lap_dialog_button(
+            "dialog-confirm",
+            if settings_extra_value(s, "file_delete_behavior").parse::<usize>().unwrap_or(0) == 1 { "永久删除" } else { "移到回收站" },
+            true,
+            |st: &mut AppState, _| {
+                let permanent = settings_extra_value(st, "file_delete_behavior").parse::<usize>().unwrap_or(0) == 1;
+                run_delete_dialog(st, permanent)
+            },
+        ),
         5 => lap_dialog_button("dialog-confirm", "创建合集", true, |st: &mut AppState, _| {
             let name = st.collection_name_edit.text.trim().to_string();
             let db = st.db_path.borrow().clone();
@@ -5574,6 +5600,14 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(top_bar)
         .child(content);
     if s.show_status_bar.get() {
+        let status_detail = settings_extra_value(s, "status_bar_fields").parse::<usize>().unwrap_or(0) == 1;
+        let status_right = sel.as_ref().map(|r| {
+            if status_detail {
+                format!("{}  ★{}  {}×{}", r.name, r.rating.unwrap_or(0), r.width.unwrap_or(0), r.height.unwrap_or(0))
+            } else {
+                r.name.clone()
+            }
+        }).unwrap_or_else(|| "未找到文件".to_string());
         main_col = main_col.child(
             row()
                 .key("lap-status")
@@ -5586,7 +5620,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .border_sides([1.0, 0.0, 0.0, 0.0], ui_border())
                 .child(ui_label(format!("☰  {visible_count} 个文件"), 11.0, 400.0, ui_muted()))
                 .child(rune::el().grow(1.0))
-                .child(ui_label(sel.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| "未找到文件".to_string()), 11.0, 400.0, ui_muted())),
+                .child(ui_label(status_right, 11.0, 400.0, ui_muted())),
         );
     }
 

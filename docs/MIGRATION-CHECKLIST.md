@@ -11,14 +11,14 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 3. 查看器 | 5 | 10 | 0 | 0 |
 | 4. 搜索 | 2 | 2 | 2 | 0 |
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
-| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 13 | 58 | 0 | 0 |
+| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 16 | 55 | 0 | 0 |
 | 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 10 | 6 | 0 |
 | 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 12 | 19 | 7 | 0 |
 | 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 1 | 2 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 4 | 5 | 1 | 0 |
 | 12. 关于 / 更新 / 发布 | 1 | 2 | 1 | 2 |
-| **Total** | **52** | **134** | **24** | **2** |
+| **Total** | **55** | **131** | **24** | **2** |
 
 ## Per-batch gate (mandatory)
 
@@ -120,8 +120,8 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-09 | Font scale (`scale`) | 1 | `font_scale` (Rune) | root font-size scale | DONE: `settings-font-scale` cycles 0.8..1.2, updates `FONT_SCALE_BITS` applied to `ui_label` (observable 1.1×); persisted `font_scale:1.10`, restart label `1.1×`; light screenshot `/tmp/settings-tab-general-light-font.png`. Labels only (text inputs fixed size) noted. |
 | SET-10 | Show tooltips (`showToolTip`) | true | `show_tool_tip` (Rune) | hover tooltip | PARTIAL: toggle persists in settings_extra; hover tooltip layer not implemented. |
 | SET-11 | Display status bar (`showStatusBar`) | true | `show_status_bar` (Rune) | hides/shows status bar | DONE: `settings-status-bar` toggle persists (`show_status_bar:false`), restart hides status line (`START_HAS_STATUS False`); `/tmp/settings-grid-effect.png` no bottom status bar. |
-| SET-12 | Status bar fields (`statusBarFields`) | null | `status_bar_fields` (Rune) | customize fields | PARTIAL: selector stores `默认`; fixed count + name still rendered; no customize dialog. |
-| SET-13 | File delete behavior (`fileDeleteBehavior`) | `trash` | `file_delete_behavior` (Rune) | trash vs permanent | PARTIAL: selector persists 移到回收站/永久删除; delete dialog still offers both buttons (setting not yet defaulting the confirm). |
+| SET-12 | Status bar fields (`statusBarFields`) | null | `status_bar_fields` (Rune) | customize fields | DONE (migrated subset): selector persists 默认/详细; detail mode observed in tree `☰ 10000 个文件 172... ★0 6336×8974` and screenshot `/tmp/settings-behavior-grid.png`; custom field picker dialog still absent. |
+| SET-13 | File delete behavior (`fileDeleteBehavior`) | `trash` | `file_delete_behavior` (Rune) | trash vs permanent | PARTIAL: selector persists 移到回收站/永久删除; dialog-confirm label+decision now follows setting (code, unobserved dialog screenshot); persistent-delete still requires explicit confirmation flow polish. |
 | SET-14 | `debugMode` | false | `debug_mode` (Rune) | debug diagnostics | PARTIAL: toggle persists; diagnostics UI not wired (CLI `--diagnostics`). |
 | SET-15 | Folder sort (`folderSort`) | 0 name asc | `folder_sort` (Rune) | folder tree order | PARTIAL: selector persists 4 modes; folder tree order still fixed. |
 | SET-16 | Calendar sort (`calendarSort`) | 0 taken asc | `calendar_sort` (Rune) | calendar grouping sort | PARTIAL: selector persists 6 modes; calendar grouping order not applied yet. |
@@ -145,8 +145,8 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-34 | Thumbnail corners (`grid.thumbnailCorners`) | 0 follow theme | `grid_square_corners` (Rune) | square vs rounded corners | DONE: `settings-grid-corners` wired + persists (`grid_square_corners:true`), restart label `直角`; `/tmp/settings-grid-effect.png` shows square tile corners. |
 | SET-35 | Grid spacing (`grid.spacing`) | 1 Comfortable | `grid_spacing` (Rune) | 6/10/14 gap + stride | DONE: `settings-grid-spacing` wired + persists (`grid_spacing:2`), restart label `宽松`; `/tmp/settings-grid-effect.png` shows wide 14px gaps/stride. |
 | SET-36 | Primary grid label (`grid.labelPrimary`) | 1 Name | `grid_label_primary` (Rune) | card label | PARTIAL: selector persists 无/文件名; tile still always shows name. |
-| SET-37 | Secondary grid label (`grid.labelSecondary`) | 3 Dimension | `grid_label_secondary` (Rune) | secondary label | PARTIAL: selector persists 无/名称/尺寸; tile secondary label rendering not wired yet. |
-| SET-38 | Thumbnail badge (`grid.thumbnailBadge`) | 0 empty | `thumbnail_badge` (Rune) | format/ISO/shutter/etc badge | PARTIAL: selector persists 7 choices + explanatory label; tile still shows star/favorite badges only. |
+| SET-37 | Secondary grid label (`grid.labelSecondary`) | 3 Dimension | `grid_label_secondary` (Rune) | secondary label | DONE (migrated subset): selector persists 无/名称/尺寸; dimension mode observed in tile tree `JPG 172...jpg 6336×8974` + screenshot `/tmp/settings-behavior-grid.png`. |
+| SET-38 | Thumbnail badge (`grid.thumbnailBadge`) | 0 empty | `thumbnail_badge` (Rune) | format/ISO/shutter/etc badge | PARTIAL: selector persists 7 choices; file-format mode observed (`JPG` badge in tile tree + `/tmp/settings-behavior-grid.png`); ISO/shutter/aperture/focal/exposure badge data not wired yet. |
 | SET-39 | Hover info tooltip (`grid.hoverInfoTooltip`) | false | `hover_info_tooltip` (Rune) | tooltip on grid hover | PARTIAL: toggle persists; hover tooltip layer not wired. |
 | SET-40 | Filmstrip preview position (`grid.previewPosition`) | 1 bottom | `preview_position` (Rune) | viewer preview placement | PARTIAL: selector persists 顶部/底部/左侧/右侧; preview stays bottom. |
 | SET-41 | Viewer fit mode (`imageFitMode`) | `fit` | `image_fit_mode` (Rune) | fit/shrink | PARTIAL: selector persists 适应/仅缩小; viewer still uses fixed SurfaceFit::Fit. |
@@ -301,7 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
-- `SET-*` — 2026-12-20 tabs batch: real 9 Lap tabs + persisted controls for all SET rows (remaining effect gaps explicitly PARTIAL; settings MISSING count 0, parity still not claimed because 58 rows PARTIAL). Screenshots `/tmp/settings-tab-0-general.png` .. `/tmp/settings-tab-8-about.png`, `/tmp/settings-tab-general-light-font.png`, `/tmp/settings-tab-advanced-token.png`; persistence `/tmp/settings-tabs.json`.
+- `SET-*` — tabs batch + behavior pass: real 9 Lap tabs + persisted controls for all SET rows; grid primary/secondary label + file-format badge + detailed status bar now render real tile/status text (`/tmp/settings-behavior-grid.png`, fixture `/tmp/beh.json`); counts 55 DONE / 131 PARTIAL / 24 MISSING / 2 DROP, settings 16/55/0/0. Screenshots `/tmp/settings-tab-0-general.png` .. `/tmp/settings-tab-8-about.png`, `/tmp/settings-tab-general-light-font.png`, `/tmp/settings-tab-advanced-token.png`, `/tmp/settings-behavior-grid.png`; persistence `/tmp/settings-tabs.json`.
 
 ## Verification evidence index
 
