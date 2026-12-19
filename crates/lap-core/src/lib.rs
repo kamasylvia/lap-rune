@@ -355,6 +355,12 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
 /// explicitly with `LAP_RUNE_ALLOW_LIVE_FS=1`. Every path is canonicalized
 /// through its longest existing ancestor and must lie inside the root.
 static FS_MUTATION_DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LIVE_FS_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Interactive desktop windows opt in once at startup; sandbox env still wins.
+pub fn set_live_fs_allowed(allowed: bool) {
+    LIVE_FS_ALLOWED.store(allowed, std::sync::atomic::Ordering::SeqCst);
+}
 
 pub fn fs_mutation_denied() -> bool {
     FS_MUTATION_DENIED.load(std::sync::atomic::Ordering::SeqCst)
@@ -368,7 +374,9 @@ pub fn fs_mutation_guard(path: &std::path::Path) -> Result<(), String> {
     let root = if let Some(root) = std::env::var_os("LAP_RUNE_FS_SANDBOX_ROOT") {
         let root = PathBuf::from(root);
         std::fs::canonicalize(&root).map_err(|e| format!("FS sandbox root {} invalid: {e}", root.display()))?
-    } else if std::env::var("LAP_RUNE_ALLOW_LIVE_FS").ok().as_deref() == Some("1") {
+    } else if LIVE_FS_ALLOWED.load(std::sync::atomic::Ordering::SeqCst)
+        || std::env::var("LAP_RUNE_ALLOW_LIVE_FS").ok().as_deref() == Some("1")
+    {
         return Ok(());
     } else {
         return deny("FS mutation refused: set LAP_RUNE_FS_SANDBOX_ROOT to a temp root (headless/tests) or LAP_RUNE_ALLOW_LIVE_FS=1 (desktop app)".to_string());
@@ -2825,6 +2833,24 @@ pub fn album_cover(db_path: &std::path::Path, album_id: i64) -> Result<Option<i6
     let conn = read_only_conn(db_path)?;
     conn.query_row("SELECT cover_file_id FROM albums WHERE id=?1", [album_id], |r| r.get(0))
         .map_err(|e| format!("album cover {album_id}: {e}"))
+}
+
+pub fn first_viewable_file_path(db_path: &std::path::Path) -> Result<Option<std::path::PathBuf>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT f.path, a.name FROM afiles a JOIN afolders f ON f.id = a.folder_id \
+         WHERE lower(a.name) LIKE '%.jpg' OR lower(a.name) LIKE '%.jpeg' OR lower(a.name) LIKE '%.png' \
+            OR lower(a.name) LIKE '%.webp' OR lower(a.name) LIKE '%.tif' OR lower(a.name) LIKE '%.tiff' \
+         ORDER BY a.id LIMIT 20",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (dir, name) = row.map_err(|e| e.to_string())?;
+        let path = std::path::Path::new(&dir).join(name);
+        if path.is_file() { return Ok(Some(path)); }
+    }
+    Ok(None)
 }
 
 pub fn folder_path(db_path: &std::path::Path, folder_id: i64) -> Result<String, String> {

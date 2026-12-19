@@ -24,6 +24,19 @@ Lap is a free, open-source, local-first photo manager for macOS, Windows, and Li
 > Lap’s only official website is currently [julyx10.github.io/lap](https://julyx10.github.io/lap/).
 > `lapphotos.com` is not an official website, has no affiliation with the Lap project, and is neither authorized nor endorsed by the project.
 
+## Lap Rune — local macOS app install and first-run checklist
+
+Lap Rune is the isolated fork (`com.kamasylvia.lap-rune`), built locally from this repo. It does not share settings/cache with official Lap.
+
+1. Build/copy: `scripts/rune_bundle_app.sh /Users/kamasylvia/.cache/lap-rune-target/release/lap-rune-bridge /tmp/lap-rune-manual 0.5.0-r0`, then copy `/tmp/lap-rune-manual/Lap Rune.app` to `/Applications/Lap Rune.app` (owner/M4). Launch from Finder or `open "/Applications/Lap Rune.app"` with no args.
+2. First launch defaults: DB resolves from `--db` (if given) -> saved `library_path` in Lap Rune settings (`~/Library/Application Support/com.kamasylvia.lap-rune/settings.json`) -> Library file entry -> official Lap `app-config.json` (`~/Library/Application Support/com.julyx10.lap/app-config.json`, active `current_library_id` under `db_storage_dir` or `libraries/`). On this machine that is `/Volumes/UNITEK/app-data/lap/default.db`; cache defaults to official `thumbnail_cache_dir` if present. No hardcoded user path fallback; if none exists, app prints a readable error and exits.
+3. macOS may show a one-time privacy prompt for Lap Rune to access files on the removable volume holding `/Volumes/UNITEK`; click **Allow** (or add Lap Rune in System Settings -> Privacy & Security -> Files and Folders / Full Disk Access). Until then the process waits at file open with no window. This is macOS TCC, not an app crash.
+4. Resources resolve automatically in the installed bundle (`Lap Rune.app/Contents/Resources/{ffmpeg,models}`), then repo `src-tauri/resources` when run from the repo; `LAP_RUNE_RESOURCES_DIR` overrides. FFmpeg/ffprobe/model files are not required in cwd.
+5. Settings live at `~/Library/Application Support/com.kamasylvia.lap-rune/settings.json` (created on first save; override with `LAP_RUNE_SETTINGS_FILE`). No repo or official Lap files are written.
+6. Windowed app (`open`/`--window`) allows normal file operations with the fs guard; headless/scripted invocations remain mutation-blocked unless `LAP_RUNE_FS_SANDBOX_ROOT` or `LAP_RUNE_ALLOW_LIVE_FS=1` is set.
+7. Owner checklist: open app from /Applications -> window appears, real library grid loads (`Results: 10000` visible subset of 15,678), `AI models` dialog shows `present=5 missing=0`, `Metadata…` opens title panel without error, video poster/Video surface ready if a clip fixture is present; close with Cmd+Q. Do not click destructive buttons during the read-only pass.
+8. Known caveats: selected-file RAW rendering in the 2D viewer is unwired (RAW rows show in grid); real drag/drop and NSOpenPanel are unwired; real Pinyin IME composition is untested; full arbitrary SmartQueryParams rule DSL and dedup/similar per-group keep UI remain open.
+
 ## Download Lap
 
 Please download Lap directly from [GitHub Releases](https://github.com/julyx10/lap/releases) whenever possible, rather than from third-party websites.

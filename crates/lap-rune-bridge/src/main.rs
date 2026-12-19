@@ -180,6 +180,114 @@ struct Cli {
     passthrough: Vec<String>,
 }
 
+fn resource_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("LAP_RUNE_RESOURCES_DIR") {
+        let p = PathBuf::from(dir);
+        if p.join("ffmpeg").is_dir() || p.join("models").is_dir() { return p; }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(contents) = exe.parent().and_then(|p| p.parent())
+    {
+        let bundle_resources = contents.join("Resources");
+        if bundle_resources.join("ffmpeg").is_dir() || bundle_resources.join("models").is_dir() {
+            return bundle_resources;
+        }
+    }
+    PathBuf::from("src-tauri/resources")
+}
+
+fn resource_path(rel: &str) -> PathBuf {
+    resource_root().join(rel)
+}
+
+fn resource_models_dir() -> PathBuf {
+    resource_path("models")
+}
+
+fn resource_ffmpeg(probe: bool) -> PathBuf {
+    let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
+    let name = if probe { "ffprobe" } else { "ffmpeg" };
+    resource_path(&format!("ffmpeg/{name}-{arch}-apple-darwin"))
+}
+
+fn app_support_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    home.join("Library/Application Support/com.kamasylvia.lap-rune")
+}
+
+fn resolve_settings_path() -> PathBuf {
+    std::env::var_os("LAP_RUNE_SETTINGS_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_support_dir().join("settings.json"))
+}
+
+fn json_string_field(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = body.find(&needle)? + needle.len();
+    let rest = body[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    if !rest.starts_with('"') { return None; }
+    let mut out = String::new();
+    let mut chars = rest[1..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                other => out.push(other),
+            },
+            '"' => return Some(out),
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn official_lap_config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    Some(home.join("Library/Application Support/com.julyx10.lap/app-config.json"))
+}
+
+fn official_lap_defaults() -> Option<(PathBuf, Option<PathBuf>)> {
+    let cfg_path = official_lap_config_path()?;
+    let body = std::fs::read_to_string(&cfg_path).ok()?;
+    let current = json_string_field(&body, "current_library_id").unwrap_or_else(|| "default".to_string());
+    let base = json_string_field(&body, "db_storage_dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cfg_path.parent().unwrap_or(Path::new(".")).join("libraries"));
+    let db = base.join(format!("{current}.db"));
+    if !db.is_file() { return None; }
+    let thumb_cache = json_string_field(&body, "thumbnail_cache_dir").map(PathBuf::from);
+    Some((db, thumb_cache))
+}
+
+fn resolve_default_db(settings_path: &std::path::Path, library_file: Option<&std::path::Path>) -> Result<PathBuf, String> {
+    if let Ok(body) = std::fs::read_to_string(settings_path)
+        && let Some(saved) = config_get(&body, "library_path")
+        && Path::new(&saved).is_file()
+    {
+        return Ok(PathBuf::from(saved));
+    }
+    if let Some(lf) = library_file
+        && let Ok(entries) = lap_core::LibraryStore::list(lf)
+    {
+        for e in entries {
+            let p = PathBuf::from(&e.path);
+            let db = if p.is_dir() { p.join("library.db") } else { p };
+            if db.is_file() { return Ok(db); }
+        }
+    }
+    if let Some((db, _)) = official_lap_defaults() { return Ok(db); }
+    Err(format!(
+        "No library database found. Launch official Lap once or pass --db <library.db> (checked settings {}, library file and Lap app-config).",
+        settings_path.display()
+    ))
+}
+
 fn parse_args() -> Result<Cli, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut db_path: Option<PathBuf> = None;
@@ -1012,13 +1120,25 @@ fn parse_args() -> Result<Cli, String> {
         }
         i += 1;
     }
-    let db_path = db_path.ok_or_else(|| "missing required --db <library.db>".to_string())?;
+    let default_settings = resolve_settings_path();
+    let db_path = match db_path {
+        Some(path) => path,
+        None => resolve_default_db(&default_settings, library_file.as_deref())?,
+    };
+    if cache_root.is_none() {
+        cache_root = official_lap_defaults().and_then(|(_, c)| c).filter(|p| p.is_dir());
+    }
     let thumb_path = args
         .iter()
         .position(|arg| arg == "--thumb")
         .and_then(|index| args.get(index + 1))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/lap-thumb-test.png"));
+        .unwrap_or_else(|| {
+            lap_core::first_viewable_file_path(&db_path)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| PathBuf::from("/tmp/lap-thumb-test.png"))
+        });
     let thumb_dir = args
         .iter()
         .position(|arg| arg == "--thumb-dir")
@@ -3664,6 +3784,12 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let launch_args: Vec<String> = std::env::args().skip(1).collect();
+    if launch_args.is_empty() || launch_args.iter().all(|arg| arg.starts_with("-psn_")) {
+        // Finder/open launch (optionally with the legacy -psn_ process serial arg) is the interactive app.
+        cli.window = true;
+        cli.passthrough.retain(|arg| !arg.starts_with("-psn_"));
+    }
     let mutating_cli = !cli.import_files.is_empty()
         || cli.import_dest.is_some()
         || !cli.delete_files.is_empty()
@@ -3684,16 +3810,18 @@ fn main() {
         || cli.freeform_output.is_some()
         || cli.album_admin.as_deref().is_some_and(|v| v.starts_with("delete:"))
         || cli.db_rename.is_some();
+    lap_core::set_live_fs_allowed(cli.window);
     if mutating_cli
         && std::env::var_os("LAP_RUNE_FS_SANDBOX_ROOT").is_none()
         && std::env::var("LAP_RUNE_ALLOW_LIVE_FS").ok().as_deref() != Some("1")
+        && !cli.window
     {
         eprintln!("FS mutation refused: set LAP_RUNE_FS_SANDBOX_ROOT to a temp root (headless/tests) or LAP_RUNE_ALLOW_LIVE_FS=1 (desktop app)");
         std::process::exit(2);
     }
 
+    let settings_path = resolve_settings_path();
     if !cli.ignore_saved_library
-        && let Some(settings_path) = std::env::var_os("LAP_RUNE_SETTINGS_FILE").map(PathBuf::from)
         && let Ok(body) = std::fs::read_to_string(&settings_path)
         && let Some(saved) = config_get(&body, "library_path")
         && Path::new(&saved).is_file()
@@ -3701,8 +3829,7 @@ fn main() {
         cli.db_path = PathBuf::from(saved);
     }
     if let Some(op) = &cli.config_op {
-        let settings_path = std::env::var_os("LAP_RUNE_SETTINGS_FILE").map(PathBuf::from);
-        match handle_config_op(op, settings_path.as_ref(), cli.cache_root.as_ref()) {
+        match handle_config_op(op, Some(&settings_path), cli.cache_root.as_ref()) {
             Ok(line) => println!("{line}"),
             Err(error) => { eprintln!("StorageConfig unavailable: {error}"); std::process::exit(2); }
         }
@@ -3712,10 +3839,7 @@ fn main() {
         let count = std::cell::Cell::new(0u64);
         let cancel_after = cli.index_cancel_after;
         let mut last_progress = 0u64;
-        let ffmpeg = format!(
-            "src-tauri/resources/ffmpeg/ffmpeg-{}-apple-darwin",
-            std::env::consts::ARCH
-        );
+        let ffmpeg = resource_ffmpeg(false);
         let mut fallback = |src: &Path, out: &Path| -> Result<u64, String> {
             let ext = src
                 .extension()
@@ -3838,11 +3962,11 @@ fn main() {
         let det = cli
             .det_model
             .clone()
-            .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/det_500m.onnx"));
+            .unwrap_or_else(|| resource_models_dir().join("det_500m.onnx"));
         let emb = cli
             .emb_model
             .clone()
-            .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/w600k_mbf.onnx"));
+            .unwrap_or_else(|| resource_models_dir().join("w600k_mbf.onnx"));
         if let Some(spec) = &cli.face_index {
             match spec.split_once(':') {
                 Some((id, path)) => match id.trim().parse::<i64>() {
@@ -3962,7 +4086,7 @@ fn main() {
         let model = cli
             .ai_model
             .clone()
-            .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/vision_model.onnx"));
+            .unwrap_or_else(|| resource_models_dir().join("vision_model.onnx"));
         if let Some(spec) = &cli.ai_embed {
             match spec.split_once(':') {
                 Some((id, path)) => match id.trim().parse::<i64>() {
@@ -4007,11 +4131,11 @@ fn main() {
             let text_model = cli
                 .ai_text_model
                 .clone()
-                .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/text_model.onnx"));
+                .unwrap_or_else(|| resource_models_dir().join("text_model.onnx"));
             let tokenizer = cli
                 .ai_tokenizer
                 .clone()
-                .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/tokenizer.json"));
+                .unwrap_or_else(|| resource_models_dir().join("tokenizer.json"));
             match ai::embed_text_clip(&text_model, &tokenizer, text) {
                 Ok(embedding) => {
                     let norm = embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -4119,10 +4243,7 @@ fn main() {
             ));
             filters.push(format!("[base{i}][item{i}]overlay={fx}:{fy}[base{}]", i + 1));
         }
-        let ffmpeg = format!(
-            "src-tauri/resources/ffmpeg/ffmpeg-{}-apple-darwin",
-            if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
-        );
+        let ffmpeg = resource_ffmpeg(false);
         let tmp_out = output.with_file_name(format!(
             ".{}.tmp-freeform.png",
             output
@@ -4206,10 +4327,7 @@ fn main() {
             "{inputs}hstack=inputs={}[out]",
             cli.montage_files.len()
         ));
-        let ffmpeg = format!(
-            "src-tauri/resources/ffmpeg/ffmpeg-{}-apple-darwin",
-            if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
-        );
+        let ffmpeg = resource_ffmpeg(false);
         let tmp_out = output.with_file_name(format!(
             ".{}.tmp-montage.png",
             output
@@ -4299,10 +4417,7 @@ fn main() {
             270 => filters.push("transpose=2"),
             _ => {}
         }
-        let ffmpeg = format!(
-            "src-tauri/resources/ffmpeg/ffmpeg-{}-apple-darwin",
-            if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
-        );
+        let ffmpeg = resource_ffmpeg(false);
         let tmp_out = output.with_file_name(format!(
             ".{}.tmp-apply.png",
             output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "edit".to_string())
@@ -4508,14 +4623,7 @@ fn main() {
         ),
         Err(error) => format!("Media unavailable: {error}"),
     };
-    let ffmpeg_bin = format!(
-        "src-tauri/resources/ffmpeg/ffmpeg-{}-apple-darwin",
-        if cfg!(target_arch = "aarch64") {
-            "aarch64"
-        } else {
-            "x86_64"
-        }
-    );
+    let ffmpeg_bin = resource_ffmpeg(false);
     let hdr_line = match std::fs::read(&cli.thumb_path)
         .ok()
         .and_then(|bytes| lap_core::png_header(&bytes).map(|(_, _, bits, _)| bits))
@@ -4576,7 +4684,7 @@ fn main() {
         if !clip.exists() {
             "Playback: (no motion clip)".to_string()
         } else {
-            let ffprobe = ffmpeg_bin.replace("ffmpeg-", "ffprobe-");
+            let ffprobe = resource_ffmpeg(true);
             match std::process::Command::new(&ffprobe)
                 .args([
                     "-v",
@@ -5333,7 +5441,7 @@ fn main() {
         let dir = cli
             .model_dir
             .clone()
-            .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models"));
+            .unwrap_or_else(resource_models_dir);
         let install = if let Some(spec) = &cli.ai_install {
             match spec.split_once(':') {
                 Some((name, source)) => match lap_core::ai_install_model(
@@ -5364,8 +5472,8 @@ fn main() {
         "AiStatus: not requested".to_string()
     };
     let video_prepare_line = if let Some(input) = &cli.video_prepare {
-        let ffmpeg = format!("src-tauri/resources/ffmpeg/ffmpeg-{}-apple-darwin", std::env::consts::ARCH);
-        let ffprobe = ffmpeg.replace("ffmpeg-", "ffprobe-");
+        let ffmpeg = resource_ffmpeg(false).to_string_lossy().into_owned();
+        let ffprobe = resource_ffmpeg(true).to_string_lossy().into_owned();
         let cache_dir = cli.video_cache_dir.clone().or_else(|| cli.cache_root.as_ref().map(|r| r.join("video_cache"))).unwrap_or_else(|| PathBuf::from("video_cache"));
         match lap_core::prepare_video_cache(Path::new(&ffmpeg), Path::new(&ffprobe), input, &cache_dir, || false) {
             Ok(o) => format!(
@@ -5507,7 +5615,7 @@ fn main() {
             Some((name, rest)) => (name, rest.strip_prefix("//").map(|r| format!("http://{r}")).unwrap_or_else(|| rest.to_string())),
             None => (spec.as_str(), cli.ai_base_url.clone().unwrap_or_default()),
         };
-        let model_dir = cli.model_dir.clone().unwrap_or_else(|| PathBuf::from("src-tauri/resources/models"));
+        let model_dir = cli.model_dir.clone().unwrap_or_else(resource_models_dir);
         let cancel_after = cli.ai_cancel_after;
         let expected = manifest_expected.as_deref();
         match lap_core::ai_download_model_url(&url_spec, &model_dir, name, expected, |written| {
@@ -6219,7 +6327,7 @@ fn main() {
     let state_video = video.clone();
     let mut video_poster: Option<Image> = None;
     if video.is_some() {
-        let ffmpeg = ffmpeg_bin.as_str();
+        let ffmpeg = ffmpeg_bin.to_string_lossy().into_owned();
         let poster_path = "/tmp/lap-motion-poster.png";
         let poster_ok = std::process::Command::new(ffmpeg)
             .args(["-y", "-i", clip_path, "-frames:v", "1", poster_path])
@@ -6311,7 +6419,7 @@ fn main() {
     let bench_scroll = cli.bench_scroll;
     let bench_ms: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
     let scroll_y = cli.scroll_y;
-    let settings_file_path = std::env::var_os("LAP_RUNE_SETTINGS_FILE").map(PathBuf::from);
+    let settings_file_path = Some(resolve_settings_path());
     let initial_settings_body = settings_file_path
         .as_ref()
         .and_then(|path| std::fs::read_to_string(path).ok())
@@ -6341,7 +6449,7 @@ fn main() {
         .unwrap_or_default();
     let relink_album_init = std::env::var("LAP_RUNE_RELINK_ALBUM").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let relink_root_init = std::env::var("LAP_RUNE_RELINK_ROOT").unwrap_or_default();
-    let model_dir_init = Rc::new(cli.model_dir.clone().unwrap_or_else(|| PathBuf::from("src-tauri/resources/models")));
+    let model_dir_init = Rc::new(cli.model_dir.clone().unwrap_or_else(resource_models_dir));
     fn job_items(specs: &[String]) -> Vec<(i64, PathBuf)> {
         specs
             .iter()
@@ -6354,15 +6462,15 @@ fn main() {
     let vision_model = cli
         .ai_model
         .clone()
-        .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/vision_model.onnx"));
+        .unwrap_or_else(|| resource_models_dir().join("vision_model.onnx"));
     let det_model = cli
         .det_model
         .clone()
-        .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/det_500m.onnx"));
+        .unwrap_or_else(|| resource_models_dir().join("det_500m.onnx"));
     let emb_model = cli
         .emb_model
         .clone()
-        .unwrap_or_else(|| PathBuf::from("src-tauri/resources/models/w600k_mbf.onnx"));
+        .unwrap_or_else(|| resource_models_dir().join("w600k_mbf.onnx"));
     let job_handle = if !cli.job_ai_embed.is_empty() {
         Some(jobs::spawn(jobs::JobSpec {
             kind: jobs::JobKind::AiEmbed,
