@@ -123,6 +123,10 @@ Rune can render a real Lap-like library UI:
   - 关于: `Lap Rune 版本 0.5.0-r0 · commit <short>` + model count + DB user_version (24 on official copy fixture).
 - Honest remaining: sidebar bleed proof is one rapid frame + static code fix (no 5-frame video); settings theme switches palette but hardcoded stage/shadow colors remain dark-ish; settings storage path apply persists config, does not live-remount DB/cache; AI download requires env URL (no default upstream endpoint per fork policy), no progress bar; XMP auto-writeback wired in metadata editor save, not yet all rating/favorite actions; rail view set differs from Lap's exact 8 (no smart album/location/camera yet).
 
+## 2026-12-19 tenth UI parity batch (XMP writeback on rating/favorite actions)
+
+- `xmp_sync` helper writes `<image>.xmp` when `xmp_auto_writeback` is on, preserving existing sidecar fields; wired into viewer keyboard/button favorite/rating, tile context menu favorite/★1–★5, and bulk favorite/★5 actions (metadata editor already writes description/rating). Window proof on `/tmp/settings-fixture.db` with `xmp_auto_writeback:true`: press `f` in viewer toggled DB `is_favorite=0` and sidecar gained `lap:Favorite="false"` (previous sidecar preserved rating 3 / description). Tags attach/detach still do not auto-write XMP (remains honest gap).
+
 ## Current Rune main-screen implementation notes
 
 - `crates/lap-rune-bridge/src/main.rs`: `view()` → `lap_main_view()`; Lap-like palette via `oklch`; `lap_thumb_el` loads cached thumbnails through `ImageCache::load_scaled` and paints `pixels_fit`; tile selection updates `selected_file`; filter/date/flag/sort pills preserve existing `apply_filters`/`save_ui_state`; sidebar rows keep `nav-*` keys and selection; virtual grid keeps `file-grid` / `file-*` / `role="img"` so headless gate remains valid.

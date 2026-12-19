@@ -1338,6 +1338,29 @@ fn persist_setting_key(state: &AppState, key: &str, value: Option<&str>) -> bool
     }
     std::fs::write(path.as_ref(), next).is_ok()
 }
+fn xmp_sync(state: &mut AppState, file_id: i64, favorite: Option<bool>, rating: Option<u8>, description: Option<String>) {
+    if !state.xmp_auto_writeback.get() {
+        return;
+    }
+    let db = state.db_path.borrow().clone();
+    let Ok(Some(path)) = lap_core::original_file_path(&db, file_id) else {
+        return;
+    };
+    let mut fields = lap_core::XmpSidecar::read_fields(&path).ok().flatten().unwrap_or_default();
+    if let Some(value) = favorite {
+        fields.favorite = Some(value);
+    }
+    if let Some(value) = rating {
+        fields.rating = Some(value);
+    }
+    if let Some(value) = description {
+        fields.description = Some(value);
+    }
+    if let Err(error) = lap_core::XmpSidecar::write_fields(&path, &fields) {
+        *state.dialog_result.borrow_mut() = format!("XMP 写回失败: {error}");
+    }
+}
+
 fn app_commit_short() -> String {
     std::process::Command::new("git")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -1670,6 +1693,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                         if lap_core::set_file_favorite(&db, id, next).is_ok() {
                             s.viewer_favorite.set(next);
                             if let Some(rec) = s.records.borrow_mut().get_mut(s.selected_file.get()) { rec.is_favorite = next; }
+                            xmp_sync(s, id, Some(next), None, None);
                         }
                         return true;
                     }
@@ -1686,6 +1710,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                         if lap_core::set_file_rating(&db, id, rating).is_ok() {
                             s.viewer_rating.set(rating as u8);
                             if let Some(rec) = s.records.borrow_mut().get_mut(s.selected_file.get()) { rec.rating = Some(rating); }
+                            xmp_sync(s, id, None, Some(rating as u8), None);
                         }
                         return true;
                     }
@@ -3726,12 +3751,12 @@ fn lap_bulk_run(s: &mut AppState, action: u8) {
     match action {
         1 => {
             let mut n = 0;
-            for id in &ids { if lap_core::set_file_favorite(&db, *id, true).is_ok() { n += 1; } }
+            for id in &ids { if lap_core::set_file_favorite(&db, *id, true).is_ok() { n += 1; xmp_sync(s, *id, Some(true), None, None); } }
             result = format!("批量收藏 {n} 个文件");
         }
         2 => {
             let mut n = 0;
-            for id in &ids { if lap_core::set_file_rating(&db, *id, 5).is_ok() { n += 1; } }
+            for id in &ids { if lap_core::set_file_rating(&db, *id, 5).is_ok() { n += 1; xmp_sync(s, *id, None, Some(5), None); } }
             result = format!("批量评分 ★5：{n} 个文件");
         }
         3 => {
@@ -3801,10 +3826,11 @@ fn lap_context_menu(s: &AppState, cid: i64) -> El {
         }))
         .child(lap_context_item("context-favorite", if fav { "取消收藏" } else { "收藏" }, move |st: &mut AppState, _tx| {
             let db = st.db_path.borrow().clone();
-            if lap_core::set_file_favorite(&db, cid, !fav).is_ok()
-                && let Some(r) = st.records.borrow_mut().iter_mut().find(|r| r.id == cid)
-            {
-                r.is_favorite = !fav;
+            if lap_core::set_file_favorite(&db, cid, !fav).is_ok() {
+                if let Some(r) = st.records.borrow_mut().iter_mut().find(|r| r.id == cid) {
+                    r.is_favorite = !fav;
+                }
+                xmp_sync(st, cid, Some(!fav), None, None);
             }
             st.context_file.set(None);
         }))
@@ -3816,10 +3842,11 @@ fn lap_context_menu(s: &AppState, cid: i64) -> El {
                         .fill(if rating == n { ui_control() } else { ui_side() }).border(1.0, ui_border())
                         .on_press(move |st: &mut AppState, _tx: &mut Tx| {
                             let db = st.db_path.borrow().clone();
-                            if lap_core::set_file_rating(&db, cid, n).is_ok()
-                                && let Some(r) = st.records.borrow_mut().iter_mut().find(|r| r.id == cid)
-                            {
-                                r.rating = Some(n);
+                            if lap_core::set_file_rating(&db, cid, n).is_ok() {
+                                if let Some(r) = st.records.borrow_mut().iter_mut().find(|r| r.id == cid) {
+                                    r.rating = Some(n);
+                                }
+                                xmp_sync(st, cid, None, Some(n as u8), None);
                             }
                             st.context_file.set(None);
                         })
@@ -4132,6 +4159,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         let db = state.db_path.borrow().clone();
                         let _ = lap_core::set_file_favorite(&db, id, next);
                         if let Some(record) = state.records.borrow_mut().get_mut(idx) { record.is_favorite = next; }
+                        xmp_sync(state, id, Some(next), None, None);
                     }
                 }).child(ui_label("♡", 16.0, 400.0, if s.viewer_favorite.get() { ui_accent() } else { ui_text() })),
             )
@@ -4145,6 +4173,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         let db = state.db_path.borrow().clone();
                         let _ = lap_core::set_file_rating(&db, id, next as i64);
                         if let Some(record) = state.records.borrow_mut().get_mut(idx) { record.rating = Some(next as i64); }
+                        xmp_sync(state, id, None, Some(next), None);
                     }
                 }).child(ui_label("★", 16.0, 400.0, if s.viewer_rating.get() > 0 { ui_accent() } else { ui_text() })),
             )
