@@ -1302,6 +1302,11 @@ fn poll_slideshow(s: &mut AppState, clock: f64, tx: &mut Tx) {
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Escape) {
+        s.dialog.set(0);
+        s.dialog_permanent_armed.set(false);
+        return true;
+    }
     if let Some(video) = &s.video {
         match &ev.key {
             Key::Text(t) if t == " " => {
@@ -2662,7 +2667,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         )
         .child(
             rune::el()
-                .key("video-mute")
+                .key("video-mute-overflow")
                 .role("viewer-button")
                 .checked(s.video_muted.get())
                 .on_press(|state: &mut AppState| {
@@ -2676,7 +2681,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         )
         .child(
             rune::el()
-                .key("video-volume-down")
+                .key("video-volume-down-overflow")
                 .role("viewer-button")
                 .on_press(|state: &mut AppState| {
                     let next = (state.video_volume.get() - 0.1).max(0.0);
@@ -2689,7 +2694,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         )
         .child(
             rune::el()
-                .key("video-volume-up")
+                .key("video-volume-up-overflow")
                 .role("viewer-button")
                 .on_press(|state: &mut AppState| {
                     let next = (state.video_volume.get() + 0.1).min(1.0);
@@ -2702,7 +2707,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         )
         .child(
             rune::el()
-                .key("video-fullscreen")
+                .key("video-fullscreen-overflow")
                 .role("viewer-button")
                 .checked(s.fullscreen.get())
                 .on_press(|state: &mut AppState, tx: &mut Tx| {
@@ -2712,6 +2717,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 })
                 .child(text("Fullscreen")),
         );
+    let mut top_dialog: Option<El> = None;
     let mut column = col().px(24.0).py(24.0).gap(8.0);
     if s.dialog.get() >= 8 {
         column = column.child(quick_new_dialog(s));
@@ -2719,12 +2725,28 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     column = column.child(filter_bar);
     {
         let playback = s.playback.borrow();
+        let (pos, playing, progress) = if playback.playing {
+            if let Some(video) = &s.video {
+                if matches!(video.state(), PlayerState::Ended) {
+                    (playback.duration_ms, false, 1.0)
+                } else {
+                    let dur = playback.duration_ms;
+                    let pos = (video.time().max(0.0) * 1000.0).round().min(dur as f64) as u64;
+                    let progress = if dur == 0 { 0.0 } else { pos as f64 / dur as f64 };
+                    (pos, true, progress)
+                }
+            } else {
+                (playback.position_ms, playback.playing, playback.progress())
+            }
+        } else {
+            (playback.position_ms, playback.playing, playback.progress())
+        };
         column = column.child(text(format!(
             "PlaybackState: pos={}/{}ms playing={} progress={:.2}",
-            playback.position_ms,
+            pos,
             playback.duration_ms,
-            playback.playing,
-            playback.progress()
+            playing,
+            progress
         )));
     }
     if let Some(video) = &s.video {
@@ -2749,10 +2771,58 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             s.video_poster.is_some()
         )));
     }
+    let visible_video_controls = row().key("video-controls").role("video-controls").gap(4.0)
+        .child(
+            rune::el()
+                .key("video-mute")
+                .role("viewer-button")
+                .checked(s.video_muted.get())
+                .on_press(|state: &mut AppState| {
+                    let next = !state.video_muted.get();
+                    state.video_muted.set(next);
+                    if let Some(video) = &state.video { video.set_muted(next); }
+                })
+                .child(text(if s.video_muted.get() { "Muted" } else { "Sound on" })),
+        )
+        .child(
+            rune::el()
+                .key("video-volume-down")
+                .role("viewer-button")
+                .on_press(|state: &mut AppState| {
+                    let next = (state.video_volume.get() - 0.1).max(0.0);
+                    state.video_volume.set(next);
+                    if let Some(video) = &state.video { video.set_volume(next); }
+                })
+                .child(text("Vol -")),
+        )
+        .child(
+            rune::el()
+                .key("video-volume-up")
+                .role("viewer-button")
+                .on_press(|state: &mut AppState| {
+                    let next = (state.video_volume.get() + 0.1).min(1.0);
+                    state.video_volume.set(next);
+                    if let Some(video) = &state.video { video.set_volume(next); }
+                })
+                .child(text("Vol +")),
+        )
+        .child(
+            rune::el()
+                .key("video-fullscreen")
+                .role("viewer-button")
+                .checked(s.fullscreen.get())
+                .on_press(|state: &mut AppState, tx: &mut Tx| {
+                    let next = !state.fullscreen.get();
+                    state.fullscreen.set(next);
+                    tx.set_full_screen(next);
+                })
+                .child(text("Fullscreen")),
+        );
     column = column
-        .child(toolbar)
+        .child(viewer)
+        .child(visible_video_controls)
         .child(text(format!("Results: {visible_count}")))
-        .child(viewer);
+        .child(toolbar);
     if !s.images.is_empty() {
         let image_index = selected_file % s.images.len();
         let viewer_image = rune::el()
@@ -3141,7 +3211,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 })
                 .child(text("Cancel")),
         );
-        column = column.child(dialog);
+        top_dialog = Some(dialog);
     }
     let mut info_panel = col().key("info-panel").role("info-panel").gap(2.0);
     let records_borrow = s.records.borrow();
@@ -3335,8 +3405,13 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .child(grid),
     );
     column = column.child(text(s.job_status.borrow().clone()));
+    let body = if let Some(dialog) = top_dialog {
+        col().child(dialog).child(column)
+    } else {
+        column
+    };
     row()
-        .child(row().child(sidebar).child(column))
+        .child(row().child(sidebar).child(body))
         .w_full()
         .h_full()
 }
@@ -3381,6 +3456,19 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
     if s.window_mode {
         // Interactive window: Rune's window loop drives video/frames and lifetime;
         // never run the headless 20s/120s watchdogs or continuous after_presented polling.
+        // Mirror AVFoundation playhead into PlaybackState while playing.
+        if let Some(video) = &s.video {
+            let mut playback = s.playback.borrow_mut();
+            if playback.playing {
+                let duration_s = playback.duration_ms.max(1) as f64 / 1000.0;
+                let t = video.time().clamp(0.0, duration_s);
+                playback.position_ms = (t * 1000.0).round() as u64;
+                if t >= duration_s - 0.005 {
+                    playback.playing = false;
+                    playback.position_ms = playback.duration_ms;
+                }
+            }
+        }
         return false;
     }
     if s.bench_scroll {

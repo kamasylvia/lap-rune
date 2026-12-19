@@ -716,15 +716,21 @@ impl FileInfoBackend for SqliteFileInfo {
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = rusqlite::Connection::open_with_flags(&self.db_path, flags)
             .map_err(|e| format!("open read-only {}: {}", self.db_path.display(), e))?;
+        let cols = table_columns(&conn, "afiles");
+        let rating = if cols.iter().any(|c| c == "rating") { "COALESCE(a.rating,0)" } else { "0" };
+        let favorite = if cols.iter().any(|c| c == "is_favorite") { "CASE WHEN COALESCE(a.is_favorite,0) != 0 THEN 1 ELSE 0 END" } else { "0" };
+        let culling = if cols.iter().any(|c| c == "culling_flag") { "a.culling_flag" } else { "NULL" };
+        let sql = format!(
+            "SELECT a.id, a.name, a.folder_id, f.album_id, t.thumb_key, \
+                    a.file_type, a.width, a.height, a.taken_date, \
+                    {rating}, {favorite}, {culling} \
+             FROM afiles a \
+             LEFT JOIN afolders f ON f.id = a.folder_id \
+             LEFT JOIN athumbs t ON t.file_id = a.id \
+             WHERE a.id = ?1"
+        );
         let mut stmt = conn
-            .prepare(
-                "SELECT a.id, a.name, a.folder_id, f.album_id, t.thumb_key, \
-                        a.file_type, a.width, a.height, a.taken_date \
-                 FROM afiles a \
-                 LEFT JOIN afolders f ON f.id = a.folder_id \
-                 LEFT JOIN athumbs t ON t.file_id = a.id \
-                 WHERE a.id = ?1",
-            )
+            .prepare(&sql)
             .map_err(|e| format!("prepare file-info query: {}", e))?;
         let mut rows = stmt
             .query_map(rusqlite::params![file_id], map_file_row)
