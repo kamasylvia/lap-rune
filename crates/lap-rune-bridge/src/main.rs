@@ -1361,6 +1361,24 @@ fn xmp_sync(state: &mut AppState, file_id: i64, favorite: Option<bool>, rating: 
     }
 }
 
+fn xmp_sync_tags(state: &mut AppState, file_id: i64) {
+    if !state.xmp_auto_writeback.get() {
+        return;
+    }
+    let db = state.db_path.borrow().clone();
+    let Ok(Some(path)) = lap_core::original_file_path(&db, file_id) else {
+        return;
+    };
+    let Ok(tags) = lap_core::TagStore::for_file(&db, file_id) else {
+        return;
+    };
+    let mut fields = lap_core::XmpSidecar::read_fields(&path).ok().flatten().unwrap_or_default();
+    fields.tags = tags;
+    if let Err(error) = lap_core::XmpSidecar::write_fields(&path, &fields) {
+        *state.dialog_result.borrow_mut() = format!("XMP 写回失败: {error}");
+    }
+}
+
 fn app_commit_short() -> String {
     std::process::Command::new("git")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -3762,7 +3780,12 @@ fn lap_bulk_run(s: &mut AppState, action: u8) {
         3 => {
             let tag = { let t = s.tag_filter_edit.text.trim().to_string(); if t.is_empty() { "选中".to_string() } else { t } };
             result = match lap_core::TagStore::apply_to_files(&db, &ids, &tag) {
-                Ok(n) => format!("批量加标签 {tag}: {n}"),
+                Ok(n) => {
+                    for id in &ids {
+                        xmp_sync_tags(s, *id);
+                    }
+                    format!("批量加标签 {tag}: {n}")
+                }
                 Err(e) => format!("批量标签错误: {e}"),
             };
         }
@@ -3859,7 +3882,10 @@ fn lap_context_menu(s: &AppState, cid: i64) -> El {
             let db = st.db_path.borrow().clone();
             let tag = { let t = st.tag_filter_edit.text.trim().to_string(); if t.is_empty() { "选中".to_string() } else { t } };
             *st.dialog_result.borrow_mut() = match lap_core::TagStore::apply_to_files(&db, &[cid], &tag) {
-                Ok(n) => format!("标签 {tag}: {n}"),
+                Ok(n) => {
+                    xmp_sync_tags(st, cid);
+                    format!("标签 {tag}: {n}")
+                }
                 Err(e) => format!("标签错误: {e}"),
             };
             st.context_file.set(None);
