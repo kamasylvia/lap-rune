@@ -1315,8 +1315,11 @@ fn apply_map_events(vp: &mut lap_core::MapViewport, events: &[String]) {
     }
 }
 
+static IMAGE_WAKER: std::sync::OnceLock<Waker> = std::sync::OnceLock::new();
+
 fn setup(s: &mut AppState, waker: Waker) {
     apply_filters(s);
+    let _ = IMAGE_WAKER.set(waker.clone());
     if let Some(video) = &s.video {
         video.set_waker(waker);
     }
@@ -1988,6 +1991,9 @@ struct AppState {
     folder_selected: Cell<Option<i64>>,
     folder_search_edit: TextEdit,
     grid_size: Cell<f32>,
+    grid_top_row: Cell<usize>,
+    grid_wheel_accum: Cell<f32>,
+    bench_render: Cell<bool>,
     view_mode: Cell<u8>,
     info_open: Cell<bool>,
     screen_mode: Cell<u8>,
@@ -2083,7 +2089,6 @@ struct AppState {
     all_records: Rc<RefCell<Vec<FileRecord>>>,
     search_edit: TextEdit,
     scroll_y: f32,
-    scrolled: Cell<bool>,
     bench_scroll: bool,
     bench_step: Cell<usize>,
     bench_waiting: Cell<bool>,
@@ -2156,7 +2161,9 @@ fn on_bench_presented(s: &mut AppState, _outcome: PresentedOutcome, tx: &mut Tx)
     let step = s.bench_step.get();
     if step < POSITIONS.len() {
         s.bench_step.set(step + 1);
-        tx.scroll_to_instant("file-scroll", 0.0, POSITIONS[step]);
+        let stride = s.grid_size.get() - 26.0 + 10.0;
+        s.grid_top_row.set((POSITIONS[step] / stride).round() as usize);
+        s.bench_render.set(true);
         s.bench_waiting.set(true);
         tx.after_presented(on_bench_presented);
         tx.wake_after(Duration::ZERO);
@@ -3122,21 +3129,9 @@ fn lap_thumb_el(s: &AppState, index: usize, record_id: i64, w: f32, h: f32, fit:
     let mut e = rune::el().w(w).h(h).role("img");
     let thumb_paths = s.thumb_paths.borrow();
     if let Some(path) = thumb_paths.get(index).and_then(|path| path.as_ref()) {
-        let mut cache = s.thumb_cache.borrow_mut();
-        let loaded = cache.entry(path.clone()).or_insert_with(|| {
-            for candidate in [path.clone(), path.with_extension("png")] {
-                if let Ok(bytes) = std::fs::read(&candidate) {
-                    let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
-                    let image = s.image_cache.load_scaled(bytes, 400.0, 2.0);
-                    let _ = image.wait();
-                    return Some(image);
-                }
-            }
-            None
-        });
-        if let Some(image) = loaded {
-            return e.pixels_fit(image.pixels(), fit);
-        }
+        let candidate = if path.is_file() { path.clone() } else { path.with_extension("png") };
+        let image = s.image_cache.file_scaled(&candidate, 400.0, 2.0);
+        return e.pixels_fit(image.pixels(), fit);
     }
     if !s.images.is_empty() {
         let image = &s.images[(record_id.max(0) as usize) % s.images.len()];
@@ -3144,6 +3139,91 @@ fn lap_thumb_el(s: &AppState, index: usize, record_id: i64, w: f32, h: f32, fit:
     }
     e = e.center().child(ui_label("▨", 28.0, 400.0, ui_muted()));
     e
+}
+
+fn lap_grid_cols(s: &AppState) -> usize {
+    let cell_w = s.grid_size.get();
+    let info_w: f32 = if s.info_open.get() { 286.0 } else { 0.0 };
+    let avail = (1504.0 - 48.0 - 236.0 - info_w - 28.0).max(cell_w + 10.0);
+    (((avail + 10.0) / (cell_w + 10.0)).floor() as usize).max(1)
+}
+
+fn lap_grid_tile(s: &AppState, i: usize) -> El {
+    let cw = s.grid_size.get();
+    let ch = cw - 26.0;
+    let records = s.records.borrow();
+    let record = &records[i];
+    let selected = i == s.selected_file.get();
+    let rec_rating = record.rating.unwrap_or(0).clamp(0, 5) as u8;
+    let rec_fav = record.is_favorite;
+    let rec_culling = record.culling_flag.unwrap_or(0).clamp(0, 2) as u8;
+    let rec_id = record.id;
+    let multi_on = s.multi_selected.borrow().contains(&rec_id);
+    let mut tile = col()
+        .size(cw, ch)
+        .padding(4.0)
+        .gap(4.0)
+        .radius(12.0)
+        .fill(if multi_on { ui_control() } else { ui_tile() })
+        .border(if selected || multi_on { 2.0 } else { 1.0 }, if selected || multi_on { ui_accent() } else { ui_border() })
+        .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+            state.context_file.set(None);
+            state.last_clicked.set(Some(i));
+            if state.selected_file.get() == i {
+                state.viewer_open.set(true);
+                state.viewer_zoom.set(1.0);
+                state.viewer_rotate.set(0);
+                state.viewer_favorite.set(rec_fav);
+                state.viewer_rating.set(rec_rating);
+                state.viewer_culling.set(rec_culling);
+            } else {
+                state.selected_file.set(i);
+            }
+            state.dialog.set(0);
+        })
+        .on_press_with(rune::Mods::CMD, move |state: &mut AppState, _tx: &mut Tx| {
+            let mut set = state.multi_selected.borrow_mut();
+            if !set.remove(&rec_id) { set.insert(rec_id); }
+            state.last_clicked.set(Some(i));
+            state.context_file.set(None);
+        })
+        .on_press_with(rune::Mods::SHIFT, move |state: &mut AppState, _tx: &mut Tx| {
+            let anchor = state.last_clicked.get().unwrap_or(i);
+            let (lo, hi) = if anchor <= i { (anchor, i) } else { (i, anchor) };
+            let ids: Vec<i64> = state.records.borrow().iter().skip(lo).take(hi.saturating_sub(lo) + 1).map(|r| r.id).collect();
+            let mut set = state.multi_selected.borrow_mut();
+            for id in ids { set.insert(id); }
+            state.last_clicked.set(Some(i));
+        })
+        .on_secondary_press(move |state: &mut AppState, _press, _tx: &mut Tx| {
+            state.selected_file.set(i);
+            state.last_clicked.set(Some(i));
+            state.context_file.set(Some(rec_id));
+        })
+        .on_double_press(move |state: &mut AppState| {
+            state.selected_file.set(i);
+            state.viewer_open.set(true);
+            state.viewer_zoom.set(1.0);
+            state.viewer_rotate.set(0);
+            state.viewer_favorite.set(rec_fav);
+            state.viewer_rating.set(rec_rating);
+            state.viewer_culling.set(rec_culling);
+        });
+    tile = tile.child(lap_thumb_el(s, i, record.id, cw - 8.0, ch - 44.0, SurfaceFit::Fill).on_secondary_press(move |state: &mut AppState, _press, _tx: &mut Tx| {
+        state.selected_file.set(i);
+        state.last_clicked.set(Some(i));
+        state.context_file.set(Some(rec_id));
+    }));
+    let mut meta = row().gap(4.0).center_y().px(2.0);
+    if record.rating.unwrap_or(0) > 0 {
+        meta = meta.child(ui_label(format!("★ {}", record.rating.unwrap_or(0)), 10.5, 500.0, ui_accent()));
+    }
+    if record.is_favorite {
+        meta = meta.child(ui_label("♥", 10.5, 400.0, ui_accent()));
+    }
+    meta = meta.child(ui_label(record.name.clone(), 11.5, 500.0, ui_text()));
+    tile = tile.child(meta);
+    tile
 }
 
 fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f32) -> El {
@@ -3166,11 +3246,8 @@ fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f
                     .args(["-y", "-loglevel", "error", "-i", &path.to_string_lossy(), "-vf", "scale=1600:-1:flags=fast_bilinear", "-frames:v", "1", "-q:v", "2", &preview.to_string_lossy()])
                     .output();
             }
-            if let Ok(bytes) = std::fs::read(&preview) {
-                let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
-                let image = s.image_cache.load_scaled(bytes, 800.0, 2.0);
-                let _ = image.wait();
-                return Some(image);
+            if preview.is_file() {
+                return Some(s.image_cache.file_scaled(&preview, 800.0, 2.0));
             }
             None
         });
@@ -3910,7 +3987,6 @@ fn lap_screen_view(s: &AppState) -> El {
                                 if let Some(bytes) = lap_core::person_thumbnail(&db, pid).unwrap_or(None) {
                                     let bytes: std::sync::Arc<[u8]> = bytes.into();
                                     let image = s.image_cache.load_scaled(bytes, 140.0, 2.0);
-                                    let _ = image.wait();
                                     avatar = avatar.child(rune::el().size(70.0, 70.0).pixels_fit(image.pixels(), SurfaceFit::Fill));
                                 } else {
                                     avatar = avatar.child(ui_label("◎", 28.0, 400.0, ui_muted()));
@@ -4423,6 +4499,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     }
     let fq = s.folder_search_edit.text.trim().to_lowercase();
     let mut hide_below: Option<usize> = None;
+    let mut tree_sig: u64 = 0xcbf29ce484222325;
     for (idx, frow) in s.folder_rows.iter().enumerate() {
         if !fq.is_empty() && !frow.name.to_lowercase().contains(&fq) {
             continue;
@@ -4438,6 +4515,10 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         let fid = frow.id;
         let has_child = s.folder_rows.get(idx + 1).is_some_and(|n| n.depth > frow.depth);
         let collapsed = fq.is_empty() && s.folder_collapsed.borrow().contains(&fid);
+        tree_sig ^= fid as u64;
+        tree_sig = tree_sig.wrapping_mul(0x100000001b3);
+        tree_sig ^= ((frow.depth as u64) << 1) | collapsed as u64;
+        tree_sig = tree_sig.wrapping_mul(0x100000001b3);
         if collapsed {
             hide_below = Some(frow.depth);
         }
@@ -4475,22 +4556,35 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         .child(ui_label(glyph, 11.0, 500.0, ui_muted())),
                 )
                 .child(ui_label("▱", 10.0, 400.0, ui_muted()))
-                .child(ui_label(frow.name.clone(), 11.5, 400.0, ui_text()))
-                .child(rune::el().grow(1.0))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .clip_rounded(0.0)
+                        .child(ui_label(frow.name.clone(), 11.5, 400.0, ui_text())),
+                )
                 .child(ui_label(if frow.count > 0 { frow.count.to_string() } else { String::new() }, 10.0, 400.0, ui_muted())),
         );
     }
     sidebar = sidebar.child(
         col()
-            .key("folder-scroll")
+            .key(format!("folder-scroll-{tree_sig:x}"))
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .fill(ui_side())
             .clip_rounded(0.0)
             .scroll(ScrollSpec { stick_bottom: false })
+            .gap(0.0)
+            .child(tree),
+    );
+    sidebar = sidebar.child(
+        col()
+            .key("sidebar-collections")
+            .w_full()
+            .fill(ui_side())
+            .clip_rounded(0.0)
             .gap(2.0)
-            .child(tree)
             .child(
                 row()
                     .w_full()
@@ -4508,7 +4602,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         .child(ui_label("…", 12.0, 500.0, ui_muted()))),
             )
             .child({
-                let mut list = col().w_full().px(8.0).gap(1.0).fill(ui_side());
+                let mut list = col().w_full().px(8.0).gap(1.0).fill(ui_side()).clip_rounded(0.0);
                 if collections.is_empty() {
                     list = list.child(
                         col()
@@ -4737,94 +4831,29 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     };
 
     // Thumbnail grid with real cached images.
-    let cell_w = s.grid_size.get();
-    let cell_h = cell_w - 26.0;
-    let grid = col()
-        .key("file-grid")
-        .w_full()
-        .gap(10.0)
-        .virtual_grid(
-            s.records.borrow().len(),
-            (cell_w, cell_h),
-            |s: &AppState, i| std::borrow::Cow::Owned(format!("file-{}", s.records.borrow()[i].id)),
-            move |s: &AppState, i| {
-                let cw = s.grid_size.get();
-                let ch = cw - 26.0;
-                let records = s.records.borrow();
-                let record = &records[i];
-                let selected = i == s.selected_file.get();
-                let rec_rating = record.rating.unwrap_or(0).clamp(0, 5) as u8;
-                let rec_fav = record.is_favorite;
-                let rec_culling = record.culling_flag.unwrap_or(0).clamp(0, 2) as u8;
-                let rec_id = record.id;
-                let multi_on = s.multi_selected.borrow().contains(&rec_id);
-                let mut tile = col()
-                    .size(cw, ch)
-                    .padding(4.0)
-                    .gap(4.0)
-                    .radius(12.0)
-                    .fill(if multi_on { ui_control() } else { ui_tile() })
-                    .border(if selected || multi_on { 2.0 } else { 1.0 }, if selected || multi_on { ui_accent() } else { ui_border() })
-                    .on_press(move |state: &mut AppState, _tx: &mut Tx| {
-                        state.context_file.set(None);
-                        state.last_clicked.set(Some(i));
-                        if state.selected_file.get() == i {
-                            state.viewer_open.set(true);
-                            state.viewer_zoom.set(1.0);
-                            state.viewer_rotate.set(0);
-                            state.viewer_favorite.set(rec_fav);
-                            state.viewer_rating.set(rec_rating);
-                            state.viewer_culling.set(rec_culling);
-                        } else {
-                            state.selected_file.set(i);
-                        }
-                        state.dialog.set(0);
-                    })
-                    .on_press_with(rune::Mods::CMD, move |state: &mut AppState, _tx: &mut Tx| {
-                        let mut set = state.multi_selected.borrow_mut();
-                        if !set.remove(&rec_id) { set.insert(rec_id); }
-                        state.last_clicked.set(Some(i));
-                        state.context_file.set(None);
-                    })
-                    .on_press_with(rune::Mods::SHIFT, move |state: &mut AppState, _tx: &mut Tx| {
-                        let anchor = state.last_clicked.get().unwrap_or(i);
-                        let (lo, hi) = if anchor <= i { (anchor, i) } else { (i, anchor) };
-                        let ids: Vec<i64> = state.records.borrow().iter().skip(lo).take(hi.saturating_sub(lo) + 1).map(|r| r.id).collect();
-                        let mut set = state.multi_selected.borrow_mut();
-                        for id in ids { set.insert(id); }
-                        state.last_clicked.set(Some(i));
-                    })
-                    .on_secondary_press(move |state: &mut AppState, _press, _tx: &mut Tx| {
-                        state.selected_file.set(i);
-                        state.last_clicked.set(Some(i));
-                        state.context_file.set(Some(rec_id));
-                    })
-                    .on_double_press(move |state: &mut AppState| {
-                        state.selected_file.set(i);
-                        state.viewer_open.set(true);
-                        state.viewer_zoom.set(1.0);
-                        state.viewer_rotate.set(0);
-                        state.viewer_favorite.set(rec_fav);
-                        state.viewer_rating.set(rec_rating);
-                        state.viewer_culling.set(rec_culling);
-                    });
-                tile = tile.child(lap_thumb_el(s, i, record.id, cw - 8.0, ch - 44.0, SurfaceFit::Fill).on_secondary_press(move |state: &mut AppState, _press, _tx: &mut Tx| {
-                    state.selected_file.set(i);
-                    state.last_clicked.set(Some(i));
-                    state.context_file.set(Some(rec_id));
-                }));
-                let mut meta = row().gap(4.0).center_y().px(2.0);
-                if record.rating.unwrap_or(0) > 0 {
-                    meta = meta.child(ui_label(format!("★ {}", record.rating.unwrap_or(0)), 10.5, 500.0, ui_accent()));
-                }
-                if record.is_favorite {
-                    meta = meta.child(ui_label("♥", 10.5, 400.0, ui_accent()));
-                }
-                meta = meta.child(ui_label(record.name.clone(), 11.5, 500.0, ui_text()));
-                tile = tile.child(meta);
-                tile
-            },
-        );
+    let cell_h = s.grid_size.get() - 26.0;
+    let row_stride = cell_h + 10.0;
+    let cols = lap_grid_cols(s);
+    let total = s.records.borrow().len();
+    let total_rows = total.div_ceil(cols);
+    let top_row = if s.scroll_y > 0.0 {
+        ((s.scroll_y / row_stride).floor() as usize).min(total_rows.saturating_sub(1))
+    } else {
+        s.grid_top_row.get().min(total_rows.saturating_sub(1))
+    };
+    let visible_rows = ((730.0 / row_stride).ceil() as usize + 2).max(4);
+    let mut grid = col().key("file-grid").w_full().gap(10.0);
+    for r in top_row..(top_row + visible_rows).min(total_rows) {
+        let mut row_el = row().key(format!("file-row-{r}")).w_full().gap(10.0);
+        for c in 0..cols {
+            let i = r * cols + c;
+            if i >= total {
+                break;
+            }
+            row_el = row_el.child(lap_grid_tile(s, i));
+        }
+        grid = grid.child(row_el);
+    }
     let content = if !viewer_open && s.screen_mode.get() == 6 {
         lap_search_view(s)
     } else if !viewer_open && s.screen_mode.get() != 0 {
@@ -5026,7 +5055,27 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .min_h(0.0)
             .px(14.0)
             .py(12.0)
-            .scroll(ScrollSpec { stick_bottom: false })
+            .fill(ui_main())
+            .clip_rounded(0.0)
+            .on_wheel(|s: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
+                if s.view_mode.get() != 0 || s.screen_mode.get() != 0 || s.viewer_open.get() {
+                    return false;
+                }
+                let stride = s.grid_size.get() - 26.0 + 10.0;
+                let delta = -ev.dy;
+                let acc = s.grid_wheel_accum.get() + delta;
+                let rows = (acc / stride).trunc();
+                if rows.abs() < 1.0 {
+                    s.grid_wheel_accum.set(acc);
+                    return false;
+                }
+                let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
+                let max_row = total_rows.saturating_sub(1) as f32;
+                let next = (s.grid_top_row.get() as f32 + rows).clamp(0.0, max_row).round() as usize;
+                s.grid_top_row.set(next);
+                s.grid_wheel_accum.set(acc - rows * stride);
+                true
+            })
             .child(grid)
     };
 
@@ -6361,24 +6410,12 @@ fn legacy_text_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 let mut shown = false;
                 let legacy_paths = s.thumb_paths.borrow();
                 if let Some(path) = legacy_paths.get(i).and_then(|path| path.as_ref()) {
-                    let mut cache = s.thumb_cache.borrow_mut();
-                    let loaded = cache.entry(path.clone()).or_insert_with(|| {
-                        for candidate in [path.clone(), path.with_extension("png")] {
-                            if let Ok(bytes) = std::fs::read(&candidate) {
-                                let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
-                                let image = s.image_cache.load_scaled(bytes, 200.0, 2.0);
-                                let _ = image.wait();
-                                return Some(image);
-                            }
-                        }
-                        None
-                    });
-                    if let Some(image) = loaded {
-                        let mut preview = rune::el().w(148.0).h(100.0).role("img");
-                        preview = preview.pixels_fit(image.pixels(), SurfaceFit::Fit);
-                        cell_el = cell_el.child(preview);
-                        shown = true;
-                    }
+                    let candidate = if path.is_file() { path.clone() } else { path.with_extension("png") };
+                    let image = s.image_cache.file_scaled(&candidate, 200.0, 2.0);
+                    let mut preview = rune::el().w(148.0).h(100.0).role("img");
+                    preview = preview.pixels_fit(image.pixels(), SurfaceFit::Fit);
+                    cell_el = cell_el.child(preview);
+                    shown = true;
                 }
                 if !shown && !s.images.is_empty() {
                     let image = &s.images[(record.id.max(0) as usize) % s.images.len()];
@@ -6491,6 +6528,10 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
         return false;
     }
     if s.bench_scroll {
+        if s.bench_render.get() {
+            s.bench_render.set(false);
+            return true;
+        }
         if !s.finished.get() && clock > 120.0 {
             s.finished.set(true);
             let mut times = s.bench_ms.borrow().clone();
@@ -6520,10 +6561,6 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
         return false;
     }
     if !s.finished.get() {
-        if s.scroll_y > 0.0 && !s.scrolled.get() {
-            s.scrolled.set(true);
-            tx.scroll_to_instant("file-scroll", 0.0, s.scroll_y);
-        }
         tx.after_presented(on_presented);
         tx.wake_after(Duration::ZERO);
         false
@@ -9037,7 +9074,11 @@ fn main() {
         }
     }
     let mut images: Vec<Image> = Vec::new();
-    let image_cache = Rc::new(ImageCache::new(Arc::new(|| {})));
+    let image_cache = Rc::new(ImageCache::new(Arc::new(|| {
+        if let Some(waker) = IMAGE_WAKER.get() {
+            waker();
+        }
+    })));
     for path in image_paths.iter().take(64) {
         if let Ok(bytes) = std::fs::read(path) {
             let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
@@ -9422,6 +9463,9 @@ fn main() {
             folder_selected: Cell::new(None),
             folder_search_edit: TextEdit::new(String::new()),
             grid_size: Cell::new(grid_default),
+            grid_top_row: Cell::new(0),
+            grid_wheel_accum: Cell::new(0.0),
+            bench_render: Cell::new(false),
             view_mode: Cell::new(0),
             info_open: Cell::new(true),
             screen_mode: Cell::new(0),
@@ -9536,7 +9580,6 @@ fn main() {
             all_records: all_records.clone(),
             search_edit: TextEdit::new(initial_search),
             scroll_y,
-            scrolled: Cell::new(false),
             bench_scroll,
             bench_step: Cell::new(0),
             bench_waiting: Cell::new(false),
