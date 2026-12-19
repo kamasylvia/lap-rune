@@ -1972,6 +1972,84 @@ fn typed_collection_id(state: &AppState, db: &std::path::Path) -> i64 {
     env_id("LAP_RUNE_COLLECTION_ID", 1)
 }
 
+fn compact_action(state: &mut AppState, tx: &mut Tx, key: &str) {
+    state.dialog_permanent_armed.set(false);
+    match key {
+        "open-import" => state.dialog.set(1),
+        "open-metadata" => state.dialog.set(2),
+        "open-delete" => state.dialog.set(3),
+        "open-settings" => state.dialog.set(4),
+        "open-rename" => state.dialog.set(5),
+        "open-tag" => state.dialog.set(6),
+        "open-move" => state.dialog.set(7),
+        "open-library" => {
+            if let Some(path) = state.library_file.as_ref().as_ref()
+                && let Ok(entries) = lap_core::LibraryStore::list(path)
+            {
+                *state.library_entries.borrow_mut() = entries;
+            }
+            state.dialog.set(9);
+        }
+        "open-relink" => state.dialog.set(8),
+        "open-models" => {
+            let status = lap_core::ai_model_status(&state.model_dir);
+            let present = status.iter().filter(|(_, size)| size.is_some()).count();
+            *state.model_status.borrow_mut() =
+                format!("present={} missing={}", present, status.len().saturating_sub(present));
+            state.dialog.set(10);
+        }
+        "open-thumbs" => {
+            *state.thumb_status.borrow_mut() = match state.cache_root.as_ref().as_ref() {
+                Some(root) => {
+                    let s = lap_core::thumbnail_cache_stats(root, "default");
+                    format!("files={} bytes={}", s.files, s.bytes)
+                }
+                None => "no --cache-root".to_string(),
+            };
+            state.dialog.set(11);
+        }
+        "open-album-admin" => state.dialog.set(12),
+        "open-tag-admin" => state.dialog.set(13),
+        "open-collection-admin" => state.dialog.set(14),
+        "open-folder-admin" => state.dialog.set(15),
+        "compare-toggle" => state.compare_mode.set(!state.compare_mode.get()),
+        "slideshow-toggle" => {
+            let next = !state.slideshow_playing.get();
+            state.slideshow_playing.set(next);
+            state.slideshow_next.set(0.0);
+            if next {
+                tx.wake_after(Duration::from_millis(state.slideshow_interval_ms));
+            }
+        }
+        "auto-advance-toggle" => state.auto_advance.set(!state.auto_advance.get()),
+        "job-cancel" => {
+            if let Some(job) = &state.job { job.cancel(); }
+        }
+        "external-open" => {
+            let program = std::env::var("LAP_RUNE_OPEN_PROGRAM").unwrap_or_default();
+            let result = if program.trim().is_empty() {
+                format!("ExternalOpen: planned program=open path={}", state.op_path.display())
+            } else {
+                match lap_core::spawn_external_open(&program, &state.op_path) {
+                    Ok(()) => format!("ExternalOpen: spawned program={program} path={}", state.op_path.display()),
+                    Err(error) => format!("ExternalOpen: error={error}"),
+                }
+            };
+            *state.external_open_status.borrow_mut() = result;
+        }
+        _ => {}
+    }
+}
+
+fn action_button(key: &'static str, label: &'static str, checked: bool) -> El {
+    rune::el()
+        .key(key)
+        .role(if key.starts_with("open-") { "dialog-trigger" } else { "viewer-button" })
+        .checked(checked)
+        .on_press(move |state: &mut AppState, tx: &mut Tx| compact_action(state, tx, key))
+        .child(text(label))
+}
+
 fn quick_new_dialog(s: &AppState) -> El {
     let active = s.dialog.get();
     let title = match active {
@@ -2321,7 +2399,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .on_edit(|state: &mut AppState| &mut state.collection_filter_edit)
                 .on_input_change(|state: &mut AppState, _tx| { apply_filters(state); save_ui_state(state); }),
         );
-    let toolbar = col()
+    let _legacy_toolbar = col()
         .key("top-toolbar")
         .role("toolbar")
         .gap(4.0)
@@ -2722,7 +2800,71 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     if s.dialog.get() >= 8 {
         column = column.child(quick_new_dialog(s));
     }
-    column = column.child(filter_bar);
+    let compact_search = row().gap(4.0)
+                .child(
+                    text_input(&s.search_edit, TextStyle::new(13.0, 400.0))
+                        .key("search-field")
+                        .role("search-field")
+                        .label("Search library")
+                        .w(150.0)
+                        .on_edit(|state: &mut AppState| &mut state.search_edit)
+                        .on_input_change(|state: &mut AppState, _tx| apply_filters(state)),
+                )
+                .child(
+                    col().child(rune::el().key("filter-control").role("filter-control")
+                        .on_press(|state: &mut AppState| {
+                            state.filter_index.set((state.filter_index.get() + 1) % 3);
+                            let _ = save_ui_state(state);
+                        })
+                        .child(text(filter_labels[s.filter_index.get() as usize % 3]))),
+                )
+                .child(
+                    col().child(rune::el().key("sort-control").role("sort-control")
+                        .on_press(|state: &mut AppState| {
+                            state.sort_index.set((state.sort_index.get() + 1) % 3);
+                            let _ = save_ui_state(state);
+                        })
+                        .child(text(sort_labels[s.sort_index.get() as usize % 3]))),
+                )
+                .child(
+                    col().child(rune::el().key("view-grid").role("view-switcher").checked(!s.list_view.get())
+                        .on_press(|state: &mut AppState| {
+                            state.list_view.set(false);
+                            let _ = save_ui_state(state);
+                        })
+                        .child(text("Grid"))),
+                )
+                .child(
+                    col().child(rune::el().key("view-list").role("view-switcher").checked(s.list_view.get())
+                        .on_press(|state: &mut AppState| {
+                            state.list_view.set(true);
+                            let _ = save_ui_state(state);
+                        })
+                        .child(text("List"))),
+                )
+        ;
+    let compact_header = col().key("actions-toolbar").role("toolbar").gap(0.0).w_full().h(78.0)
+        .child(action_button("open-import", "Import…", false).absolute(0.0, 0.0))
+                .child(action_button("open-metadata", "Metadata…", false).absolute(80.0, 0.0))
+                .child(action_button("open-delete", "Delete…", false).absolute(160.0, 0.0))
+                .child(action_button("open-settings", "Settings…", false).absolute(230.0, 0.0))
+                .child(action_button("open-rename", "Rename…", false).absolute(300.0, 0.0))
+                .child(action_button("open-tag", "Tags…", false).absolute(370.0, 0.0))
+                .child(action_button("open-move", "Move…", false).absolute(430.0, 0.0))
+                .child(action_button("open-library", "Libraries", false).absolute(0.0, 25.0))
+                .child(action_button("open-relink", "Relink album", false).absolute(70.0, 25.0))
+                .child(action_button("open-models", "AI models", false).absolute(160.0, 25.0))
+                .child(action_button("open-thumbs", "Thumbnails", false).absolute(230.0, 25.0))
+                .child(action_button("open-album-admin", "Albums admin", false).absolute(310.0, 25.0))
+                .child(action_button("open-tag-admin", "Tags admin", false).absolute(400.0, 25.0))
+                .child(action_button("open-collection-admin", "Collections admin", false).absolute(0.0, 50.0))
+                .child(action_button("open-folder-admin", "Folders admin", false).absolute(115.0, 50.0))
+                .child(action_button("compare-toggle", "Compare", s.compare_mode.get()).absolute(205.0, 50.0))
+                .child(action_button("slideshow-toggle", "Slideshow", s.slideshow_playing.get()).absolute(275.0, 50.0))
+                .child(action_button("auto-advance-toggle", "Auto-advance", s.auto_advance.get()).absolute(345.0, 50.0))
+                .child(action_button("job-cancel", "Cancel job", false).absolute(440.0, 50.0))
+                .child(action_button("external-open", "Open external", false).absolute(515.0, 50.0));
+    column = column.child(filter_bar).child(compact_search).child(compact_header);
     {
         let playback = s.playback.borrow();
         let (pos, playing, progress) = if playback.playing {
@@ -2750,18 +2892,20 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         )));
     }
     if let Some(video) = &s.video {
+        let mut media_row = row().key("motion-media").gap(4.0);
         if let Some(poster) = &s.video_poster {
-            let mut p = rune::el().w(320.0).h(180.0).role("video-poster");
+            let mut p = rune::el().w(160.0).h(90.0).role("video-poster");
             p = p.pixels_fit(poster.pixels(), SurfaceFit::Fit);
-            column = column.child(p);
+            media_row = media_row.child(p);
         }
         let media = rune::el()
             .key("motion-video")
             .role("video")
-            .w(320.0)
-            .h(180.0)
+            .w(160.0)
+            .h(90.0)
             .video(video, SurfaceFit::Fit);
-        column = column.child(media);
+        media_row = media_row.child(media);
+        column = column.child(media_row);
         column = column.child(text(format!(
             "Video: {:?} t={:.2}s dur={:.2}s muted={} poster={}",
             video.state(),
@@ -2821,8 +2965,7 @@ fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     column = column
         .child(viewer)
         .child(visible_video_controls)
-        .child(text(format!("Results: {visible_count}")))
-        .child(toolbar);
+        .child(text(format!("Results: {visible_count}")));
     if !s.images.is_empty() {
         let image_index = selected_file % s.images.len();
         let viewer_image = rune::el()
