@@ -6804,7 +6804,7 @@ mod tests {
         std::fs::write(&xmp_image, b"jpeg").unwrap();
         assert!(XmpSidecar::read(&xmp_image).unwrap().is_none());
         let xmp_path = XmpSidecar::write_rating(&xmp_image, 4).unwrap();
-        assert!(xmp_path.ends_with("sidecar.xmp"));
+        assert!(xmp_path.ends_with("sidecar.jpg.xmp"));
         let xmp = XmpSidecar::read(&xmp_image).unwrap().unwrap();
         assert!(xmp.contains("xmp:Rating=\"4\""));
         assert!(XmpSidecar::write_rating(&xmp_image, 6).is_err());
@@ -7193,5 +7193,36 @@ mod tests {
     #[test]
     fn external_open_spawn_harmless_program() {
         spawn_external_open("/usr/bin/true", std::path::Path::new("/tmp")).unwrap();
+    }
+
+    #[test]
+    fn xmp_sidecar_raw_jpeg_pair_unicode_and_shared_stem() {
+        let dir = std::env::temp_dir().join(format!("lap-rune-xmp-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let arw = dir.join("PAIR.ARW");
+        let jpg = dir.join("PAIR.JPG");
+        std::fs::write(&arw, b"arw").unwrap();
+        std::fs::write(&jpg, b"jpg").unwrap();
+        let fields = XmpFields {
+            favorite: Some(true),
+            rating: Some(5),
+            culling_flag: Some(1),
+            tags: vec!["旅行 & 美食".into(), "Trip & Fun".into()],
+            description: Some("标题 <&>".into()),
+        };
+        let p1 = XmpSidecar::write_fields(&arw, &fields).unwrap();
+        let p2 = XmpSidecar::write_fields(&jpg, &fields).unwrap();
+        assert!(p1.ends_with("PAIR.ARW.xmp"));
+        assert!(p2.ends_with("PAIR.JPG.xmp"));
+        assert_ne!(p1, p2);
+        assert_eq!(XmpSidecar::read_fields(&arw).unwrap(), Some(fields.clone()));
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+        std::fs::write(dir.join("PAIR.xmp"), b"<legacy/>").unwrap();
+        let error = XmpSidecar::write_fields(&arw, &fields).unwrap_err();
+        assert!(error.contains("stem-only XMP is shared by multiple files"), "{error}");
+        assert_eq!(std::fs::read(dir.join("PAIR.xmp")).unwrap(), b"<legacy/>");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
