@@ -5098,19 +5098,18 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         if s.view_mode.get() != 0 || s.screen_mode.get() != 0 || s.viewer_open.get() {
                             return false;
                         }
-                        let stride = s.grid_size.get() - 26.0 + 10.0;
                         let delta = -ev.dy;
                         let acc = s.grid_wheel_accum.get() + delta;
-                        let rows = (acc / stride).trunc();
-                        if rows.abs() < 1.0 {
+                        let rows = (acc / 40.0).trunc();
+                        if rows == 0.0 {
                             s.grid_wheel_accum.set(acc);
-                            return false;
+                        } else {
+                            let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
+                            let max_row = total_rows.saturating_sub(1) as f32;
+                            let next = (s.grid_top_row.get() as f32 + rows).clamp(0.0, max_row).round() as usize;
+                            s.grid_top_row.set(next);
+                            s.grid_wheel_accum.set(acc - rows * 40.0);
                         }
-                        let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
-                        let max_row = total_rows.saturating_sub(1) as f32;
-                        let next = (s.grid_top_row.get() as f32 + rows).clamp(0.0, max_row).round() as usize;
-                        s.grid_top_row.set(next);
-                        s.grid_wheel_accum.set(acc - rows * stride);
                         true
                     })
                     .child(grid),
