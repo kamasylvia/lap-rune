@@ -2267,6 +2267,8 @@ fn apply_filters(s: &AppState) {
         .collect();
     *s.records.borrow_mut() = visible;
     s.selected_file.set(0);
+    s.grid_top_row.set(0);
+    s.grid_wheel_accum.set(0.0);
 }
 
 fn selected_dialog_record(s: &AppState) -> Option<(i64, String)> {
