@@ -1423,6 +1423,10 @@ fn poll_slideshow(s: &mut AppState, clock: f64, tx: &mut Tx) {
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
+        if s.viewer_open.get() {
+            s.viewer_open.set(false);
+            return true;
+        }
         s.dialog.set(0);
         s.dialog_permanent_armed.set(false);
         return true;
@@ -1522,6 +1526,7 @@ struct AppState {
     collection_filter_edit: TextEdit,
     list_view: Cell<bool>,
     viewer_fit: Cell<bool>,
+    viewer_open: Cell<bool>,
     viewer_zoom: Cell<f32>,
     viewer_rotate: Cell<i32>,
     viewer_rating: Cell<u8>,
@@ -2604,6 +2609,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let visible_count = s.records.borrow().len();
     let sidebar_text = s.sidebar.borrow().clone();
     let selected_file = s.selected_file.get();
+    let viewer_open = s.viewer_open.get();
     let selected_name = sidebar_text
         .lines()
         .nth(selected_nav)
@@ -2720,7 +2726,66 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let sort_labels = ["名称", "拍摄日期", "评分"];
     let flag_labels = ["标记", "已选取", "已排除"];
     let date_labels = ["日期", "2024+", "2024前"];
-    let top_bar = row()
+    let top_bar = if viewer_open {
+        let filename = s.records.borrow().get(selected_file).map(|r| r.name.clone()).unwrap_or_default();
+        row()
+            .key("viewer-topbar")
+            .w_full()
+            .h(46.0)
+            .px(14.0)
+            .gap(10.0)
+            .center_y()
+            .fill(ui_main())
+            .border_sides([0.0, 0.0, 1.0, 0.0], ui_border())
+            .child(
+                rune::el()
+                    .key("viewer-close")
+                    .role("viewer-button")
+                    .size(28.0, 28.0)
+                    .center()
+                    .radius(8.0)
+                    .fill(ui_control())
+                    .on_press(|state: &mut AppState, _tx: &mut Tx| state.viewer_open.set(false))
+                    .child(ui_label("←", 15.0, 500.0, ui_text())),
+            )
+            .child(ui_label(filename, 12.5, 600.0, ui_text()))
+            .child(ui_label(format!("{} / {}", selected_file + 1, visible_count), 11.0, 400.0, ui_muted()))
+            .child(rune::el().grow(1.0))
+            .child(
+                rune::el().key("viewer-prev").role("viewer-button").px(8.0).h(28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                    let n = state.records.borrow().len();
+                    if n > 0 { state.selected_file.set(if state.selected_file.get() == 0 { n - 1 } else { state.selected_file.get() - 1 }); }
+                }).child(ui_label("‹", 18.0, 400.0, ui_text())),
+            )
+            .child(
+                rune::el().key("viewer-next").role("viewer-button").px(8.0).h(28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                    let n = state.records.borrow().len();
+                    if n > 0 { state.selected_file.set((state.selected_file.get() + 1) % n); }
+                }).child(ui_label("›", 18.0, 400.0, ui_text())),
+            )
+            .child(
+                rune::el().key("viewer-rotate").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                    state.viewer_rotate.set((state.viewer_rotate.get() + 90) % 360);
+                }).child(ui_label("↻", 16.0, 400.0, ui_text())),
+            )
+            .child(
+                rune::el().key("viewer-zoom").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                    state.viewer_zoom.set((state.viewer_zoom.get() * 1.25).min(8.0));
+                }).child(ui_label("⌕+", 13.0, 400.0, ui_text())),
+            )
+            .child(
+                rune::el().key("viewer-favorite").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                    state.viewer_favorite.set(!state.viewer_favorite.get());
+                }).child(ui_label("♡", 16.0, 400.0, if s.viewer_favorite.get() { ui_accent() } else { ui_text() })),
+            )
+            .child(
+                rune::el().key("viewer-rating").role("viewer-button").size(28.0, 28.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
+                    state.viewer_rating.set((state.viewer_rating.get() + 1) % 6);
+                }).child(ui_label("★", 16.0, 400.0, if s.viewer_rating.get() > 0 { ui_accent() } else { ui_text() })),
+            )
+            .child(ui_label("⋯   ⛶   ⓘ   ×", 13.0, 400.0, ui_muted()))
+    } else {
+        row()
         .key("lap-topbar")
         .w_full()
         .h(46.0)
@@ -2751,7 +2816,8 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             apply_filters(state);
             let _ = save_ui_state(state);
         }))
-        .child(ui_label("▦  ▧  ◉  ⓘ", 13.0, 400.0, ui_muted()));
+        .child(ui_label("▦  ▧  ◉  ⓘ", 13.0, 400.0, ui_muted()))
+    };
 
     // Thumbnail grid with real cached images.
     let grid = col()
@@ -2774,7 +2840,11 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .fill(ui_tile())
                     .border(if selected { 2.0 } else { 1.0 }, if selected { ui_accent() } else { ui_border() })
                     .on_press(move |state: &mut AppState, _tx: &mut Tx| {
-                        state.selected_file.set(i);
+                        if state.selected_file.get() == i {
+                            state.viewer_open.set(true);
+                        } else {
+                            state.selected_file.set(i);
+                        }
                         state.dialog.set(0);
                     });
                 tile = tile.child(lap_thumb_el(s, i, record.id, 202.0, 140.0, SurfaceFit::Fill));
@@ -2790,7 +2860,48 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 tile
             },
         );
-    let content = if s.records.borrow().is_empty() {
+    let content = if viewer_open {
+        let selected_record = s.records.borrow().get(selected_file.min(s.records.borrow().len().saturating_sub(1))).cloned();
+        let mut stage = col()
+            .key("viewer-stage")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .fill(rune::oklch(0.095, 0.003, 270.0))
+            .center()
+            .gap(10.0);
+        if let Some(record) = &selected_record {
+            let idx = selected_file.min(s.thumb_paths.len().saturating_sub(1));
+            if record.file_type == Some(2) {
+                if let Some(video) = &s.video {
+                    stage = stage.child(
+                        rune::el()
+                            .key("motion-video")
+                            .role("video")
+                            .w(760.0)
+                            .h(520.0)
+                            .fill(rune::oklch(0.06, 0.0, 0.0))
+                            .video(video, SurfaceFit::Fit),
+                    );
+                } else if let Some(poster) = &s.video_poster {
+                    let mut p = rune::el().key("viewer-video-poster").role("img").w(760.0).h(520.0);
+                    p = p.pixels_fit(poster.pixels(), SurfaceFit::Fit);
+                    stage = stage.child(p);
+                }
+            } else {
+                stage = stage.child(lap_thumb_el(s, idx, record.id, 760.0, 520.0, SurfaceFit::Fit));
+            }
+            stage = stage.child(ui_label(
+                format!("{}  ·  {} × {}  ·  {}°", record.name, record.width.unwrap_or(0), record.height.unwrap_or(0), s.viewer_rotate.get()),
+                11.0,
+                400.0,
+                ui_muted(),
+            ));
+        } else {
+            stage = stage.child(ui_label("未选择文件", 14.0, 500.0, ui_muted()));
+        }
+        col().w_full().grow(1.0).min_h(0.0).child(stage)
+    } else if s.records.borrow().is_empty() {
         col()
             .key("empty-state")
             .w_full()
@@ -7099,6 +7210,7 @@ fn main() {
             collection_filter_edit: TextEdit::new(saved_collection_filter),
             list_view: Cell::new(saved_view_list),
             viewer_fit: Cell::new(true),
+            viewer_open: Cell::new(false),
             viewer_zoom: Cell::new(saved_zoom),
             viewer_rotate: Cell::new(saved_rotate),
             viewer_rating: Cell::new(0),

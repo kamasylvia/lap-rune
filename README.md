@@ -278,3 +278,5 @@ GPL-3.0-or-later. See [LICENSE](LICENSE).
 ## Privacy
 
 Read the [Privacy Policy](PRIVACY.md) for details on data handling and optional online services.
+
+- 2026-12-19: new binary from the viewer batch triggers a fresh TCC prompt on first launch from `/Applications`: “Lap Rune 想访问可移除宗卷上的文件” — click 允许 (Allow once); without it the process waits before drawing the window.
