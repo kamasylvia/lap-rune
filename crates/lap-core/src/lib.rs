@@ -3635,6 +3635,29 @@ pub fn collection_stats(db_path: &std::path::Path, collection_id: i64) -> Result
     Ok((files.max(0) as u64, size))
 }
 
+pub fn search_file_ids(db_path: &std::path::Path, query: &str) -> Result<Vec<i64>, String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = read_only_conn(db_path)?;
+    let cols = table_columns(&conn, "afiles");
+    let mut clauses = vec!["lower(a.name) LIKE ?1".to_string()];
+    for col in ["e_title", "e_description", "comments"] {
+        if cols.iter().any(|c| c == col) {
+            clauses.push(format!("lower(COALESCE(a.{col}, '')) LIKE ?1"));
+        }
+    }
+    if table_exists(&conn, "afile_tags")? && table_exists(&conn, "atags")? {
+        clauses.push("EXISTS (SELECT 1 FROM afile_tags ft JOIN atags ta ON ta.id = ft.tag_id WHERE ft.file_id = a.id AND lower(COALESCE(ta.name, '')) LIKE ?1)".to_string());
+    }
+    let sql = format!("SELECT a.id FROM afiles a WHERE {} ORDER BY a.id", clauses.join(" OR "));
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let like = format!("%{q}%");
+    let rows = stmt.query_map([like], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
 pub fn tag_file_ids(db_path: &std::path::Path, tag_id: i64) -> Result<Vec<i64>, String> {
     let conn = read_only_conn(db_path)?;
     let mut stmt = conn.prepare("SELECT file_id FROM afile_tags WHERE tag_id=?1 ORDER BY file_id").map_err(|e| e.to_string())?;
@@ -3649,6 +3672,11 @@ pub fn file_metadata_fields(db_path: &std::path::Path, file_id: i64) -> Option<(
         [file_id],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
     ).ok()
+}
+
+pub fn album_root_path(db_path: &std::path::Path, album_id: i64) -> Result<String, String> {
+    let conn = read_only_conn(db_path)?;
+    conn.query_row("SELECT COALESCE(path, '') FROM albums WHERE id = ?1", [album_id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())
 }
 
 pub fn person_thumbnail(db_path: &std::path::Path, person_id: i64) -> Result<Option<Vec<u8>>, String> {
