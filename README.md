@@ -26,7 +26,7 @@ Lap is a free, open-source, local-first photo manager for macOS, Windows, and Li
 
 ## Lap Rune — local macOS app install and first-run checklist
 
-Lap Rune is the isolated fork (`com.kamasylvia.lap-rune`), built locally from this repo. It does not share settings/cache with official Lap.
+Lap Rune is the isolated fork (`com.kamasylvia.lap-rune`), built locally from this repo. It does not share settings/cache with official Lap. Release/migration/uninstall notes (draft): [`docs/RELEASE-RUNE.md`](docs/RELEASE-RUNE.md).
 
 1. Build/copy: `scripts/rune_bundle_app.sh /Users/kamasylvia/.cache/lap-rune-target/release/lap-rune-bridge /tmp/lap-rune-manual 0.5.0-r0`, then copy `/tmp/lap-rune-manual/Lap Rune.app` to `/Applications/Lap Rune.app` (owner/M4). Launch from Finder or `open "/Applications/Lap Rune.app"` with no args.
 2. First launch defaults: DB resolves from `--db` (if given) -> saved `library_path` in Lap Rune settings (`~/Library/Application Support/com.kamasylvia.lap-rune/settings.json`) -> Library file entry -> official Lap `app-config.json` (`~/Library/Application Support/com.julyx10.lap/app-config.json`, active `current_library_id` under `db_storage_dir` or `libraries/`). On this machine that is `/Volumes/UNITEK/app-data/lap/default.db`; cache defaults to official `thumbnail_cache_dir` if present. No hardcoded user path fallback; if none exists, app prints a readable error and exits.
