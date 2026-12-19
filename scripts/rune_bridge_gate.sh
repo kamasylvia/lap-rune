@@ -53,21 +53,22 @@ awk -v c="$scrolled_img" 'BEGIN { exit !(c > 0 && c <= 500) }' || {
   echo "gate: scrolled mounted image count ${scrolled_img} outside 1..500 (virtualization regression)" >&2
   exit 1
 }
-# Scripted wheel events must advance the grid through the real on_wheel handler (not --scroll-y).
+# Scripted wheel events must advance the native scroll viewport (not --scroll-y).
 cat >"$TMP/wheel.json" <<'JSON'
 [
-  {"t": 0.05, "type": "wheel", "key": "file-scroll", "dy": -40, "wait_s": 0.2},
-  {"t": 0.25, "type": "wheel", "key": "file-scroll", "dy": -40, "wait_s": 0.2},
-  {"t": 0.45, "type": "wheel", "key": "file-scroll", "dy": -40, "wait_s": 1.0}
+  {"t": 0.05, "type": "wheel", "key": "file-scroll", "dy": -120, "wait_s": 0.2},
+  {"t": 0.25, "type": "wheel", "key": "file-scroll", "dy": -120, "wait_s": 0.2},
+  {"t": 0.45, "type": "wheel", "key": "file-scroll", "dy": -120, "wait_s": 1.0}
 ]
 JSON
-run_timed 180 "$BIN" "${common[@]}" --script "$TMP/wheel.json" --tree "$TMP/wheel.txt" >/dev/null 2>&1
-if cmp -s "$TMP/tree.txt" "$TMP/wheel.txt"; then
-  echo "gate: scripted wheel did not change the rendered tree (on_wheel regression)" >&2
-  exit 1
-fi
+run_timed 180 env LAP_RUNE_SCROLL_TRACE=1 "$BIN" "${common[@]}" --script "$TMP/wheel.json" --tree "$TMP/wheel.txt" >/dev/null 2>"$TMP/wheel.err"
+wheel_offset=$(grep -o 'scroll_offset_px=[-0-9.]*' "$TMP/wheel.err" | tail -1 | cut -d= -f2 || true)
 wheel_img=$(grep -c '"role": "img"' "$TMP/wheel.txt" || true)
-echo "gate: wheel_script_changed=true wheel_mounted_img=$wheel_img"
+echo "gate: wheel_scroll_offset_px=${wheel_offset:-none} wheel_mounted_img=$wheel_img"
+awk -v v="${wheel_offset:-0}" 'BEGIN { exit !(v > 0) }' || {
+  echo "gate: scripted wheel did not move the native scroll viewport" >&2
+  exit 1
+}
 awk -v c="$wheel_img" 'BEGIN { exit !(c > 0 && c <= 500) }' || {
   echo "gate: wheel mounted image count ${wheel_img} outside 1..500" >&2
   exit 1

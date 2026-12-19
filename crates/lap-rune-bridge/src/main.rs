@@ -37,7 +37,7 @@ use lap_core::{
 use lap_rune::service::LapService;
 use rune::{
     App, AppSpec, ColorScheme, Cx, El, Image, ImageCache, Key, KeyEvent, MediaSource,
-    PlayerState, PresentedOutcome, Player, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, Waker,
+    PlayerState, PresentedOutcome, Player, ScrollPos, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, Waker,
     col, row, text, text_input,
 };
 
@@ -1317,6 +1317,21 @@ fn apply_map_events(vp: &mut lap_core::MapViewport, events: &[String]) {
 
 static IMAGE_WAKER: std::sync::OnceLock<Waker> = std::sync::OnceLock::new();
 
+const GRID_WINDOW_ROWS: usize = 12;
+static GRID_SCROLL_OFFSET_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn grid_scroll_offset_px() -> f32 {
+    f32::from_bits(GRID_SCROLL_OFFSET_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn grid_window_start_for(offset: f32, stride: f32, total_rows: usize) -> usize {
+    if total_rows <= GRID_WINDOW_ROWS {
+        return 0;
+    }
+    let row = ((offset.max(0.0) / stride.max(1.0)).floor() as usize).min(total_rows - 1);
+    row.saturating_sub(GRID_WINDOW_ROWS / 2).min(total_rows - GRID_WINDOW_ROWS)
+}
+
 fn setup(s: &mut AppState, waker: Waker) {
     apply_filters(s);
     let _ = IMAGE_WAKER.set(waker.clone());
@@ -1992,7 +2007,11 @@ struct AppState {
     folder_search_edit: TextEdit,
     grid_size: Cell<f32>,
     grid_top_row: Cell<usize>,
-    grid_wheel_accum: Cell<f32>,
+    grid_scroll_gen: Cell<u64>,
+    grid_scroll_seeked: Cell<bool>,
+    grid_trace_last: Cell<f32>,
+    trace_scheduled: Cell<bool>,
+    trace_last_frame: Cell<Option<std::time::Instant>>,
     bench_render: Cell<bool>,
     view_mode: Cell<u8>,
     info_open: Cell<bool>,
@@ -2142,6 +2161,16 @@ fn on_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
     tx.quit();
 }
 
+fn trace_presented(s: &mut AppState, _outcome: PresentedOutcome, tx: &mut Tx) {
+    s.trace_scheduled.set(false);
+    let now = std::time::Instant::now();
+    if let Some(last) = s.trace_last_frame.take() {
+        eprintln!("frame_ms={:.2}", now.duration_since(last).as_secs_f64() * 1000.0);
+    }
+    s.trace_last_frame.set(Some(now));
+    tx.wake_after(Duration::ZERO);
+}
+
 fn on_bench_presented(s: &mut AppState, _outcome: PresentedOutcome, tx: &mut Tx) {
     s.bench_waiting.set(false);
     if s.finished.get() {
@@ -2162,7 +2191,9 @@ fn on_bench_presented(s: &mut AppState, _outcome: PresentedOutcome, tx: &mut Tx)
     if step < POSITIONS.len() {
         s.bench_step.set(step + 1);
         let stride = s.grid_size.get() - 26.0 + 10.0;
-        s.grid_top_row.set((POSITIONS[step] / stride).round() as usize);
+        let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
+        s.grid_top_row.set(grid_window_start_for(POSITIONS[step], stride, total_rows));
+        tx.scroll_to_instant("file-scroll", 0.0, POSITIONS[step]);
         s.bench_render.set(true);
         s.bench_waiting.set(true);
         tx.after_presented(on_bench_presented);
@@ -2268,7 +2299,7 @@ fn apply_filters(s: &AppState) {
     *s.records.borrow_mut() = visible;
     s.selected_file.set(0);
     s.grid_top_row.set(0);
-    s.grid_wheel_accum.set(0.0);
+    s.grid_scroll_gen.set(s.grid_scroll_gen.get().wrapping_add(1));
 }
 
 fn selected_dialog_record(s: &AppState) -> Option<(i64, String)> {
@@ -3128,7 +3159,7 @@ fn lap_pill(key: &'static str, label: String, active: bool, on: impl Fn(&mut App
 }
 
 fn lap_thumb_el(s: &AppState, index: usize, record_id: i64, w: f32, h: f32, fit: SurfaceFit) -> El {
-    let mut e = rune::el().w(w).h(h).role("img");
+    let mut e = rune::el().key(format!("file-thumb-{record_id}")).w(w).h(h).role("img").clip_rounded(8.0);
     let thumb_paths = s.thumb_paths.borrow();
     if let Some(path) = thumb_paths.get(index).and_then(|path| path.as_ref()) {
         let candidate = if path.is_file() { path.clone() } else { path.with_extension("png") };
@@ -3162,10 +3193,12 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
     let rec_id = record.id;
     let multi_on = s.multi_selected.borrow().contains(&rec_id);
     let mut tile = col()
+        .key(format!("file-tile-{}", record.id))
         .size(cw, ch)
         .padding(4.0)
         .gap(4.0)
         .radius(12.0)
+        .clip_rounded(12.0)
         .fill(if multi_on { ui_control() } else { ui_tile() })
         .border(if selected || multi_on { 2.0 } else { 1.0 }, if selected || multi_on { ui_accent() } else { ui_border() })
         .on_press(move |state: &mut AppState, _tx: &mut Tx| {
@@ -4838,14 +4871,32 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let cols = lap_grid_cols(s);
     let total = s.records.borrow().len();
     let total_rows = total.div_ceil(cols);
-    let top_row = if s.scroll_y > 0.0 {
+    let scroll_row = if s.scroll_y > 0.0 && !s.window_mode {
         ((s.scroll_y / row_stride).floor() as usize).min(total_rows.saturating_sub(1))
     } else {
-        s.grid_top_row.get().min(total_rows.saturating_sub(1))
+        ((grid_scroll_offset_px() / row_stride).floor() as usize).min(total_rows.saturating_sub(1))
     };
-    let visible_rows = ((730.0 / row_stride).ceil() as usize + 2).max(4);
-    let mut grid = col().key("file-grid").w_full().gap(10.0);
-    for r in top_row..(top_row + visible_rows).min(total_rows) {
+    let mut window_start = if s.scroll_y > 0.0 && !s.window_mode {
+        scroll_row.saturating_sub(GRID_WINDOW_ROWS / 2)
+    } else {
+        s.grid_top_row.get()
+    };
+    if total_rows > GRID_WINDOW_ROWS {
+        window_start = window_start.min(total_rows - GRID_WINDOW_ROWS);
+    } else {
+        window_start = 0;
+    }
+    let window_end = (window_start + GRID_WINDOW_ROWS).min(total_rows);
+    let mut grid = col().key("grid-content").w_full().gap(10.0);
+    if window_start > 0 {
+        grid = grid.child(
+            rune::el()
+                .key("grid-spacer-top")
+                .w_full()
+                .h((window_start as f32 * row_stride - 10.0).max(0.0)),
+        );
+    }
+    for r in window_start..window_end {
         let mut row_el = row().key(format!("file-row-{r}")).w_full().gap(10.0);
         for c in 0..cols {
             let i = r * cols + c;
@@ -4855,6 +4906,14 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             row_el = row_el.child(lap_grid_tile(s, i));
         }
         grid = grid.child(row_el);
+    }
+    if window_end < total_rows {
+        grid = grid.child(
+            rune::el()
+                .key("grid-spacer-bottom")
+                .w_full()
+                .h(((total_rows - window_end) as f32 * row_stride - 10.0).max(0.0)),
+        );
     }
     let content = if !viewer_open && s.screen_mode.get() == 6 {
         lap_search_view(s)
@@ -5050,35 +5109,8 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         map = map.child(ui_label("地图视图", 13.0, 500.0, ui_text()));
         col().w_full().grow(1.0).min_h(0.0).child(map)
     } else {
-        let viewport_h = 730.0_f32;
-        let content_h = (total_rows as f32 * row_stride).max(viewport_h);
-        let thumb_h = (viewport_h * viewport_h / content_h).clamp(24.0, viewport_h);
-        let max_scroll = (content_h - viewport_h).max(1.0);
-        let thumb_top = (viewport_h - thumb_h) * ((top_row as f32 * row_stride) / max_scroll).clamp(0.0, 1.0);
-        let scrollbar = col()
-            .key("grid-scrollbar")
-            .role("scrollbar")
-            .w(12.0)
-            .h(viewport_h)
-            .fill(ui_bg())
-            .on_drag(|s: &mut AppState, drag: &mut rune::Drag, _tx: &mut Tx| {
-                let stride = s.grid_size.get() - 26.0 + 10.0;
-                let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
-                let content_h = (total_rows as f32 * stride).max(730.0);
-                let max_scroll = (content_h - 730.0).max(1.0);
-                let frac = (drag.y / drag.h.max(1.0)).clamp(0.0, 1.0);
-                let row = ((frac * max_scroll) / stride).round() as usize;
-                s.grid_top_row.set(row.min(total_rows.saturating_sub(1)));
-            })
-            .child(
-                rune::el()
-                    .key("grid-scrollbar-thumb")
-                    .absolute(2.0, thumb_top)
-                    .w(8.0)
-                    .h(thumb_h)
-                    .radius(4.0)
-                    .fill(ui_muted()),
-            );
+        let scroll_gen = s.grid_scroll_gen.get();
+        let scroll_key = if scroll_gen == 0 { "file-scroll".to_string() } else { format!("file-scroll-{scroll_gen}") };
         row()
             .key("grid-wrap")
             .w_full()
@@ -5086,7 +5118,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .min_h(0.0)
             .child(
                 col()
-                    .key("file-scroll")
+                    .key(scroll_key)
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
@@ -5094,27 +5126,15 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .py(12.0)
                     .fill(ui_main())
                     .clip_rounded(0.0)
-                    .on_wheel(|s: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
-                        if s.view_mode.get() != 0 || s.screen_mode.get() != 0 || s.viewer_open.get() {
-                            return false;
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .on_scroll_offset(|pos: ScrollPos| {
+                        GRID_SCROLL_OFFSET_BITS.store(pos.offset[1].to_bits(), std::sync::atomic::Ordering::Relaxed);
+                        if let Some(waker) = IMAGE_WAKER.get() {
+                            waker();
                         }
-                        let delta = -ev.dy;
-                        let acc = s.grid_wheel_accum.get() + delta;
-                        let rows = (acc / 40.0).trunc();
-                        if rows == 0.0 {
-                            s.grid_wheel_accum.set(acc);
-                        } else {
-                            let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
-                            let max_row = total_rows.saturating_sub(1) as f32;
-                            let next = (s.grid_top_row.get() as f32 + rows).clamp(0.0, max_row).round() as usize;
-                            s.grid_top_row.set(next);
-                            s.grid_wheel_accum.set(acc - rows * 40.0);
-                        }
-                        true
                     })
                     .child(grid),
             )
-            .child(scrollbar)
     };
 
     // Right information panel for selected thumbnail.
@@ -6521,6 +6541,15 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(50));
     }
     poll_slideshow(s, clock, tx);
+    let offset = grid_scroll_offset_px();
+    if std::env::var_os("LAP_RUNE_SCROLL_TRACE").is_some() && (offset - s.grid_trace_last.get()).abs() >= 0.5 {
+        s.grid_trace_last.set(offset);
+        eprintln!("scroll_offset_px={offset:.1}");
+    }
+    if s.scroll_y > 0.0 && !s.window_mode && !s.grid_scroll_seeked.get() {
+        s.grid_scroll_seeked.set(true);
+        tx.scroll_to_instant("file-scroll", 0.0, s.scroll_y);
+    }
     if s.window_mode {
         if let Some(job) = s.semantic_job.borrow().clone() {
             let (version, running) = {
@@ -6547,6 +6576,27 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
                 s.ai_seen_version.set(version);
                 return true;
             }
+        }
+        if s.view_mode.get() == 0 && s.screen_mode.get() == 0 && !s.viewer_open.get() {
+            let stride = s.grid_size.get() - 26.0 + 10.0;
+            let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
+            let start = s.grid_top_row.get();
+            let end = (start + GRID_WINDOW_ROWS).min(total_rows);
+            let visible_row = ((offset.max(0.0) / stride.max(1.0)).floor() as usize).min(total_rows.saturating_sub(1));
+            if total_rows > GRID_WINDOW_ROWS
+                && (visible_row < start + 3 || visible_row + 3 >= end)
+            {
+                let next_start = grid_window_start_for(offset, stride, total_rows);
+                if next_start != start {
+                    s.grid_top_row.set(next_start);
+                    return true;
+                }
+            }
+        }
+        if std::env::var_os("LAP_RUNE_FRAME_TRACE").is_some() && !s.trace_scheduled.get() {
+            s.trace_scheduled.set(true);
+            tx.after_presented(trace_presented);
+            tx.wake_after(Duration::ZERO);
         }
         // Interactive window: Rune's window loop drives video/frames and lifetime;
         // never run the headless 20s/120s watchdogs or continuous after_presented polling.
@@ -9502,7 +9552,11 @@ fn main() {
             folder_search_edit: TextEdit::new(String::new()),
             grid_size: Cell::new(grid_default),
             grid_top_row: Cell::new(0),
-            grid_wheel_accum: Cell::new(0.0),
+            grid_scroll_gen: Cell::new(u64::MAX),
+            grid_scroll_seeked: Cell::new(false),
+            grid_trace_last: Cell::new(-1.0),
+            trace_scheduled: Cell::new(false),
+            trace_last_frame: Cell::new(None),
             bench_render: Cell::new(false),
             view_mode: Cell::new(0),
             info_open: Cell::new(true),
