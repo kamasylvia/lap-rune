@@ -1679,7 +1679,7 @@ fn poll_slideshow(s: &mut AppState, clock: f64, tx: &mut Tx) {
     tx.wake_after(Duration::from_millis(s.slideshow_interval_ms.get()));
 }
 
-fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
         if s.viewer_open.get() {
             s.viewer_open.set(false);
@@ -1855,6 +1855,28 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             "0" => {
                 s.viewer_zoom.set(1.0);
                 s.viewer_rotate.set(0);
+                return true;
+            }
+            "e" => {
+                let program = configured_external_program(s);
+                let result = if program.trim().is_empty() {
+                    format!("ExternalOpen: planned program=open path={}", s.op_path.display())
+                } else {
+                    match lap_core::spawn_external_open(&program, &s.op_path) {
+                        Ok(()) => format!("ExternalOpen: spawned program={program} path={}", s.op_path.display()),
+                        Err(error) => format!("ExternalOpen: error={error}"),
+                    }
+                };
+                *s.external_open_status.borrow_mut() = result;
+                return true;
+            }
+            "s" => {
+                let next = !s.slideshow_playing.get();
+                s.slideshow_playing.set(next);
+                s.slideshow_next.set(0.0);
+                if next {
+                    tx.wake_after(Duration::from_millis(s.slideshow_interval_ms.get()));
+                }
                 return true;
             }
             _ => {}
@@ -5737,6 +5759,14 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             info = info.child(ui_label(format!("拍摄时间  {}", lap_core::date_string_from_unix(t)), 11.0, 400.0, ui_muted()));
         }
         info = info.child(ui_label(format!("文件 ID  {}", record.id), 11.0, 400.0, ui_muted()));
+        info = info.child(ui_label(format!(
+            "幻灯片: {} · {} ms · {}/{} | {}",
+            if s.slideshow_playing.get() { "播放中" } else { "停止" },
+            s.slideshow_interval_ms.get(),
+            s.selected_file.get() + 1,
+            s.records.borrow().len(),
+            s.external_open_status.borrow()
+        ), 9.5, 400.0, ui_muted()));
     } else {
         info = info.child(ui_label("未选择文件", 12.0, 400.0, ui_muted()));
     }
@@ -7089,7 +7119,11 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
     {
         tx.wake_after(Duration::from_millis(50));
     }
+    let slideshow_ticks_before = s.slideshow_ticks.get();
     poll_slideshow(s, clock, tx);
+    if s.slideshow_ticks.get() != slideshow_ticks_before {
+        return true;
+    }
     let offset = grid_scroll_offset_px();
     if std::env::var_os("LAP_RUNE_SCROLL_TRACE").is_some() && (offset - s.grid_trace_last.get()).abs() >= 0.5 {
         s.grid_trace_last.set(offset);

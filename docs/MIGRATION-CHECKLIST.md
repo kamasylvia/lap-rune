@@ -11,14 +11,14 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 3. 查看器 | 5 | 10 | 0 | 0 |
 | 4. 搜索 | 2 | 2 | 2 | 0 |
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
-| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 23 | 48 | 0 | 0 |
+| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 25 | 46 | 0 | 0 |
 | 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 10 | 6 | 0 |
 | 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 12 | 19 | 7 | 0 |
 | 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 1 | 2 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
 | 12. 关于 / 更新 / 发布 | 1 | 2 | 1 | 2 |
-| **Total** | **64** | **123** | **23** | **2** |
+| **Total** | **66** | **121** | **23** | **2** |
 
 ## Per-batch gate (mandatory)
 
@@ -151,7 +151,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-40 | Filmstrip preview position (`grid.previewPosition`) | 1 bottom | `preview_position` (Rune) | viewer preview placement | PARTIAL: selector persists 顶部/底部/左侧/右侧; preview stays bottom. |
 | SET-41 | Viewer fit mode (`imageFitMode`) | `fit` | `image_fit_mode` (Rune) | fit/shrink | PARTIAL: selector persists 适应/仅缩小; viewer still uses fixed SurfaceFit::Fit. |
 | SET-42 | Mouse wheel mode (`mouseWheelMode`) | 1 zoom | `mouse_wheel_mode` (Rune) | wheel prev/next vs zoom | DONE: viewer canvas `on_wheel` honors mode; zoom mode real-window 100%→133% (`/tmp/settings-behavior-viewer-zoom.png`), prev/next mode record 5/10000→9/10000 (`/tmp/settings-behavior-wheel-prevnext.png`); fixture `/tmp/b2w.json`. |
-| SET-43 | Slideshow interval (`slideShowInterval`) | 1s | `slideshow_interval_ms` (Rune) | 1/3/5/10/30/60s | PARTIAL: `settings-slideshow-interval` row wired to `slideshow_interval_ms: Cell<u64>` (poll_slideshow uses it) + persists; live tick/timeout not separately observed. |
+| SET-43 | Slideshow interval (`slideShowInterval`) | 1s | `slideshow_interval_ms` (Rune) | 1/3/5/10/30/60s | DONE (subset): viewer `s` toggles slideshow; `poll_slideshow` now returns redraw on tick; real-window 1000 ms interval advanced `5/10000` → `8/10000` in 2.4s with status `幻灯片: 播放中 · 1000 ms` (`/tmp/settings-slideshow.png`); transition animation still not wired. |
 | SET-44 | Slideshow transition (`slideShowTransition`) | 0 Slide | `slideshow_transition` (Rune) | Slide/Fade/None | PARTIAL: selector persists 3 modes; transition animation not wired. |
 | SET-45 | Navigator view mode (`navigatorViewMode`) | 0 Auto | `navigator_view_mode` (Rune) | Auto/Always/Hide | PARTIAL: selector persists 3 modes; navigator panel not wired. |
 | SET-46 | Navigator view size (`navigatorViewSize`) | 240 | `navigator_view_size` (Rune) | 160/240/320/400 | PARTIAL: selector persists 4 sizes; navigator panel not wired. |
@@ -159,7 +159,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-48 | Viewer background (`viewBackground`) | 0 default | `view_background` (Rune) | theme/black/grays/white | DONE: `settings-viewer-bg` wired + persists (`view_background:1`), restart label `黑色`; `/tmp/caption-bg-black.png` shows black canvas while caption strip stays outside image area. |
 | SET-49 | Auto-play video (`autoPlayVideo`) | true | `auto_play_video` (Rune) | auto play on open | PARTIAL: toggle persists; viewer open still manual play only. |
 | SET-50 | Loop video (`loopVideo`) | false | `video_loop` (Rune) | Player looping | PARTIAL: `settings-video-loop` wired + persists (`video_loop:true`), restart label `开`; `Player::set_looping` initialized/toggled; live looping playback frame not separately observed. |
-| SET-51 | External apps image/video (`externalApps`) | empty | `external_apps` (Rune) | default app mapping | PARTIAL: advanced tab editor TextEdit + 添加/清空 + list label; add verified persisted `/usr/bin/true` (`/tmp/b3.json`, screenshot `/tmp/settings-advanced-behavior.png`); `configured_external_program` feeds both `external-open` actions (env override first), runtime open-click proof not captured; single list shared image/video. |
+| SET-51 | External apps image/video (`externalApps`) | empty | `external_apps` (Rune) | default app mapping | DONE (subset): advanced editor TextEdit/添加/清空/list; add persisted `/usr/bin/true` (`/tmp/b3.json`, `/tmp/settings-advanced-behavior.png`); `configured_external_program` used by viewer `e` shortcut and external-open actions; real-window viewer `e` produced `ExternalOpen: spawned ...` in info panel (`/tmp/settings-external-open.png`); shared image/video list, env override first. |
 | SET-52 | Image search model (`imageSearch.model`) | 0 English | `image_search_model` (Rune) | default/multilingual model | PARTIAL: selector persists 默认(英文)/多语言(未下载)+explanatory label; multilingual model download/search not wired. |
 | SET-53 | Image search threshold (`imageSearch.thresholdIndex`) | 2 Standard | `image_search_threshold` (Rune) | similarity cutoff | PARTIAL: selector persists 4 cutoffs; semantic search still fixed cutoff. |
 | SET-54 | Similar-photo grouping threshold (`similarPhotos.groupingThresholdIndex`) | 1 Strict | `similar_group_threshold` (Rune) | grouping strictness | PARTIAL: selector persists 4 levels; similar scan grouping not wired. |
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Behavior pass 5: viewer `e` external-open runtime proof (`/tmp/settings-external-open.png`, status `ExternalOpen: spawned ...` via `/usr/bin/true`); slideshow `s` + interval fix: real-window 1000 ms advanced `5/10000` → `8/10000` (`/tmp/settings-slideshow.png`, `幻灯片: 播放中 · 1000 ms · 8/10000`); SET-43/SET-51 flip DONE (subsets). Counts **66 DONE / 121 PARTIAL / 23 MISSING / 2 DROP** (settings 25/46/0/0).
 - Behavior pass 4: calendar/person sort proven with asc/desc real-window screenshots (`/tmp/settings-sort-calendar-{asc,desc}.png`, `/tmp/settings-sort-people-{asc,desc}.png`); camera sort screenshots captured but card order not parsed (PARTIAL); grid fit modes captured (`/tmp/fit-{0,1,2}.png`, pixel diff counts above, kept PARTIAL); cache cleanup confirmation modal implemented/verified (`/tmp/settings-cache-confirm.png` → result `/tmp/settings-cache-clean-result.png`), SET-64 and CACHE-10 flip DONE. Counts **64 DONE / 123 PARTIAL / 23 MISSING / 2 DROP** (settings 23/48/0/0; cache 6/4/0).
 - `SET-*` — behavior pass 3: hover tooltip now observed (`/tmp/settings-behavior-hover2.png`; tree `1961751965990_.pic_hd.jpg · 3500×2333 · 图像`); advanced tab gained external-apps editor (add verified `/usr/bin/true`), cache clean button (`removed_files=0 kept=0`), backup/restore buttons (DB 78,151,680 B each, `/tmp/settings-backup-result.png`, `/tmp/settings-restore-result.png`). Counts **60 DONE / 127 PARTIAL / 23 MISSING / 2 DROP** (settings 20/51/0/0; cache 5/5/0).
 
