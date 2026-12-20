@@ -2081,6 +2081,8 @@ struct AppState {
     meta_rating: Cell<i64>,
     meta_title_edit: TextEdit,
     meta_description_edit: TextEdit,
+    meta_creator_edit: TextEdit,
+    meta_copyright_edit: TextEdit,
     xmp_auto_writeback: Cell<bool>,
     db_storage_dir: RefCell<Option<String>>,
     thumbnail_cache_dir: RefCell<Option<String>>,
@@ -2433,9 +2435,19 @@ fn open_metadata_dialog(state: &mut AppState) {
             state.meta_title_edit.text = db_title;
         }
         state.meta_description_edit.text = db_description;
+        state.meta_creator_edit.text = settings_extra_value(state, "default_creator");
+        state.meta_copyright_edit.text = settings_extra_value(state, "default_copyright");
         let rating = if db_rating > 0 { db_rating } else { state.records.borrow().get(state.selected_file.get()).and_then(|r| r.rating).unwrap_or(0) };
         state.meta_rating.set(rating);
         if let Ok(Some(path)) = lap_core::original_file_path(&db, file_id) {
+            if let Ok(Some(fields)) = lap_core::XmpSidecar::read_fields(&path) {
+                if let Some(creator) = fields.creator.filter(|v| !v.trim().is_empty()) {
+                    state.meta_creator_edit.text = creator;
+                }
+                if let Some(rights) = fields.rights.filter(|v| !v.trim().is_empty()) {
+                    state.meta_copyright_edit.text = rights;
+                }
+            }
             state.op_path = Rc::new(path);
         }
     }
@@ -2471,6 +2483,8 @@ fn run_metadata_dialog(state: &mut AppState) {
                 let mut fields = lap_core::XmpSidecar::read_fields(&image).ok().flatten().unwrap_or_default();
                 fields.rating = Some(state.meta_rating.get().clamp(0, 5) as u8);
                 fields.description = Some(state.meta_description_edit.text.clone());
+                fields.creator = Some(state.meta_creator_edit.text.clone()).filter(|v| !v.trim().is_empty());
+                fields.rights = Some(state.meta_copyright_edit.text.clone()).filter(|v| !v.trim().is_empty());
                 xmp_note = match lap_core::XmpSidecar::write_fields(&image, &fields) {
                     Ok(path) => format!(" xmp={path}"),
                     Err(error) => format!(" xmp_error={error}"),
@@ -3666,6 +3680,16 @@ fn lap_dialog(s: &AppState) -> El {
                 .child(
                     row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
                         .child(text_input(&s.meta_title_edit, TextStyle::new(12.0, 400.0)).w_full().label("输入标题").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_title_edit)),
+                )
+                .child(ui_label("作者（默认值来自搜索/元数据设置）", 11.0, 500.0, ui_muted()))
+                .child(
+                    row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_creator_edit, TextStyle::new(12.0, 400.0)).w_full().label("输入作者").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_creator_edit)),
+                )
+                .child(ui_label("版权", 11.0, 500.0, ui_muted()))
+                .child(
+                    row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_copyright_edit, TextStyle::new(12.0, 400.0)).w_full().label("输入版权").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_copyright_edit)),
                 )
                 .child(ui_label("描述", 11.0, 500.0, ui_muted()))
                 .child(
@@ -8784,6 +8808,7 @@ fn main() {
                         culling_flag: Some(1),
                         tags: vec!["Family".into(), "Trip & Fun".into()],
                         description: Some("Caption <roundtrip>".into()),
+                        ..Default::default()
                     };
                     let path = lap_core::XmpSidecar::write_fields(Path::new(image), &expected)?;
                     let reread = lap_core::XmpSidecar::read_fields(Path::new(image))?
@@ -10225,6 +10250,8 @@ fn main() {
             meta_rating: Cell::new(cli.meta_rating.unwrap_or(0)),
             meta_title_edit: TextEdit::new(cli.meta_title.clone().unwrap_or_default()),
             meta_description_edit: TextEdit::new(cli.meta_description.clone().unwrap_or_default()),
+            meta_creator_edit: TextEdit::new(String::new()),
+            meta_copyright_edit: TextEdit::new(String::new()),
             xmp_auto_writeback: Cell::new(xmp_default),
             db_storage_dir: RefCell::new(initial_db_dir),
             thumbnail_cache_dir: RefCell::new(initial_cache_dir),

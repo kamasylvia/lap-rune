@@ -11,14 +11,14 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 3. 查看器 | 5 | 10 | 0 | 0 |
 | 4. 搜索 | 2 | 4 | 0 | 0 |
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
-| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 28 | 43 | 0 | 0 |
+| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 30 | 41 | 0 | 0 |
 | 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 13 | 3 | 0 |
 | 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 13 | 19 | 6 | 0 |
 | 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 2 | 1 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
 | 12. 关于 / 更新 / 发布 | 1 | 3 | 0 | 2 |
-| **Total** | **72** | **125** | **13** | **2** |
+| **Total** | **74** | **123** | **13** | **2** |
 
 ## Per-batch gate (mandatory)
 
@@ -166,8 +166,8 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-55 | Face recognition enabled (`face.enabled`) | false | `face_enabled` (Rune) | enable face search | DONE (subset): toggle persists and gates people view; false shows `人脸识别已关闭（搜索设置中开启「启用人脸识别」）` (`/tmp/settings-face-off.png`), true shows `人物 2 Alice/Bob` (`/tmp/settings-face-on.png`); cluster threshold effect still PARTIAL. |
 | SET-56 | Face cluster threshold (`face.clusterThresholdIndex`) | 2 Medium | `face_cluster_threshold` (Rune) | cluster cutoff | PARTIAL: selector persists 4 levels; face scan threshold not wired. |
 | SET-57 | Import XMP sidecars (`importXmpSidecars`) | true | `import_xmp_sidecars` (Rune) | sidecar import | PARTIAL: toggle persists (`import_xmp_sidecars`); import pipeline still always-on; no gating wired. |
-| SET-58 | Default creator (`defaultCreator`) | `''` | `default_creator` (Rune) | metadata default | PARTIAL: TextEdit+apply persists `default_creator:"Rune Author"` verified; metadata dialog does not prefill yet (explanatory label). |
-| SET-59 | Default copyright (`defaultCopyright`) | `''` | `default_copyright` (Rune) | metadata default | PARTIAL: TextEdit+apply persists; metadata dialog does not prefill yet (explanatory label). |
+| SET-58 | Default creator (`defaultCreator`) | `''` | `default_creator` (Rune) | metadata default | DONE: settings value prefills metadata dialog (`输入作者 Default Author`, `/tmp/settings-metadata-defaults.png`) and save writes XMP `<dc:creator><rdf:Seq><rdf:li>Default Author</rdf:li></rdf:Seq></dc:creator>` to sidecar (fixture `/tmp/b9.db`, file 694 stem sidecar). |
+| SET-59 | Default copyright (`defaultCopyright`) | `''` | `default_copyright` (Rune) | metadata default | DONE: settings value prefills metadata dialog (`输入版权 Copyright Default`, `/tmp/settings-metadata-defaults.png`) and save writes XMP `<dc:rights><rdf:Alt><rdf:li xml:lang="x-default">Copyright Default</rdf:li></rdf:Alt></dc:rights>` to sidecar. |
 | SET-60 | XMP auto-write (Lap runtime `set_xmp_auto_write`) | false | `xmp_auto_writeback` (Rune) | write sidecar on edits | DONE: `settings-xmp`, fixture proof DB/sidecar + off unchanged. |
 | SET-61 | Viewer original preview (Rune-specific seam) | true | `viewer_original` | ffmpeg 1600px original preview | DONE: `settings-viewer-original`; `/tmp/lap-rune-viewer-zoom.png`. |
 | SET-62 | Storage DB path (`advanced.data_storage`) | app default | `db_storage_dir`, `library_path` | live DB switch | DONE: `settings-db-apply` live switch `/tmp/five-db-new/library.db` → 3 files; invalid path rejected; `/tmp/lap-rune-live-storage-switch.png`. |
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Behavior pass 8: metadata defaults wired — `XmpFields` gained `creator`/`rights` read/write (`dc:creator` Seq, `dc:rights` Alt); metadata dialog prefilled from XMP or settings `default_creator`/`default_copyright` (`/tmp/settings-metadata-defaults.png`), save through `--xmp` auto writeback wrote both tags into the canonical/stem sidecar (verified file 694 on `/tmp/b9.db`); SET-58/SET-59 DONE. Counts **74 DONE / 123 PARTIAL / 13 MISSING / 2 DROP** (settings 30/41/0/0).
 - Behavior pass 7: camera sort order parsed from screenshots (SET-20 DONE): asc vs count-desc card sequences above; counts **72 DONE / 125 PARTIAL / 13 MISSING / 2 DROP** (settings 28/43/0/0). No code change; binary remains `97605524ef` (bundle `c1141656`).
 - Behavior pass 6: semantic threshold applied to `nearest_embeddings` results (strict 0 / standard 93 results observed, `/tmp/settings-search-threshold-{0,2}.png`); `face_enabled` gates people view (off notice `/tmp/settings-face-off.png`, on `人物 2 Alice/Bob` `/tmp/settings-face-on.png`); SET-53 + SET-55 flip DONE, SEARCH-03/05 + AI-06 evidence updated. Counts **71 DONE / 126 PARTIAL / 13 MISSING / 2 DROP** (settings 27/44/0/0).
 - Checklist reconciliation (no code change): stale MISSING rows updated from prior implemented evidence: SHELL-08/GRID-08/SC-38 flip DONE; SEARCH-03/SEARCH-04/DLG-08/DLG-11/DLG-12/AI-06/META-02 flip PARTIAL; counts **69 DONE / 128 PARTIAL / 13 MISSING / 2 DROP** (212). Binary/code remains `8f9e001b46` (bundle sha `a2aeaf20...`).

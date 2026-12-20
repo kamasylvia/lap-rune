@@ -4274,6 +4274,8 @@ pub struct XmpFields {
     pub culling_flag: Option<u8>,
     pub tags: Vec<String>,
     pub description: Option<String>,
+    pub creator: Option<String>,
+    pub rights: Option<String>,
 }
 
 pub struct XmpSidecar;
@@ -4374,6 +4376,21 @@ impl XmpSidecar {
                 }
             }
         }
+        let tagged = |tag: &str| -> Option<String> {
+            let open = format!("<{tag}>");
+            let close_tag = format!("</{tag}>");
+            let start = xml.find(&open)? + open.len();
+            let rest = &xml[start..];
+            let end = rest.find(&close_tag)?;
+            let body = &rest[..end];
+            let li = body.find("<rdf:li")?;
+            let after = &body[li..];
+            let gt = after.find('>')?;
+            let close = after.find("</rdf:li>")?;
+            Some(unescape(after[gt + 1..close].trim()))
+        };
+        out.creator = tagged("dc:creator");
+        out.rights = tagged("dc:rights");
         if let Some(start) = xml.find("<dc:subject>") {
             let rest = &xml[start + "<dc:subject>".len()..];
             if let Some(end) = rest.find("</dc:subject>") {
@@ -4423,6 +4440,16 @@ impl XmpSidecar {
                 "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:description>",
                 escape(description)
             ));
+        }
+        if let Some(creator) = &fields.creator {
+            if !creator.trim().is_empty() {
+                body.push_str(&format!("<dc:creator><rdf:Seq><rdf:li>{}</rdf:li></rdf:Seq></dc:creator>", escape(creator)));
+            }
+        }
+        if let Some(rights) = &fields.rights {
+            if !rights.trim().is_empty() {
+                body.push_str(&format!("<dc:rights><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:rights>", escape(rights)));
+            }
         }
         if !fields.tags.is_empty() {
             body.push_str("<dc:subject><rdf:Bag>");
@@ -7210,6 +7237,8 @@ mod tests {
             culling_flag: Some(1),
             tags: vec!["旅行 & 美食".into(), "Trip & Fun".into()],
             description: Some("标题 <&>".into()),
+            creator: Some("Author".into()),
+            rights: Some("Copyright".into()),
         };
         let p1 = XmpSidecar::write_fields(&arw, &fields).unwrap();
         let p2 = XmpSidecar::write_fields(&jpg, &fields).unwrap();
