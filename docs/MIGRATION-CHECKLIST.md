@@ -13,12 +13,12 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
 | 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 30 | 41 | 0 | 0 |
 | 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 5 | 15 | 0 | 0 |
-| 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 16 | 21 | 0 | 1 |
+| 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 17 | 20 | 0 | 1 |
 | 9. 拖放 / 原生集成 | 1 | 5 | 0 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 3 | 0 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
 | 12. 关于 / 更新 / 发布 | 2 | 2 | 0 | 2 |
-| **Total** | **79** | **130** | **0** | **3** |
+| **Total** | **80** | **129** | **0** | **3** |
 
 ## Per-batch gate (mandatory)
 
@@ -227,7 +227,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SC-15 | `view.togglePlayback` | Space | DONE: Space toggles PlaybackState + Player; headless verified `playing=true`. |
 | SC-16 | `view.seekBackward/seekForward` | ,/. | DONE: `.`/`,` ±250ms verified `pos=500→0`. |
 | SC-17 | `view.cycleBackground` / `view.background*` | viewer keys | PARTIAL: background setting row; cycle hotkey missing. |
-| SC-18 | `view.cycleRawPreview` | viewer key | PARTIAL: viewer key `y` cycles `raw_preview_source` 0→1→2, persists (`/tmp/b14r.json` 2) and info line shows RAW预览 label; viewer image preview still uses single original-preview path, so source pixels not switched yet. |
+| SC-18 | `view.cycleRawPreview` | viewer key | DONE (subset): viewer `y` cycles/persists `raw_preview_source` 0→1→2 and now changes preview decode: 0 embedded thumbnail, 1 ffmpeg original 1600px preview, 2 brightened eq preview (`-bright` cache); real-window screenshots `/tmp/raw-preview-{0,1,2}.png` crop mean luminance 6.00 → 82.51 → 107.58; video unaffected. |
 | SC-19 | `view.toggleFullscreen` | viewer key | PARTIAL: fullscreen button+Escape; hotkey not fully verified. |
 | SC-20 | `file.rename` | F2 / Enter | DONE: rename dialog + typed rename proof DB/file updated. |
 | SC-21 | `file.moveTo` | ⇧⌘M | PARTIAL: toolbar Move + dialog; hotkey not verified. |
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Behavior pass 14: SC-18 DONE subset — `viewer_image_el` honors `raw_preview_source`: 0 embedded thumb, 1 rendered 1600px, 2 brightened ffmpeg eq preview with separate cache key; screenshots `/tmp/raw-preview-{0,1,2}.png` mean luminance 6.00/82.51/107.58. Counts **80 DONE / 129 PARTIAL / 0 MISSING / 3 DROP** (shortcuts 17/20/0/1).
 - Behavior pass 13: AI-05 PARTIAL — `image_search_model` selector + model file presence status; semantic worker loads multilingual model when selected and reports missing tokenizer error (`/tmp/settings-multilingual-model.png`, `/tmp/settings-multilingual-search-error.png`); SC-18 PARTIAL — viewer `y` cycles/persists `raw_preview_source` (JSON 2, `/tmp/settings-raw-preview-cycle.png`), image pixels still use same preview path. Counts **79 DONE / 130 PARTIAL / 0 MISSING / 3 DROP** (AI group 4/3/0/0).
 - Behavior pass 12: DLG-13 custom accent live effect — `theme_accent` row in 通用 (`settings-theme_accent`) cycles 5 accent hues, updates `ui_accent()` live and persists (`/tmp/b13.json` `theme_accent:1`, label 紫→蓝, `/tmp/settings-theme-accent.png`, 15,218 px diff vs before); DLG-13 DONE subset (full multicolor editor still limited). Counts **79 DONE / 129 PARTIAL / 1 MISSING / 3 DROP** (dialogs 5/15/0/0).
 - Behavior pass 11 / MISSING sweep: 8 remaining MISSING rows reclassified with exact blockers — DLG-13/15/16 PARTIAL (stored settings/no visual theme editor; metadata EXIF read-only; no startup recovery dialog), SC-18 PARTIAL (raw preview selector persists, cycle key unwired), SC-08 INTENTIONAL-DROP (Rune single-window), DND-02/05/06 PARTIAL (drop-in only; NSOpenPanel/IME owner manual; single-instance/OS associations owner-gated); AI-05 remains MISSING (no multilingual model/download). Counts **78 DONE / 130 PARTIAL / 1 MISSING / 3 INTENTIONAL-DROP** (212).

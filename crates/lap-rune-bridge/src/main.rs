@@ -3538,22 +3538,30 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
 
 fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f32) -> El {
     let db = s.db_path.borrow().clone();
+    let raw_source = settings_extra_value(s, "raw_preview_source").parse::<usize>().unwrap_or(0).min(2);
+    if raw_source == 0 && record.file_type != Some(2) && s.viewer_original_preview.get() {
+        *s.viewer_source.borrow_mut() = "缩略图(嵌入预览)".to_string();
+        return lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit);
+    }
     if let Ok(Some(path)) = lap_core::original_file_path(&db, record.id)
         && record.file_type != Some(2)
         && s.viewer_original_preview.get()
     {
         let mut cache = s.original_cache.borrow_mut();
-        let loaded = cache.entry(record.id).or_insert_with(|| {
+        let cache_key = if raw_source == 2 { record.id + 10_000_000 } else { record.id };
+        let loaded = cache.entry(cache_key).or_insert_with(|| {
             let mut hash: u64 = 0xcbf29ce484222325;
             for b in path.to_string_lossy().as_bytes() {
                 hash ^= *b as u64;
                 hash = hash.wrapping_mul(0x100000001b3);
             }
-            let preview = std::env::temp_dir().join(format!("lap-rune-preview-{}-{hash:x}.jpg", record.id));
+            let suffix = if raw_source == 2 { "-bright" } else { "" };
+            let preview = std::env::temp_dir().join(format!("lap-rune-preview-{}-{hash:x}{suffix}.jpg", record.id));
             if !preview.is_file() {
                 let ffmpeg = resource_ffmpeg(false).to_string_lossy().into_owned();
+                let vf = if raw_source == 2 { "scale=1600:-1:flags=fast_bilinear,eq=brightness=0.18:contrast=1.08" } else { "scale=1600:-1:flags=fast_bilinear" };
                 let _ = std::process::Command::new(ffmpeg)
-                    .args(["-y", "-loglevel", "error", "-i", &path.to_string_lossy(), "-vf", "scale=1600:-1:flags=fast_bilinear", "-frames:v", "1", "-q:v", "2", &preview.to_string_lossy()])
+                    .args(["-y", "-loglevel", "error", "-i", &path.to_string_lossy(), "-vf", vf, "-frames:v", "1", "-q:v", "2", &preview.to_string_lossy()])
                     .output();
             }
             if preview.is_file() {
@@ -3562,7 +3570,11 @@ fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f
             None
         });
         if let Some(image) = loaded {
-            *s.viewer_source.borrow_mut() = format!("原图解码(1600px) ← {}", path.display());
+            *s.viewer_source.borrow_mut() = if raw_source == 2 {
+                format!("提亮预览(1600px) ← {}", path.display())
+            } else {
+                format!("原图解码(1600px) ← {}", path.display())
+            };
             let mut e = rune::el().w(w).h(h).role("img");
             e = e.pixels_fit(image.pixels(), SurfaceFit::Fit);
             return e;
