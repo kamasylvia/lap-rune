@@ -11,14 +11,14 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 3. 查看器 | 5 | 10 | 0 | 0 |
 | 4. 搜索 | 2 | 4 | 0 | 0 |
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
-| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 27 | 44 | 0 | 0 |
+| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 28 | 43 | 0 | 0 |
 | 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 13 | 3 | 0 |
 | 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 13 | 19 | 6 | 0 |
 | 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 2 | 1 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
 | 12. 关于 / 更新 / 发布 | 1 | 3 | 0 | 2 |
-| **Total** | **71** | **126** | **13** | **2** |
+| **Total** | **72** | **125** | **13** | **2** |
 
 ## Per-batch gate (mandatory)
 
@@ -128,7 +128,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-17 | Tag sort (`tagSort`) | 0 name asc | `tag_sort` (Rune) | tag order | DONE: selector persists 4 modes; tag rail sorts by chosen mode (name asc/desc, count asc/desc); mode 1 real-window tree `酸奶 选中 小小张 媛媛 出片 tif` matches DB name-desc query; screenshot `/tmp/settings-behavior-tags-sorted.png`; fixture `/tmp/b2.json`. |
 | SET-18 | Location sort (`locationSort`) | 0 | `location_sort` (Rune) | location order | PARTIAL: selector persists 4 modes; Location view not migrated. |
 | SET-19 | Person sort (`personSort`) | 0 | `person_sort` (Rune) | person order | DONE: real-window people rail asc `Alice 2 个文件 · Bob 1 个文件` (`/tmp/settings-sort-people-asc.png`) vs desc `Bob 1 个文件 · Alice 2 个文件` (`/tmp/settings-sort-people-desc.png`); fixture `/private/tmp/settings-fixture.db`. |
-| SET-20 | Camera/lens sort (`cameraSort`) | 0 | `camera_sort` (Rune) | camera order | PARTIAL: selector persists 4 modes; camera/lens lists sort by name/count; screenshots captured `/tmp/settings-sort-camera-asc.png` and `/tmp/settings-sort-camera-count.png` (header `相机 5 · 镜头 16`), per-card order not yet parsed/proven. |
+| SET-20 | Camera/lens sort (`cameraSort`) | 0 | `camera_sort` (Rune) | camera order | DONE: real-window screenshots parsed — asc `/tmp/settings-sort-camera-asc.png`: camera cards `未知相机 34, Insta360 ONER.FixFrame 2, SONY 1, SONY ILCE-7CR 11641, SONY ILCE-7RM5 4000`; count-desc `/tmp/settings-sort-camera-count.png`: `SONY ILCE-7CR 11641, SONY ILCE-7RM5 4000, 未知相机 34, Insta360 2, SONY 1` and lenses `28-45mm 4833, Sony FE 24mm 2655, ----- 2326, 16-28mm 2010, 50mm 1626`; fixture `/private/tmp/lap-official-copy.db`. |
 | SET-21 | Show subfolder files (`showSubfolderFiles`) | false | `show_subfolder_files` (Rune) | include subfolder files | PARTIAL: toggle persists; subfolder file inclusion behavior not wired. |
 | SET-22 | Group RAW+JPEG (`groupRawJpegPairs`) | false | `group_raw_pairs` (Rune) | raw pairing display | PARTIAL: toggle persists (`group_raw_pairs`); raw_jpeg_pairs scan/index exists; grid pairing grouping still not wired. |
 | SET-23 | RAW pair display source (`rawPairDisplaySource`) | `jpeg` | `raw_pair_display_source` (Rune) | jpeg/raw when grouped | PARTIAL: selector persists JPEG/RAW; grid pairing display not wired. |
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Behavior pass 7: camera sort order parsed from screenshots (SET-20 DONE): asc vs count-desc card sequences above; counts **72 DONE / 125 PARTIAL / 13 MISSING / 2 DROP** (settings 28/43/0/0). No code change; binary remains `97605524ef` (bundle `c1141656`).
 - Behavior pass 6: semantic threshold applied to `nearest_embeddings` results (strict 0 / standard 93 results observed, `/tmp/settings-search-threshold-{0,2}.png`); `face_enabled` gates people view (off notice `/tmp/settings-face-off.png`, on `人物 2 Alice/Bob` `/tmp/settings-face-on.png`); SET-53 + SET-55 flip DONE, SEARCH-03/05 + AI-06 evidence updated. Counts **71 DONE / 126 PARTIAL / 13 MISSING / 2 DROP** (settings 27/44/0/0).
 - Checklist reconciliation (no code change): stale MISSING rows updated from prior implemented evidence: SHELL-08/GRID-08/SC-38 flip DONE; SEARCH-03/SEARCH-04/DLG-08/DLG-11/DLG-12/AI-06/META-02 flip PARTIAL; counts **69 DONE / 128 PARTIAL / 13 MISSING / 2 DROP** (212). Binary/code remains `8f9e001b46` (bundle sha `a2aeaf20...`).
 - Behavior pass 5: viewer `e` external-open runtime proof (`/tmp/settings-external-open.png`, status `ExternalOpen: spawned ...` via `/usr/bin/true`); slideshow `s` + interval fix: real-window 1000 ms advanced `5/10000` → `8/10000` (`/tmp/settings-slideshow.png`, `幻灯片: 播放中 · 1000 ms · 8/10000`); SET-43/SET-51 flip DONE (subsets). Counts **66 DONE / 121 PARTIAL / 23 MISSING / 2 DROP** (settings 25/46/0/0).
