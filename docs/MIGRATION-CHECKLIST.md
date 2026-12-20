@@ -13,12 +13,12 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
 | 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 30 | 41 | 0 | 0 |
 | 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 13 | 3 | 0 |
-| 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 14 | 19 | 5 | 0 |
+| 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 16 | 20 | 2 | 0 |
 | 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 2 | 1 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
 | 12. 关于 / 更新 / 发布 | 2 | 2 | 0 | 2 |
-| **Total** | **76** | **122** | **12** | **2** |
+| **Total** | **78** | **123** | **9** | **2** |
 
 ## Per-batch gate (mandatory)
 
@@ -216,10 +216,10 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SC-04 | `app.search` | ⌘/ | PARTIAL: `q`/toolbar opens search; ⌘/ not verified. |
 | SC-05 | `view.zoomIn/zoomOut` (thumbnails) | arrows/± | PARTIAL: grid size toolbar buttons, no full wheel/key matrix parity. |
 | SC-06 | `view.previous/next/first/last/pageUp/pageDown` | arrows/Home/End/Page | PARTIAL: viewer arrows/prev next; Home/End/Page not all verified. |
-| SC-07 | `view.quickPreview` | Space (content) | MISSING: Space toggles video playback in viewer; quick preview overlay not implemented. |
+| SC-07 | `view.quickPreview` | Space (content) | DONE (subset): Space in grid (dialog 0, viewer closed) opens selected file in viewer; real-window screenshot `/tmp/settings-quick-preview.png` shows viewer for file 694 at 100%; video Space playback remains. Uses full viewer rather than separate quick-preview overlay. |
 | SC-08 | `file.openNewWindow` | ⌘⏎ | MISSING. |
 | SC-09 | `file.openExternalApp` | ⇧⌘E | PARTIAL: toolbar `external-open`/env seam; shortcut not verified. |
-| SC-10 | `file.editImage` | ⌘E | MISSING. |
+| SC-10 | `file.editImage` | ⌘E | DONE: cmd+E opens metadata editor for selected file; real-window CGEvent cmd+E tree showed `编辑元数据` + `输入作者 Default Author`; screenshot `/tmp/settings-cmd-e-metadata.png`. Opens Lap Rune metadata dialog (no external image editor launch). |
 | SC-11 | `file.searchSimilar` | shortcut from Lap | PARTIAL: similar backend only; UI/hotkey missing. |
 | SC-12 | `meta.info` | shortcut from Lap | PARTIAL: info panel toggle button; hotkey not verified. |
 | SC-13 | `view.zoomFit`, `meta.rotate`, `meta.rotateCounterclockwise` | viewer keys | PARTIAL: zoom/rotate buttons + `0` reset; single rotate key verified? not full matrix. |
@@ -233,7 +233,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SC-21 | `file.moveTo` | ⇧⌘M | PARTIAL: toolbar Move + dialog; hotkey not verified. |
 | SC-22 | `file.copy/copyPath/paste` | ⌘C/⌥⌘C/⌘V | PARTIAL: clipboard/paste seam `--paste-text`; file copy/copyPath hotkeys missing. |
 | SC-23 | `file.reveal` | shortcut from Lap | PARTIAL: open external / external-open seam; reveal Finder path not fully verified. |
-| SC-24 | `file.refreshInfo` | shortcut from Lap | MISSING UI hotkey (backend seam exists). |
+| SC-24 | `file.refreshInfo` | shortcut from Lap | PARTIAL: cmd+R wired in `on_key` to `apply_filters` reload/refresh; no visible status/toast proof and no dedicated refresh info indicator yet. |
 | SC-25 | `file.trash` | ⌘⌫/Del | DONE: Delete opens trash/delete flow; sidecar move verified. |
 | SC-26 | `file.deletePermanently` | Lap shortcut | PARTIAL: permanent confirm button; dedicated hotkey not verified. |
 | SC-27 | `file.selectAll/selectNone/invertSelection` | ⌘A/⌘D/⌘I | PARTIAL: Cmd+A + Cmd-click/Shift-click verified; selectNone/invert missing. |
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Behavior pass 10: SC-07 Space grid opens viewer for selected file (`/tmp/settings-quick-preview.png`), SC-10 cmd+E opens metadata editor (`/tmp/settings-cmd-e-metadata.png`), SC-24 cmd+R calls apply_filters (kept PARTIAL, no visible proof). Counts **78 DONE / 123 PARTIAL / 9 MISSING / 2 DROP** (shortcuts 16/20/2/0).
 - Behavior pass 9: About links clickable (`about-repo` click → `链接状态: 链接已打开: https://github.com/kamasylvia/lap-rune (/usr/bin/true)`, `/tmp/settings-about-links.png`; Issues/Privacy same handler) and SC-02 font-scale shortcuts via on_key cmd+=/cmd-/cmd0 observed persisted 1.1→1.0→1.0 (`/tmp/b11.json`); META-02 + SC-02 updated (META-02 DONE subset, SC-02 DONE). Counts **76 DONE / 122 PARTIAL / 12 MISSING / 2 DROP** (shortcuts 14/19/5, about 2/2/0).
 - Behavior pass 8: metadata defaults wired — `XmpFields` gained `creator`/`rights` read/write (`dc:creator` Seq, `dc:rights` Alt); metadata dialog prefilled from XMP or settings `default_creator`/`default_copyright` (`/tmp/settings-metadata-defaults.png`), save through `--xmp` auto writeback wrote both tags into the canonical/stem sidecar (verified file 694 on `/tmp/b9.db`); SET-58/SET-59 DONE. Counts **74 DONE / 123 PARTIAL / 13 MISSING / 2 DROP** (settings 30/41/0/0).
 - Behavior pass 7: camera sort order parsed from screenshots (SET-20 DONE): asc vs count-desc card sequences above; counts **72 DONE / 125 PARTIAL / 13 MISSING / 2 DROP** (settings 28/43/0/0). No code change; binary remains `97605524ef` (bundle `c1141656`).

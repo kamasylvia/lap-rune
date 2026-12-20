@@ -1728,6 +1728,20 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.dialog_permanent_armed.set(false);
         return true;
     }
+    if ev.is_command('e') {
+        open_metadata_dialog(s);
+        return true;
+    }
+    if ev.is_command('r') {
+        apply_filters(s);
+        return true;
+    }
+    if !s.viewer_open.get() && s.dialog.get() == 0
+        && matches!(&ev.key, Key::Text(t) if t == " ")
+    {
+        s.viewer_open.set(true);
+        return true;
+    }
     if !s.viewer_open.get() && s.dialog.get() == 0 && !s.multi_selected.borrow().is_empty() {
         match &ev.key {
             Key::Delete | Key::Backspace => { lap_bulk_run(s, 4); return true; }
