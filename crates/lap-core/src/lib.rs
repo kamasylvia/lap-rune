@@ -154,6 +154,17 @@ pub struct FileRecord {
     pub is_favorite: bool,
     #[serde(default)]
     pub culling_flag: Option<i64>,
+    /// Capture-setting strings read as text from `afiles.e_*` (schema-dependent); absent on older schemas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_iso_speed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_exposure_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_f_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_focal_length: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_exposure_bias: Option<String>,
 }
 
 /// Read-only file query backend. Implemented by the host crate over rusqlite.
@@ -354,6 +365,22 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
         rating: row.get(9)?,
         is_favorite: row.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
         culling_flag: row.get(11)?,
+        e_iso_speed: cell_string(row, 12)?,
+        e_exposure_time: cell_string(row, 13)?,
+        e_f_number: cell_string(row, 14)?,
+        e_focal_length: cell_string(row, 15)?,
+        e_exposure_bias: cell_string(row, 16)?,
+    })
+}
+
+/// Text/integer/real cell as an optional string; NULL stays `None`.
+fn cell_string(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<String>> {
+    Ok(match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Null => None,
+        rusqlite::types::ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+        rusqlite::types::ValueRef::Integer(i) => Some(i.to_string()),
+        rusqlite::types::ValueRef::Real(f) => Some(f.to_string()),
+        rusqlite::types::ValueRef::Blob(b) => Some(String::from_utf8_lossy(b).into_owned()),
     })
 }
 
@@ -458,8 +485,13 @@ impl FileQueryBackend for SqliteFileQuery {
         let rating_expr = col_or("rating", "NULL");
         let favorite_expr = col_or("is_favorite", "NULL");
         let culling_expr = col_or("culling_flag", "NULL");
+        let iso_expr = col_or("e_iso_speed", "NULL");
+        let exposure_expr = col_or("e_exposure_time", "NULL");
+        let fnumber_expr = col_or("e_f_number", "NULL");
+        let focal_expr = col_or("e_focal_length", "NULL");
+        let bias_expr = col_or("e_exposure_bias", "NULL");
         let columns = format!(
-            "SELECT a.id, a.name, a.folder_id, f.album_id, t.thumb_key, a.file_type, a.width, a.height, a.taken_date, {rating_expr}, {favorite_expr}, {culling_expr}"
+            "SELECT a.id, a.name, a.folder_id, f.album_id, t.thumb_key, a.file_type, a.width, a.height, a.taken_date, {rating_expr}, {favorite_expr}, {culling_expr}, {iso_expr}, {exposure_expr}, {fnumber_expr}, {focal_expr}, {bias_expr}"
         );
         let mut clauses: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -758,10 +790,12 @@ impl FileInfoBackend for SqliteFileInfo {
         let rating = if cols.iter().any(|c| c == "rating") { "COALESCE(a.rating,0)" } else { "0" };
         let favorite = if cols.iter().any(|c| c == "is_favorite") { "CASE WHEN COALESCE(a.is_favorite,0) != 0 THEN 1 ELSE 0 END" } else { "0" };
         let culling = if cols.iter().any(|c| c == "culling_flag") { "a.culling_flag" } else { "NULL" };
+        let exif = |name: &str| if cols.iter().any(|c| c == name) { format!("a.{name}") } else { "NULL".to_string() };
+        let (iso, exposure, fnumber, focal, bias) = (exif("e_iso_speed"), exif("e_exposure_time"), exif("e_f_number"), exif("e_focal_length"), exif("e_exposure_bias"));
         let sql = format!(
             "SELECT a.id, a.name, a.folder_id, f.album_id, t.thumb_key, \
                     a.file_type, a.width, a.height, a.taken_date, \
-                    {rating}, {favorite}, {culling} \
+                    {rating}, {favorite}, {culling}, {iso}, {exposure}, {fnumber}, {focal}, {bias} \
              FROM afiles a \
              LEFT JOIN afolders f ON f.id = a.folder_id \
              LEFT JOIN athumbs t ON t.file_id = a.id \

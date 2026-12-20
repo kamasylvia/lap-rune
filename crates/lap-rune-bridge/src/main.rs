@@ -1671,6 +1671,7 @@ fn poll_slideshow(s: &mut AppState, clock: f64, tx: &mut Tx) {
             let count = s.records.borrow().len();
             if count > 0 {
                 s.selected_file.set((s.selected_file.get() + 1) % count);
+                s.slide_anim_at.set(clock);
             }
         }
         s.slideshow_next
@@ -2288,11 +2289,15 @@ struct AppState {
     settings_backup_edit: TextEdit,
     settings_restore_edit: TextEdit,
     hover_file: Cell<Option<i64>>,
+    grid_layout_cache: RefCell<Option<(u64, GridLayout)>>,
     viewer_wheel_accum: Cell<f32>,
     slideshow_playing: Cell<bool>,
     auto_advance: Cell<bool>,
     slideshow_interval_ms: Cell<u64>,
     slideshow_next: Cell<f64>,
+    /// Wall clock of the last slideshow auto-advance (slide/fade transition start) and the latest poll clock.
+    slide_anim_at: Cell<f64>,
+    clock_now: Cell<f64>,
     slideshow_ticks: Cell<u32>,
     video_muted: Cell<bool>,
     video_volume: Cell<f32>,
@@ -3815,6 +3820,35 @@ fn drag_out_item(state: &AppState, rec_id: i64) -> Option<rune::DragItem> {
     (count > 0).then_some(item)
 }
 
+/// Lap `formatCaptureSettingValue`: every number in the text is rounded to 2 decimals without
+/// trailing zeros (`1/50 s` stays `1/50 s`, `f/2.80` -> `f/2.8`, `35.0 mm` -> `35 mm`).
+fn format_capture_value(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let start_num = bytes[i].is_ascii_digit() || (bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit());
+        if !start_num {
+            out.push(value[i..].chars().next().unwrap_or_default());
+            i += value[i..].chars().next().map_or(1, |c| c.len_utf8());
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let mut seen_dot = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || (bytes[i] == b'.' && !seen_dot)) {
+            if bytes[i] == b'.' { seen_dot = true; }
+            i += 1;
+        }
+        let token = &value[start..i];
+        match token.parse::<f64>() {
+            Ok(n) if n.is_finite() => out.push_str(format!("{n:.2}").trim_end_matches('0').trim_end_matches('.')),
+            _ => out.push_str(token),
+        }
+    }
+    out
+}
+
 fn grid_gap(s: &AppState) -> f32 {
     match s.grid_spacing.get() { 0 => 6.0, 2 => 14.0, _ => 10.0 }
 }
@@ -3843,9 +3877,118 @@ fn lap_grid_cols(s: &AppState) -> usize {
     (((avail + gap) / (cell_w + gap)).floor() as usize).max(1)
 }
 
-fn lap_grid_tile(s: &AppState, i: usize) -> El {
-    let cw = s.grid_size.get();
-    let ch = cw - 26.0;
+/// Lap `grid.style`: 0 card (label row below), 1 tile (label strip overlaid), 2 justified
+/// (uniform-height rows packed by aspect), 3 masonry (shortest-column packing, y-windowed).
+fn grid_style(s: &AppState) -> usize {
+    settings_extra_value(s, "grid_style").parse::<usize>().unwrap_or(0).min(3)
+}
+
+fn grid_cell_h(s: &AppState) -> f32 {
+    match grid_style(s) {
+        0 | 2 => s.grid_size.get() - 26.0,
+        _ => s.grid_size.get(),
+    }
+}
+
+#[derive(Clone)]
+enum GridLayout {
+    /// Justified: (start index, len) per row.
+    Rows(Vec<(usize, usize)>),
+    /// Masonry: [x, y, w, h] per record plus total content height.
+    Masonry(Vec<[f32; 4]>, f32),
+}
+
+fn record_aspect(record: &FileRecord) -> f32 {
+    match (record.width, record.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (w as f32 / h as f32).clamp(0.5, 2.0),
+        _ => 1.0,
+    }
+}
+
+/// Layout for justified/masonry, cached per (style, size, cols, record span) so views reuse it.
+fn grid_layout(s: &AppState) -> GridLayout {
+    let style = grid_style(s);
+    let cols = lap_grid_cols(s);
+    let size = s.grid_size.get();
+    let gap = grid_gap(s);
+    let records = s.records.borrow();
+    let total = records.len();
+    let (first, last) = (records.first().map(|r| r.id), records.last().map(|r| r.id));
+    let mut key = style as u64 | ((size.to_bits() as u64) << 2) | ((cols as u64) << 40) | ((total as u64) << 48);
+    key ^= first.unwrap_or(0) as u64 ^ ((last.unwrap_or(0) as u64) << 16);
+    drop(records);
+    if let Some((cached_key, layout)) = s.grid_layout_cache.borrow().as_ref()
+        && *cached_key == key
+    {
+        return layout.clone();
+    }
+    let cell_h = grid_cell_h(s);
+    let layout = match style {
+        2 => {
+            let content_w = cols as f32 * size + (cols.saturating_sub(1)) as f32 * gap;
+            let mut rows: Vec<(usize, usize)> = Vec::new();
+            let mut start = 0;
+            let mut row_w = 0.0;
+            for (i, record) in s.records.borrow().iter().enumerate() {
+                let w = (cell_h * record_aspect(record)).clamp(cell_h * 0.6, cell_h * 2.2);
+                if i > start && row_w + gap + w > content_w {
+                    rows.push((start, i - start));
+                    start = i;
+                    row_w = 0.0;
+                }
+                row_w += if row_w > 0.0 { gap + w } else { w };
+            }
+            if start < total {
+                rows.push((start, total - start));
+            }
+            GridLayout::Rows(rows)
+        }
+        3 => {
+            let col_w = size;
+            let mut col_y = vec![0.0f32; cols.max(1)];
+            let mut placed = Vec::with_capacity(total);
+            for record in s.records.borrow().iter() {
+                let (c, y) = col_y
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)))
+                    .map(|(c, y)| (c, *y))
+                    .unwrap_or((0, 0.0));
+                let h = (col_w / record_aspect(record)).clamp(col_w * 0.5, col_w * 1.5);
+                placed.push([c as f32 * (col_w + gap), y, col_w, h]);
+                col_y[c] = y + h + gap;
+            }
+            let total_h = col_y.iter().cloned().fold(0.0, f32::max) - gap;
+            GridLayout::Masonry(placed, total_h.max(0.0))
+        }
+        _ => GridLayout::Rows(Vec::new()),
+    };
+    *s.grid_layout_cache.borrow_mut() = Some((key, layout.clone()));
+    layout
+}
+
+/// (cols, row_stride, total_rows) for the active style; scroll math shares these with the view.
+fn grid_metrics(s: &AppState) -> (usize, f32, usize) {
+    let cols = lap_grid_cols(s);
+    let stride = grid_cell_h(s) + grid_gap(s);
+    let total = s.records.borrow().len();
+    let total_rows = match grid_style(s) {
+        2 => match grid_layout(s) {
+            GridLayout::Rows(rows) => rows.len(),
+            _ => total.div_ceil(cols),
+        },
+        3 => match grid_layout(s) {
+            GridLayout::Masonry(_, total_h) => (total_h / stride).ceil() as usize,
+            _ => total.div_ceil(cols),
+        },
+        _ => total.div_ceil(cols),
+    };
+    (cols, stride, total_rows)
+}
+
+/// One grid tile at an explicit size; card keeps the label row under the thumbnail, the other
+/// styles fill the tile and overlay the label strip at the bottom.
+fn lap_grid_tile_sized(s: &AppState, i: usize, cw: f32, ch: f32, style: usize) -> El {
     let tile_radius = if s.grid_square_corners.get() { 0.0 } else { 12.0 };
     let records = s.records.borrow();
     let record = &records[i];
@@ -3858,7 +4001,7 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
     let mut tile = col()
         .key(format!("file-tile-{}", record.id))
         .size(cw, ch)
-        .padding(4.0)
+        .padding(if style == 0 { 4.0 } else { 0.0 })
         .gap(4.0)
         .radius(tile_radius)
         .clip_rounded(tile_radius)
@@ -3917,7 +4060,8 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
         })
         .drag_out(move |state: &AppState| drag_out_item(state, rec_id))
         .on_drag_end(drag_out_end);
-    tile = tile.child(lap_thumb_el(s, i, record.id, cw - 8.0, ch - 44.0, lap_grid_fit(s)).on_secondary_press(move |state: &mut AppState, _press, _tx: &mut Tx| {
+    let (thumb_w, thumb_h) = if style == 0 { (cw - 8.0, ch - 44.0) } else { (cw, ch) };
+    tile = tile.child(lap_thumb_el(s, i, record.id, thumb_w, thumb_h, lap_grid_fit(s)).on_secondary_press(move |state: &mut AppState, _press, _tx: &mut Tx| {
         state.selected_file.set(i);
         state.last_clicked.set(Some(i));
         state.context_file.set(Some(rec_id));
@@ -3927,8 +4071,20 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
     let badge_mode = settings_extra_value(s, "thumbnail_badge").parse::<usize>().unwrap_or(0);
     let ext = record.name.rsplit_once('.').map(|(_, e)| e.to_ascii_uppercase()).unwrap_or_default();
     let mut meta = row().gap(4.0).center_y().px(2.0).clip_rounded(0.0);
-    if badge_mode == 1 && !ext.is_empty() {
-        meta = meta.child(ui_label(ext.clone(), 9.5, 600.0, ui_muted()));
+    let badge_text = match badge_mode {
+        1 if !ext.is_empty() => ext.clone(),
+        2 => record.e_iso_speed.as_deref().map(|v| format!("ISO {}", format_capture_value(v))).unwrap_or_default(),
+        3 => record.e_exposure_time.as_deref().map(format_capture_value).unwrap_or_default(),
+        4 => {
+            let f = record.e_f_number.as_deref().map(format_capture_value).unwrap_or_default();
+            if f.is_empty() { String::new() } else if f.to_ascii_lowercase().starts_with("f/") { f } else { format!("f/{f}") }
+        }
+        5 => record.e_focal_length.as_deref().map(format_capture_value).unwrap_or_default(),
+        6 => record.e_exposure_bias.as_deref().map(format_capture_value).unwrap_or_default(),
+        _ => String::new(),
+    };
+    if !badge_text.is_empty() {
+        meta = meta.child(ui_label(badge_text, 9.5, 600.0, ui_muted()));
     }
     if record.rating.unwrap_or(0) > 0 {
         meta = meta.child(ui_label(format!("★ {}", record.rating.unwrap_or(0)), 10.5, 500.0, ui_accent()));
@@ -3948,7 +4104,19 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
     if !secondary_text.is_empty() {
         meta = meta.child(ui_label(secondary_text, 10.0, 400.0, ui_muted()));
     }
-    tile = tile.child(meta);
+    if style == 0 {
+        tile = tile.child(meta);
+    } else {
+        tile = tile.child(
+            row()
+                .absolute(0.0, (ch - 16.0).max(0.0))
+                .w(cw)
+                .h(16.0)
+                .px(4.0)
+                .fill(ui_side())
+                .child(meta),
+        );
+    }
     tile
 }
 
@@ -4406,7 +4574,7 @@ fn lap_dialog(s: &AppState) -> El {
                             *st.dialog_result.borrow_mut() = format!("缩略图圆角: {} 已保存", if st.grid_square_corners.get() { "直角" } else { "跟随主题" });
                             let _ = save_ui_state(st);
                         })))
-                        .child(settings_cycle_row(s, "网格样式", "grid_style", &["卡片", "平铺", "并排", "瀑布流"], "（已存储，当前仅标准网格）"))
+                        .child(settings_cycle_row(s, "网格样式", "grid_style", &["卡片", "平铺", "并排", "瀑布流"], ""))
                         .child(settings_cycle_row(s, "主标签", "grid_label_primary", &["无", "文件名"], ""))
                         .child(settings_cycle_row(s, "次标签", "grid_label_secondary", &["无", "名称", "尺寸"], ""))
                         .child(settings_cycle_row(s, "缩略图徽标", "thumbnail_badge", &["无", "文件格式", "ISO", "快门", "光圈", "焦距", "曝光"], "（当前仅星标/收藏徽标）"))
@@ -5975,13 +6143,13 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(lap_icon_btn("open-settings", "⚙", s.dialog.get() == 4, |state: &mut AppState, _tx| state.dialog.set(4)))
     };
 
-    // Thumbnail grid with real cached images.
-    let cell_h = s.grid_size.get() - 26.0;
+    // Thumbnail grid with real cached images; rows are uniform-height for every style
+    // (masonry packs columns and windows by y band) so the 12-row scroll window stays valid.
+    let style = grid_style(s);
+    let cell_h = grid_cell_h(s);
     let gap = grid_gap(s);
-    let row_stride = cell_h + gap;
-    let cols = lap_grid_cols(s);
+    let (cols, row_stride, total_rows) = grid_metrics(s);
     let total = s.records.borrow().len();
-    let total_rows = total.div_ceil(cols);
     let scroll_row = if s.scroll_y > 0.0 && !s.window_mode {
         ((s.scroll_y / row_stride).floor() as usize).min(total_rows.saturating_sub(1))
     } else {
@@ -6007,16 +6175,45 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .h((window_start as f32 * row_stride - gap).max(0.0)),
         );
     }
-    for r in window_start..window_end {
-        let mut row_el = row().key(format!("file-row-{r}")).w_full().gap(gap);
-        for c in 0..cols {
-            let i = r * cols + c;
-            if i >= total {
-                break;
+    match style {
+        2 => {
+            let GridLayout::Rows(layout_rows) = grid_layout(s) else { unreachable!("justified layout") };
+            let row_h = cell_h;
+            for (r, &(start, len)) in layout_rows.iter().enumerate().skip(window_start).take(window_end - window_start) {
+                let mut row_el = row().key(format!("file-row-{r}")).w_full().h(row_h).gap(gap);
+                for i in start..start + len {
+                    let w = (row_h * record_aspect(&s.records.borrow()[i])).clamp(row_h * 0.6, row_h * 2.2);
+                    row_el = row_el.child(lap_grid_tile_sized(s, i, w, row_h, style));
+                }
+                grid = grid.child(row_el);
             }
-            row_el = row_el.child(lap_grid_tile(s, i));
         }
-        grid = grid.child(row_el);
+        3 => {
+            let GridLayout::Masonry(placed, _) = grid_layout(s) else { unreachable!("masonry layout") };
+            let band_top = window_start as f32 * row_stride;
+            let band_h = GRID_WINDOW_ROWS as f32 * row_stride;
+            let mut band = rune::el().key(format!("grid-masonry-band-{window_start}")).w_full().h(band_h).clip_rounded(0.0);
+            for (i, &[x, y, w, h]) in placed.iter().enumerate() {
+                if y + h <= band_top || y >= band_top + band_h {
+                    continue;
+                }
+                band = band.child(lap_grid_tile_sized(s, i, w, h, style).absolute(x, y - band_top));
+            }
+            grid = grid.child(band);
+        }
+        _ => {
+            for r in window_start..window_end {
+                let mut row_el = row().key(format!("file-row-{r}")).w_full().gap(gap);
+                for c in 0..cols {
+                    let i = r * cols + c;
+                    if i >= total {
+                        break;
+                    }
+                    row_el = row_el.child(lap_grid_tile_sized(s, i, s.grid_size.get(), cell_h, style));
+                }
+                grid = grid.child(row_el);
+            }
+        }
     }
     if window_end < total_rows {
         grid = grid.child(
@@ -6141,6 +6338,9 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .on_drag_end(drag_out_end)
                     .scale(s.viewer_zoom.get())
                     .rotate((s.viewer_rotate.get() as f32).to_radians());
+                if let Some((dx, alpha)) = slide_transition_fx(s, box_w) {
+                    img = img.group_opacity(alpha, alpha).transform_matrix([1.0, 0.0, 0.0, 1.0, dx, 0.0]);
+                }
                 canvas = canvas.child(img);
                 source_label = label;
             }
@@ -7727,7 +7927,35 @@ fn run_migration_job(service: LapService, status: Rc<RefCell<String>>) {
     }
 }
 
+/// Duration of the slideshow slide/fade transition in seconds.
+const SLIDE_ANIM_S: f64 = 0.3;
+
+/// Lap `slideShowTransition` applied when a slideshow auto-advances: 0 slide (new image
+/// enters from the right), 1 fade (opacity ramp), 2 none. Returns `(translate_x, alpha)`
+/// while the transition is in flight.
+fn slide_transition_fx(s: &AppState, box_w: f32) -> Option<(f32, f32)> {
+    if !s.slideshow_playing.get() {
+        return None;
+    }
+    let t = ((s.clock_now.get() - s.slide_anim_at.get()) / SLIDE_ANIM_S).clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return None;
+    }
+    // Ease-out cubic.
+    let e = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+    match settings_extra_value(s, "slideshow_transition").parse::<usize>().unwrap_or(0) {
+        0 => Some(((1.0 - e) as f32 * box_w, 1.0)),
+        1 => Some((0.0, e as f32)),
+        _ => None,
+    }
+}
+
 fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
+    s.clock_now.set(clock);
+    if clock - s.slide_anim_at.get() < SLIDE_ANIM_S {
+        tx.wake_after(Duration::from_millis(16));
+        return true;
+    }
     if let Some(job) = &s.job
         && !job.is_finished()
     {
@@ -7775,8 +8003,7 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
             }
         }
         if s.view_mode.get() == 0 && s.screen_mode.get() == 0 && !s.viewer_open.get() {
-            let stride = s.grid_size.get() - 26.0 + grid_gap(s);
-            let total_rows = s.records.borrow().len().div_ceil(lap_grid_cols(s));
+            let (_, stride, total_rows) = grid_metrics(s);
             let start = s.grid_top_row.get();
             let end = (start + GRID_WINDOW_ROWS).min(total_rows);
             let visible_row = ((offset.max(0.0) / stride.max(1.0)).floor() as usize).min(total_rows.saturating_sub(1));
@@ -10878,12 +11105,15 @@ fn main() {
             settings_backup_edit: TextEdit::new("/tmp/lap-rune-backup".to_string()),
             settings_restore_edit: TextEdit::new("/tmp/lap-rune-backup".to_string()),
             hover_file: Cell::new(None),
+            grid_layout_cache: RefCell::new(None),
             viewer_wheel_accum: Cell::new(0.0),
             slideshow_playing: Cell::new(false),
             auto_advance: Cell::new(true),
             slideshow_interval_ms: Cell::new(slideshow_interval_ms),
             slideshow_next: Cell::new(0.0),
             slideshow_ticks: Cell::new(0),
+            slide_anim_at: Cell::new(-1.0e9),
+            clock_now: Cell::new(0.0),
             video_muted: Cell::new(video_muted_init),
             video_volume: Cell::new(video_volume_init),
             fullscreen: Cell::new(false),
