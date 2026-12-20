@@ -3514,7 +3514,9 @@ fn lap_thumb_el(s: &AppState, index: usize, record_id: i64, w: f32, h: f32, fit:
     let thumb_paths = s.thumb_paths.borrow();
     if let Some(path) = thumb_paths.get(index).and_then(|path| path.as_ref()) {
         let candidate = if path.is_file() { path.clone() } else { path.with_extension("png") };
-        let image = s.image_cache.file_scaled(&candidate, 400.0, 2.0);
+        // Lap `thumbnailSize`: the longest side the grid asks the thumbnail cache for (256/512/1024).
+        let quality_px = thumbnail_quality_px(s);
+        let image = s.image_cache.file_scaled(&candidate, quality_px / 2.0, 2.0);
         return e.pixels_fit(image.pixels(), fit);
     }
     if !s.images.is_empty() {
@@ -3523,6 +3525,52 @@ fn lap_thumb_el(s: &AppState, index: usize, record_id: i64, w: f32, h: f32, fit:
     }
     e = e.center().child(ui_label("▨", 28.0, 400.0, ui_muted()));
     e
+}
+
+/// Lap `thumbnailSize` → longest decoded side in device px (default 512). Rasters are never
+/// upscaled, so 1024 only shows once the cache holds larger thumbnails.
+fn thumbnail_quality_px(s: &AppState) -> f32 {
+    match settings_extra_value(s, "thumbnail_quality").as_str() {
+        "0" => 256.0,
+        "1" => 512.0,
+        _ => 1024.0,
+    }
+}
+
+/// Lap `imageFitMode` `shrink`: fit the viewer box but never enlarge past actual pixels
+/// (1 image px per device px, 2 device px per point); `fit` keeps the full `w`×`h` box.
+fn viewer_fit_box(s: &AppState, record: &FileRecord, w: f32, h: f32) -> (f32, f32) {
+    if settings_extra_value(s, "image_fit_mode") != "1" {
+        return (w, h);
+    }
+    let (Some(nw), Some(nh)) = (record.width, record.height) else { return (w, h) };
+    if nw == 0 || nh == 0 {
+        return (w, h);
+    }
+    let scale = (w / nw as f32).min(h / nh as f32).min(0.5);
+    (nw as f32 * scale, nh as f32 * scale)
+}
+
+/// OS drag-out payload for a grid tile (Lap DND drag-out): every multi-selected record when the
+/// tile is part of the selection, else that record; `None` when no file resolves on disk.
+fn drag_out_item(state: &AppState, rec_id: i64) -> Option<rune::DragItem> {
+    let multi = state.multi_selected.borrow();
+    let ids: Vec<i64> = if multi.contains(&rec_id) && multi.len() > 1 {
+        state.records.borrow().iter().filter(|r| multi.contains(&r.id)).map(|r| r.id).collect()
+    } else {
+        vec![rec_id]
+    };
+    drop(multi);
+    let db = state.db_path.borrow().clone();
+    let mut item = rune::DragItem::new();
+    let mut count = 0usize;
+    for id in ids {
+        if let Ok(Some(path)) = lap_core::original_file_path(&db, id) {
+            item = item.file(path);
+            count += 1;
+        }
+    }
+    (count > 0).then_some(item)
 }
 
 fn grid_gap(s: &AppState) -> f32 {
@@ -3624,6 +3672,17 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
             state.viewer_favorite.set(rec_fav);
             state.viewer_rating.set(rec_rating);
             state.viewer_culling.set(rec_culling);
+        })
+        .drag_out(move |state: &AppState| drag_out_item(state, rec_id))
+        .on_drag_end(move |state: &mut AppState, outcome: rune::DragOutcome, _tx: &mut Tx| {
+            *state.external_open_status.borrow_mut() = match outcome {
+                rune::DragOutcome::Copied => "DragOut: 已复制到目标".to_string(),
+                rune::DragOutcome::Moved => "DragOut: 已移动到目标".to_string(),
+                rune::DragOutcome::Linked => "DragOut: 已创建替身".to_string(),
+                rune::DragOutcome::Escaped => "DragOut: 已取消 (Esc)".to_string(),
+                rune::DragOutcome::NotAccepted => "DragOut: 目标不接受".to_string(),
+                _ => "DragOut: 已取消".to_string(),
+            };
         });
     tile = tile.child(lap_thumb_el(s, i, record.id, cw - 8.0, ch - 44.0, lap_grid_fit(s)).on_secondary_press(move |state: &mut AppState, _press, _tx: &mut Tx| {
         state.selected_file.set(i);
@@ -4080,7 +4139,7 @@ fn lap_dialog(s: &AppState) -> El {
                 1 => {
                     body = body
                         .child(ui_label("缩略图", 11.0, 700.0, ui_muted()))
-                        .child(settings_cycle_row(s, "缩略图清晰度", "thumbnail_quality", &["256 px", "512 px", "1024 px"], "（缓存仍为256px缩略图）"))
+                        .child(settings_cycle_row(s, "缩略图清晰度", "thumbnail_quality", &["256 px", "512 px", "1024 px"], "（按此最长边解码缓存缩略图）"))
                         .child(settings_row("缩略图大小", lap_pill("settings-thumb-size", format!("{:.0} px", s.grid_size.get()), s.grid_size.get() > 210.0, |st: &mut AppState, _| {
                             let sizes = [150.0f32, 210.0, 270.0, 330.0];
                             let cur = st.grid_size.get();
@@ -5814,7 +5873,8 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     canvas = canvas.child(p);
                 }
             } else {
-                let mut img = viewer_image_el(s, record, idx, 760.0, 520.0);
+                let (box_w, box_h) = viewer_fit_box(s, record, 760.0, 520.0);
+                let mut img = viewer_image_el(s, record, idx, box_w, box_h);
                 img = img
                     .scale(s.viewer_zoom.get())
                     .rotate((s.viewer_rotate.get() as f32).to_radians());
