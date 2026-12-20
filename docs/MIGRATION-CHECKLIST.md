@@ -11,14 +11,14 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 3. 查看器 | 5 | 10 | 0 | 0 |
 | 4. 搜索 | 2 | 4 | 0 | 0 |
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
-| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 25 | 46 | 0 | 0 |
+| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 27 | 44 | 0 | 0 |
 | 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 13 | 3 | 0 |
 | 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 13 | 19 | 6 | 0 |
 | 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 2 | 1 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
 | 12. 关于 / 更新 / 发布 | 1 | 3 | 0 | 2 |
-| **Total** | **69** | **128** | **13** | **2** |
+| **Total** | **71** | **126** | **13** | **2** |
 
 ## Per-batch gate (mandatory)
 
@@ -85,9 +85,9 @@ Every UI/parity batch must: (1) update the affected rows in this file with curre
 |---|---|---|---|
 | SEARCH-01 | `Search` view / `search` command | DONE | real text input + `search_file_ids` LIKE name/title/desc/tags; scripted `00002` → `Results: 1`; `/tmp/lap-rune-search.png`. |
 | SEARCH-02 | Semantic/CLIP search | DONE | async `SemanticSearchJob` worker, progress/cancel controls; verified `搜索中…`/`取消`, done 200 results `#1 0.307 LTM03190.ARW`; `/tmp/lap-rune-semantic-search.png`. Caveat: cancel only discards after inference returns. |
-| SEARCH-03 | `settings.imageSearch.model/thresholdIndex` | PARTIAL | 搜索 tab model selector (English/multilingual-unavailable) + threshold selector persist via `settings_extra`; single bundled text model; threshold not yet applied to semantic results; multilingual download/search missing. |
+| SEARCH-03 | `settings.imageSearch.model/thresholdIndex` | PARTIAL | 搜索 tab model selector (English/multilingual-unavailable) + threshold selector persist; threshold now filters semantic results: strict threshold 0 → `语义搜索: 0 个结果` (`/tmp/settings-search-threshold-0.png`), standard 2 → `语义搜索: 93 个结果` (`/tmp/settings-search-threshold-2.png`) on official-copy fixture; multilingual download/search still missing. |
 | SEARCH-04 | `similarPhotos` grouping threshold | PARTIAL | 搜索 tab `similar_group_threshold` selector persists (严格/标准/宽松/极宽松); similar scan backend exists; grouping UI/effect not wired. |
-| SEARCH-05 | face recognition toggle/threshold | PARTIAL | face detection/embedding/scan jobs (`det_500m`, `w600k_mbf`) + storage; no `face.enabled`/cluster threshold settings UI. |
+| SEARCH-05 | face recognition toggle/threshold | PARTIAL | face detection/embedding/scan jobs + storage; `face_enabled` selector/gating wired (false → people view `人脸识别已关闭...`, `/tmp/settings-face-off.png`; true → `人物 2 Alice/Bob`, `/tmp/settings-face-on.png`); cluster threshold selector persists but has no clustering effect yet. |
 | SEARCH-06 | Smart/arbitrary query rules | PARTIAL | FileFilter subset; arbitrary `SmartQueryParams` rule DSL documented gap (`#4/#5`, `command-inventory.md`). |
 
 ## 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机
@@ -161,9 +161,9 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-50 | Loop video (`loopVideo`) | false | `video_loop` (Rune) | Player looping | PARTIAL: `settings-video-loop` wired + persists (`video_loop:true`), restart label `开`; `Player::set_looping` initialized/toggled; live looping playback frame not separately observed. |
 | SET-51 | External apps image/video (`externalApps`) | empty | `external_apps` (Rune) | default app mapping | DONE (subset): advanced editor TextEdit/添加/清空/list; add persisted `/usr/bin/true` (`/tmp/b3.json`, `/tmp/settings-advanced-behavior.png`); `configured_external_program` used by viewer `e` shortcut and external-open actions; real-window viewer `e` produced `ExternalOpen: spawned ...` in info panel (`/tmp/settings-external-open.png`); shared image/video list, env override first. |
 | SET-52 | Image search model (`imageSearch.model`) | 0 English | `image_search_model` (Rune) | default/multilingual model | PARTIAL: selector persists 默认(英文)/多语言(未下载)+explanatory label; multilingual model download/search not wired. |
-| SET-53 | Image search threshold (`imageSearch.thresholdIndex`) | 2 Standard | `image_search_threshold` (Rune) | similarity cutoff | PARTIAL: selector persists 4 cutoffs; semantic search still fixed cutoff. |
+| SET-53 | Image search threshold (`imageSearch.thresholdIndex`) | 2 Standard | `image_search_threshold` (Rune) | similarity cutoff | DONE: selector persists 4 cutoffs and filters semantic results (`>= [0.32,0.29,0.26,0.255]`); real-window fixture query 人像: strict 0 → `语义搜索: 0 个结果` (`/tmp/settings-search-threshold-0.png`), standard 2 → `语义搜索: 93 个结果` (`/tmp/settings-search-threshold-2.png`). |
 | SET-54 | Similar-photo grouping threshold (`similarPhotos.groupingThresholdIndex`) | 1 Strict | `similar_group_threshold` (Rune) | grouping strictness | PARTIAL: selector persists 4 levels; similar scan grouping not wired. |
-| SET-55 | Face recognition enabled (`face.enabled`) | false | `face_enabled` (Rune) | enable face search | PARTIAL: toggle wired + persisted (`face_enabled:"true"` in `/tmp/settings-tabs.json`); face scan/search gating not wired yet. |
+| SET-55 | Face recognition enabled (`face.enabled`) | false | `face_enabled` (Rune) | enable face search | DONE (subset): toggle persists and gates people view; false shows `人脸识别已关闭（搜索设置中开启「启用人脸识别」）` (`/tmp/settings-face-off.png`), true shows `人物 2 Alice/Bob` (`/tmp/settings-face-on.png`); cluster threshold effect still PARTIAL. |
 | SET-56 | Face cluster threshold (`face.clusterThresholdIndex`) | 2 Medium | `face_cluster_threshold` (Rune) | cluster cutoff | PARTIAL: selector persists 4 levels; face scan threshold not wired. |
 | SET-57 | Import XMP sidecars (`importXmpSidecars`) | true | `import_xmp_sidecars` (Rune) | sidecar import | PARTIAL: toggle persists (`import_xmp_sidecars`); import pipeline still always-on; no gating wired. |
 | SET-58 | Default creator (`defaultCreator`) | `''` | `default_creator` (Rune) | metadata default | PARTIAL: TextEdit+apply persists `default_creator:"Rune Author"` verified; metadata dialog does not prefill yet (explanatory label). |
@@ -269,7 +269,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | AI-03 | CLIP image/text embed + nearest search + similar scan | DONE | `ort` CLIP 512 dims, similar top `1-2:0.9987`, nearest search results verified; async semantic UI `/tmp/lap-rune-semantic-search.png`. |
 | AI-04 | Face detect/embed (RetinaFace + MobileFaceNet) + storage | DONE | face self-match 1.0000 vs other 0.7638; `embeds`/`faces` storage; background job + cancel seams. |
 | AI-05 | Multilingual image-search model download | MISSING | only English text model bundled; no multilingual selector/download UI or live download proof. |
-| AI-06 | Image search / similar / face threshold settings UI | PARTIAL | 搜索 tab renders model/similarity/similar-group/face-enabled/face-cluster selectors and persists all (`/tmp/settings-tabs.json` example face_enabled:true); threshold/limit effects on scan/search not wired yet. |
+| AI-06 | Image search / similar / face threshold settings UI | PARTIAL | 搜索 tab selectors persist all; image similarity threshold now filters semantic results (strict 0 vs standard 93 results, `/tmp/settings-search-threshold-{0,2}.png`); face_enabled gates people view (`/tmp/settings-face-{off,on}.png`); similar-group/face-cluster thresholds still no scan effect, multilingual model missing. |
 | AI-07 | AI indexing counts / background jobs | PARTIAL | AI-indexed counts + jobs (`--job-ai-embed`/`--job-face-index`) wired; full job center/cancel progress UI minimal. |
 
 ## 11. 缩略图 / 缓存 / 维护 / 导入 / 备份
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Behavior pass 6: semantic threshold applied to `nearest_embeddings` results (strict 0 / standard 93 results observed, `/tmp/settings-search-threshold-{0,2}.png`); `face_enabled` gates people view (off notice `/tmp/settings-face-off.png`, on `人物 2 Alice/Bob` `/tmp/settings-face-on.png`); SET-53 + SET-55 flip DONE, SEARCH-03/05 + AI-06 evidence updated. Counts **71 DONE / 126 PARTIAL / 13 MISSING / 2 DROP** (settings 27/44/0/0).
 - Checklist reconciliation (no code change): stale MISSING rows updated from prior implemented evidence: SHELL-08/GRID-08/SC-38 flip DONE; SEARCH-03/SEARCH-04/DLG-08/DLG-11/DLG-12/AI-06/META-02 flip PARTIAL; counts **69 DONE / 128 PARTIAL / 13 MISSING / 2 DROP** (212). Binary/code remains `8f9e001b46` (bundle sha `a2aeaf20...`).
 - Behavior pass 5: viewer `e` external-open runtime proof (`/tmp/settings-external-open.png`, status `ExternalOpen: spawned ...` via `/usr/bin/true`); slideshow `s` + interval fix: real-window 1000 ms advanced `5/10000` → `8/10000` (`/tmp/settings-slideshow.png`, `幻灯片: 播放中 · 1000 ms · 8/10000`); SET-43/SET-51 flip DONE (subsets). Counts **66 DONE / 121 PARTIAL / 23 MISSING / 2 DROP** (settings 25/46/0/0).
 - Behavior pass 4: calendar/person sort proven with asc/desc real-window screenshots (`/tmp/settings-sort-calendar-{asc,desc}.png`, `/tmp/settings-sort-people-{asc,desc}.png`); camera sort screenshots captured but card order not parsed (PARTIAL); grid fit modes captured (`/tmp/fit-{0,1,2}.png`, pixel diff counts above, kept PARTIAL); cache cleanup confirmation modal implemented/verified (`/tmp/settings-cache-confirm.png` → result `/tmp/settings-cache-clean-result.png`), SET-64 and CACHE-10 flip DONE. Counts **64 DONE / 123 PARTIAL / 23 MISSING / 2 DROP** (settings 23/48/0/0; cache 6/4/0).

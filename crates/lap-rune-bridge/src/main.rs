@@ -4271,6 +4271,12 @@ fn lap_search_view(s: &AppState) -> El {
                 }
                 let model = resource_models_dir().join("text_model.onnx");
                 let tokenizer = resource_models_dir().join("tokenizer.json");
+                let threshold = match settings_extra_value(st, "image_search_threshold").parse::<usize>().unwrap_or(2) {
+                    0 => 0.32,
+                    1 => 0.29,
+                    2 => 0.26,
+                    _ => 0.255,
+                };
                 let job = std::sync::Arc::new(std::sync::Mutex::new(SemanticSearchJob {
                     running: true,
                     query: text.clone(),
@@ -4282,7 +4288,11 @@ fn lap_search_view(s: &AppState) -> El {
                 *st.semantic_job.borrow_mut() = Some(job.clone());
                 std::thread::spawn(move || {
                     let result = ai::embed_text_clip(&model, &tokenizer, &text)
-                        .and_then(|embed| lap_core::nearest_embeddings(&db, &embed, 200).map_err(|e| e.to_string()));
+                        .and_then(|embed| lap_core::nearest_embeddings(&db, &embed, 200).map_err(|e| e.to_string()))
+                        .map(|mut scored| {
+                            scored.retain(|(_, score)| *score >= threshold);
+                            scored
+                        });
                     let mut g = job.lock().unwrap();
                     if g.cancelled {
                         g.message = "语义搜索已取消".to_string();
@@ -4488,6 +4498,10 @@ fn lap_screen_view(s: &AppState) -> El {
             col().key("calendar-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(8.0).fill(ui_main()).child(header).child(weekdays).child(grid)
         }
         2 => {
+            if settings_extra_value(s, "face_enabled") != "true" {
+                return col().key("people-view").w_full().grow(1.0).center()
+                    .child(ui_label("人脸识别已关闭（搜索设置中开启「启用人脸识别」）", 14.0, 500.0, ui_muted()));
+            }
             let mut people = lap_core::SqlitePersonQuery::new(&db).list_people().unwrap_or_default();
             let mode = settings_extra_value(s, "person_sort").parse::<usize>().unwrap_or(0);
             people.sort_by(|a, b| match mode {
