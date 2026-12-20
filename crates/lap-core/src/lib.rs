@@ -2691,6 +2691,21 @@ pub fn nearest_faces(
     Ok(scores)
 }
 
+/// Stored `afiles.embeds` for one file; `None` when the file has no embedding yet.
+pub fn file_embedding(db_path: &std::path::Path, file_id: i64) -> Result<Option<Vec<f32>>, String> {
+    let conn = read_only_conn(db_path)?;
+    let row = conn.query_row(
+        "SELECT embeds FROM afiles WHERE id = ?1 AND embeds IS NOT NULL",
+        [file_id],
+        |r| r.get::<_, Vec<u8>>(0),
+    );
+    match row {
+        Ok(blob) => Ok(Some(embedding_from_blob(&blob))),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(format!("load embedding for file {file_id}: {e}")),
+    }
+}
+
 /// Nearest existing embeddings by cosine similarity (descending).
 pub fn nearest_embeddings(
     db_path: &std::path::Path,

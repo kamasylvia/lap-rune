@@ -1786,6 +1786,75 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    // Lap file.copy / file.copyPath / file.paste: ⌘C copies the selection, ⌥⌘C puts its paths on the
+    // system clipboard, ⌘V pastes (imports a copy) into the current folder.
+    if ev.is_command('c') && !s.viewer_open.get() && s.dialog.get() == 0 {
+        let ids = lap_bulk_ids(s);
+        if ev.mods.alt {
+            let db = s.db_path.borrow().clone();
+            let text = ids.iter().filter_map(|id| lap_core::original_file_path(&db, *id).ok().flatten())
+                .map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");
+            tx.copy(text);
+            *s.external_open_status.borrow_mut() = format!("CopyPath: 已复制 {} 个路径", ids.len());
+        } else {
+            *s.clipboard_file_ids.borrow_mut() = ids.clone();
+            *s.external_open_status.borrow_mut() = format!("Copy: 已复制 {} 个文件", ids.len());
+        }
+        return true;
+    }
+    if ev.is_command('v') && !s.viewer_open.get() && s.dialog.get() == 0 {
+        let ids = s.clipboard_file_ids.borrow().clone();
+        let db = s.db_path.borrow().clone();
+        let sources: Vec<PathBuf> = ids.iter().filter_map(|id| lap_core::original_file_path(&db, *id).ok().flatten()).collect();
+        let album = s.sidebar.borrow().lines().nth(s.selected_nav.get()).and_then(album_id_from_sidebar_line).unwrap_or(1);
+        let dest = match s.folder_selected.get() {
+            Some(fid) => lap_core::folder_path(&db, fid).unwrap_or_default(),
+            None => lap_core::album_root_path(&db, album).unwrap_or_default(),
+        };
+        let status = if sources.is_empty() {
+            "Paste: 剪贴板为空".to_string()
+        } else if dest.is_empty() {
+            "Paste: 未找到目标文件夹".to_string()
+        } else {
+            match lap_core::import_and_organize(&sources, std::path::Path::new(&dest), lap_core::ImportMode::Copy) {
+                Ok(outcomes) => {
+                    let imported = outcomes.iter().filter(|o| !o.skipped_duplicate).count();
+                    format!("Paste: 已粘贴 {imported} 个文件 → {dest}")
+                }
+                Err(error) => format!("Paste error: {error}"),
+            }
+        };
+        *s.external_open_status.borrow_mut() = status.clone();
+        *s.search_status.borrow_mut() = status;
+        apply_filters(s);
+        return true;
+    }
+    // Lap file.moveTo ⇧⌘M: import dialog in move mode seeded with the selection.
+    if ev.is_command('m') && !s.viewer_open.get() && s.dialog.get() == 0 {
+        let db = s.db_path.borrow().clone();
+        let paths: Vec<PathBuf> = lap_bulk_ids(s).iter().filter_map(|id| lap_core::original_file_path(&db, *id).ok().flatten()).collect();
+        *s.pending_import.borrow_mut() = paths;
+        s.import_move.set(true);
+        s.dialog.set(1);
+        return true;
+    }
+    // Lap file.deletePermanently ⌘⌥⌫ / file.delete ⌫ (single): delete dialog; the chord forces the
+    // permanent path regardless of `file_delete_behavior`.
+    if !s.viewer_open.get() && s.dialog.get() == 0 && s.multi_selected.borrow().is_empty()
+        && matches!(ev.key, Key::Delete | Key::Backspace)
+    {
+        s.dialog_force_permanent.set(ev.mods.cmd && ev.mods.alt);
+        s.dialog_permanent_armed.set(false);
+        s.dialog.set(3);
+        return true;
+    }
+    // Lap view.zoomIn/zoomOut (thumbnails) ↑/↓ in the grid.
+    if !s.viewer_open.get() && s.dialog.get() == 0 && s.screen_mode.get() == 0 && matches!(ev.key, Key::Up | Key::Down) {
+        let delta = if matches!(ev.key, Key::Up) { 20.0 } else { -20.0 };
+        s.grid_size.set((s.grid_size.get() + delta).clamp(150.0, 330.0));
+        let _ = save_ui_state(s);
+        return true;
+    }
     if ev.is_command('a') && !s.viewer_open.get() && s.dialog.get() == 0 {
         let mut set = s.multi_selected.borrow_mut();
         set.clear();
@@ -1854,8 +1923,16 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             "s" => {
-                s.sort_index.set((s.sort_index.get() + 1) % 5);
-                apply_filters(s);
+                apply_similar_filter(s);
+                return true;
+            }
+            "=" | "+" => {
+                s.grid_size.set((s.grid_size.get() + 20.0).clamp(150.0, 330.0));
+                let _ = save_ui_state(s);
+                return true;
+            }
+            "-" => {
+                s.grid_size.set((s.grid_size.get() - 20.0).clamp(150.0, 330.0));
                 let _ = save_ui_state(s);
                 return true;
             }
@@ -1890,7 +1967,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             "c" => { s.screen_mode.set(1); return true; }
-            "b" => { s.screen_mode.set(4); return true; }
+            "b" => { add_selected_to_collection(s); return true; }
             "v" => { s.screen_mode.set(5); return true; }
             "q" => { s.screen_mode.set(6); return true; }
             "n" => { s.screen_mode.set(8); return true; }
@@ -2118,7 +2195,6 @@ struct AppState {
     viewer_fit: Cell<bool>,
     viewer_open: Cell<bool>,
     viewer_fullscreen: Cell<bool>,
-    viewer_source: RefCell<String>,
     original_cache: Rc<RefCell<std::collections::HashMap<i64, Option<Image>>>>,
     folder_rows: Rc<Vec<lap_core::SidebarFolderRow>>,
     folder_collapsed: Rc<RefCell<std::collections::HashSet<i64>>>,
@@ -2157,6 +2233,9 @@ struct AppState {
     semantic_seen_version: Cell<u64>,
     pending_import: RefCell<Vec<PathBuf>>,
     light_theme: Cell<bool>,
+    appearance_system: Cell<bool>,
+    dialog_force_permanent: Cell<bool>,
+    clipboard_file_ids: RefCell<Vec<i64>>,
     viewer_original_preview: Cell<bool>,
     settings_db_edit: TextEdit,
     settings_cache_edit: TextEdit,
@@ -2678,6 +2757,7 @@ fn run_delete_dialog(state: &mut AppState, permanent: bool) {
         Err(error) => format!("delete error: {error}"),
     };
     state.dialog_permanent_armed.set(false);
+    state.dialog_force_permanent.set(false);
     state.dialog.set(0);
 }
 
@@ -2779,6 +2859,20 @@ fn run_move_dialog(state: &mut AppState) {
     state.dialog.set(0);
 }
 
+/// Lap appearance setting (0 light / 1 dark / 2 follow system) as a pill label.
+fn appearance_label(s: &AppState) -> String {
+    if s.appearance_system.get() { "跟随系统".to_string() } else if s.light_theme.get() { "浅色".to_string() } else { "深色".to_string() }
+}
+
+/// macOS system light/dark (`AppleInterfaceStyle` = Dark when dark).
+fn system_prefers_dark() -> bool {
+    std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleInterfaceStyle"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("dark"))
+        .unwrap_or(false)
+}
+
 fn save_ui_state(state: &AppState) -> bool {
     let Some(path) = state.settings_file.as_ref() else {
         return false;
@@ -2794,7 +2888,7 @@ fn save_ui_state(state: &AppState) -> bool {
     let body = format!(
         "{{\"xmp_auto_writeback\":{},\"theme\":\"official-default\",\"appearance\":\"{}\",\"view\":\"{}\",\"sidebar\":{},\"filter\":{},\"sort\":{},\"flag\":{},\"date\":{},\"tag_filter\":{},\"collection_filter\":{},\"selected\":{},\"zoom\":{:.2},\"rotate\":{},\"compare\":{},\"viewer_original\":{},\"grid_size\":{:.0},\"grid_spacing\":{},\"grid_scaling\":{},\"grid_square_corners\":{},\"show_status_bar\":{},\"view_background\":{},\"video_loop\":{},\"settings_tab\":{},\"font_scale\":{:.2},\"slideshow_interval_ms\":{},\"db_storage_dir\":{},\"thumbnail_cache_dir\":{},\"library_path\":{},{} }}\n",
         state.xmp_auto_writeback.get(),
-        if state.light_theme.get() { "light" } else { "dark" },
+        if state.appearance_system.get() { "system" } else if state.light_theme.get() { "light" } else { "dark" },
         if state.list_view.get() { "list" } else { "grid" },
         state.selected_nav.get(),
         state.filter_index.get(),
@@ -2930,7 +3024,7 @@ fn compact_action(state: &mut AppState, tx: &mut Tx, key: &str) {
     match key {
         "open-import" => state.dialog.set(1),
         "open-metadata" => open_metadata_dialog(state),
-        "open-delete" => state.dialog.set(3),
+        "open-delete" => { state.dialog_force_permanent.set(false); state.dialog.set(3); }
         "open-settings" => state.dialog.set(4),
         "open-rename" => state.dialog.set(5),
         "open-tag" => state.dialog.set(6),
@@ -3377,7 +3471,7 @@ const SETTINGS_EXTRA_DEFAULTS: &[(&str, &str)] = &[
     ("thumbnail_quality", "1"), ("map_provider", "0"), ("map_token", ""),
     ("map_marker_size", "1"), ("map_theme", "0"),     ("grid_style", "0"), ("theme_accent", "0"),
     ("grid_label_primary", "1"), ("grid_label_secondary", "3"), ("thumbnail_badge", "0"),
-    ("hover_info_tooltip", "false"), ("preview_position", "1"), ("image_fit_mode", "0"),
+    ("hover_info_tooltip", "true"), ("preview_position", "1"), ("image_fit_mode", "0"),
     ("mouse_wheel_mode", "1"), ("slideshow_transition", "0"), ("navigator_view_mode", "0"),
     ("navigator_view_size", "1"), ("navigator_sharpness_grid", "false"),
     ("auto_play_video", "true"),     ("external_apps", ""), ("image_search_model", "0"),
@@ -3553,6 +3647,88 @@ fn viewer_fit_box(s: &AppState, record: &FileRecord, w: f32, h: f32) -> (f32, f3
 
 /// OS drag-out payload for a grid tile (Lap DND drag-out): every multi-selected record when the
 /// tile is part of the selection, else that record; `None` when no file resolves on disk.
+fn drag_out_end(state: &mut AppState, outcome: rune::DragOutcome, _tx: &mut Tx) {
+    *state.external_open_status.borrow_mut() = match outcome {
+        rune::DragOutcome::Copied => "DragOut: 已复制到目标".to_string(),
+        rune::DragOutcome::Moved => "DragOut: 已移动到目标".to_string(),
+        rune::DragOutcome::Linked => "DragOut: 已创建替身".to_string(),
+        rune::DragOutcome::Escaped => "DragOut: 已取消 (Esc)".to_string(),
+        rune::DragOutcome::NotAccepted => "DragOut: 目标不接受".to_string(),
+        _ => "DragOut: 已取消".to_string(),
+    };
+}
+
+fn album_drag_out_item(state: &AppState, album_id: i64) -> Option<rune::DragItem> {
+    let db = state.db_path.borrow().clone();
+    let root = PathBuf::from(lap_core::album_root_path(&db, album_id).ok()?);
+    root.is_dir().then(|| rune::DragItem::new().file(root))
+}
+
+fn folder_drag_out_item(state: &AppState, folder_id: i64) -> Option<rune::DragItem> {
+    let db = state.db_path.borrow().clone();
+    let path = PathBuf::from(lap_core::folder_path(&db, folder_id).ok()?);
+    path.is_dir().then(|| rune::DragItem::new().file(path))
+}
+
+/// Lap `file.searchSimilar` (S): grid filtered to the selected file's near embeddings at the
+/// current `similar_group_threshold`.
+fn apply_similar_filter(s: &mut AppState) {
+    let Some((_, file_id)) = selected_record_id(s) else { return; };
+    let db = s.db_path.borrow().clone();
+    let idx = settings_extra_value(s, "similar_group_threshold").parse::<usize>().unwrap_or(1).min(lap_core::SIMILAR_GROUP_THRESHOLDS.len() - 1);
+    let threshold = lap_core::SIMILAR_GROUP_THRESHOLDS[idx];
+    let status = match lap_core::file_embedding(&db, file_id) {
+        Ok(Some(embedding)) => {
+            let ids: Vec<i64> = lap_core::nearest_embeddings(&db, &embedding, 500).unwrap_or_default().into_iter()
+                .filter(|(id, score)| *id != file_id && *score >= threshold).map(|(id, _)| id).collect();
+            let n = ids.len();
+            s.custom_filter_ids.replace(Some(ids));
+            s.calendar_day.replace(None);
+            s.screen_mode.set(0);
+            apply_filters(s);
+            format!("相似文件: {n} 个 (阈值 {threshold:.2})")
+        }
+        Ok(None) => "相似文件: 所选文件尚无嵌入".to_string(),
+        Err(error) => format!("相似文件错误: {error}"),
+    };
+    *s.external_open_status.borrow_mut() = status.clone();
+    *s.search_status.borrow_mut() = status;
+}
+
+/// Lap `meta.collection` (B): add the selection to the collection named in the collection filter,
+/// else open the 合集 dialog.
+fn add_selected_to_collection(s: &mut AppState) {
+    let ids = lap_bulk_ids(s);
+    if ids.is_empty() { return; }
+    let db = s.db_path.borrow().clone();
+    let needle = s.collection_filter_edit.text.trim().to_string();
+    let mut target: Option<(i64, String)> = None;
+    for line in s.sidebar.borrow().lines() {
+        if let Some(rest) = line.strip_prefix("Collection [")
+            && let Some((id, tail)) = rest.split_once(']')
+        {
+            let name = tail.split(" — ").next().unwrap_or(tail).trim().to_string();
+            if let Ok(cid) = id.trim().parse::<i64>()
+                && (needle.is_empty() || name == needle)
+            {
+                target = Some((cid, name));
+                break;
+            }
+        }
+    }
+    match target {
+        Some((cid, name)) => {
+            let status = match lap_core::collection_add_files(&db, cid, &ids) {
+                Ok(n) => format!("已加入合集 {name}: {n} 个文件"),
+                Err(error) => format!("合集错误: {error}"),
+            };
+            *s.external_open_status.borrow_mut() = status.clone();
+            *s.search_status.borrow_mut() = status;
+        }
+        None => s.dialog.set(5),
+    }
+}
+
 fn drag_out_item(state: &AppState, rec_id: i64) -> Option<rune::DragItem> {
     let multi = state.multi_selected.borrow();
     let ids: Vec<i64> = if multi.contains(&rec_id) && multi.len() > 1 {
@@ -3674,16 +3850,7 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
             state.viewer_culling.set(rec_culling);
         })
         .drag_out(move |state: &AppState| drag_out_item(state, rec_id))
-        .on_drag_end(move |state: &mut AppState, outcome: rune::DragOutcome, _tx: &mut Tx| {
-            *state.external_open_status.borrow_mut() = match outcome {
-                rune::DragOutcome::Copied => "DragOut: 已复制到目标".to_string(),
-                rune::DragOutcome::Moved => "DragOut: 已移动到目标".to_string(),
-                rune::DragOutcome::Linked => "DragOut: 已创建替身".to_string(),
-                rune::DragOutcome::Escaped => "DragOut: 已取消 (Esc)".to_string(),
-                rune::DragOutcome::NotAccepted => "DragOut: 目标不接受".to_string(),
-                _ => "DragOut: 已取消".to_string(),
-            };
-        });
+        .on_drag_end(drag_out_end);
     tile = tile.child(lap_thumb_el(s, i, record.id, cw - 8.0, ch - 44.0, lap_grid_fit(s)).on_secondary_press(move |state: &mut AppState, _press, _tx: &mut Tx| {
         state.selected_file.set(i);
         state.last_clicked.set(Some(i));
@@ -3719,12 +3886,11 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
     tile
 }
 
-fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f32) -> El {
+fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f32) -> (El, String) {
     let db = s.db_path.borrow().clone();
     let raw_source = settings_extra_value(s, "raw_preview_source").parse::<usize>().unwrap_or(0).min(2);
     if raw_source == 0 && record.file_type != Some(2) && s.viewer_original_preview.get() {
-        *s.viewer_source.borrow_mut() = "缩略图(嵌入预览)".to_string();
-        return lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit);
+        return (lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit), "缩略图(嵌入预览)".to_string());
     }
     if let Ok(Some(path)) = lap_core::original_file_path(&db, record.id)
         && record.file_type != Some(2)
@@ -3753,18 +3919,18 @@ fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f
             None
         });
         if let Some(image) = loaded {
-            *s.viewer_source.borrow_mut() = if raw_source == 2 {
+            let label = if raw_source == 2 {
                 format!("提亮预览(1600px) ← {}", path.display())
             } else {
                 format!("原图解码(1600px) ← {}", path.display())
             };
             let mut e = rune::el().w(w).h(h).role("img");
             e = e.pixels_fit(image.pixels(), SurfaceFit::Fit);
-            return e;
+            return (e, label);
         }
     }
-    *s.viewer_source.borrow_mut() = if s.viewer_original_preview.get() { "缩略图(原图解码失败)".to_string() } else { "缩略图(原图预览已关闭)".to_string() };
-    lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit)
+    let label = if s.viewer_original_preview.get() { "缩略图(原图解码失败)" } else { "缩略图(原图预览已关闭)" }.to_string();
+    (lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit), label)
 }
 
 fn lap_sidebar_parts(line: &str) -> (&'static str, String, String) {
@@ -3793,6 +3959,7 @@ fn lap_sidebar_parts(line: &str) -> (&'static str, String, String) {
 
 fn lap_sidebar_row(index: usize, line: &str, selected_nav: usize) -> El {
     let (kind, name, count) = lap_sidebar_parts(line);
+    let album_id = line.strip_prefix("Album [").and_then(|rest| rest.split(']').next()).and_then(|id| id.trim().parse::<i64>().ok());
     let selected = index == selected_nav;
     let glyph = match kind {
         "album" => "▾  ▱",
@@ -3817,6 +3984,8 @@ fn lap_sidebar_row(index: usize, line: &str, selected_nav: usize) -> El {
             apply_filters(state);
             let _ = save_ui_state(state);
         })
+        .drag_out(move |state: &AppState| album_id.and_then(|id| album_drag_out_item(state, id)))
+        .on_drag_end(drag_out_end)
         .child(ui_label(glyph, 10.5, 400.0, if selected { ui_accent() } else { ui_muted() }))
         .child(ui_label(name, 12.5, if selected { 600.0 } else { 400.0 }, ui_text()))
         .child(rune::el().grow(1.0))
@@ -4097,11 +4266,19 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(settings_cycle_row(s, "日期时间格式", "date_time_format", &["跟随系统区域", "跟随应用语言"], ""))
                         .child(ui_label("语言/日期格式已存储；界面文案当前仍为中文，日期格式化沿用系统。", 10.0, 400.0, ui_muted()))
                         .child(ui_label("外观", 11.0, 700.0, ui_muted()))
-                        .child(settings_row("配色模式", lap_pill("settings-theme", if s.light_theme.get() { "浅色".to_string() } else { "深色".to_string() }, s.light_theme.get(), |st: &mut AppState, _| {
-                            let next = !st.light_theme.get();
-                            st.light_theme.set(next);
-                            LIGHT_THEME.store(next, std::sync::atomic::Ordering::Relaxed);
-                            *st.dialog_result.borrow_mut() = format!("外观: {} 已保存", if next { "浅色" } else { "深色" });
+                        .child(settings_row("配色模式", lap_pill("settings-theme", appearance_label(s), s.light_theme.get() || s.appearance_system.get(), |st: &mut AppState, _| {
+                            // Lap appearance: 0 light → 1 dark → 2 follow system.
+                            let (system, light) = if st.appearance_system.get() {
+                                (false, true)
+                            } else if st.light_theme.get() {
+                                (false, false)
+                            } else {
+                                (true, !system_prefers_dark())
+                            };
+                            st.appearance_system.set(system);
+                            st.light_theme.set(light);
+                            LIGHT_THEME.store(light, std::sync::atomic::Ordering::Relaxed);
+                            *st.dialog_result.borrow_mut() = format!("外观: {} 已保存", appearance_label(st));
                             let _ = save_ui_state(st);
                         })))
                         .child(settings_cycle_row(s, "浅色主题", "light_theme_id", &["Lap 默认"], ""))
@@ -4167,7 +4344,7 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(settings_cycle_row(s, "主标签", "grid_label_primary", &["无", "文件名"], ""))
                         .child(settings_cycle_row(s, "次标签", "grid_label_secondary", &["无", "名称", "尺寸"], ""))
                         .child(settings_cycle_row(s, "缩略图徽标", "thumbnail_badge", &["无", "文件格式", "ISO", "快门", "光圈", "焦距", "曝光"], "（当前仅星标/收藏徽标）"))
-                        .child(settings_toggle_row(s, "悬停信息提示", "hover_info_tooltip", "（已存储，悬停层未接入）"))
+                        .child(settings_toggle_row(s, "悬停信息提示", "hover_info_tooltip", ""))
                         .child(settings_cycle_row(s, "预览位置", "preview_position", &["顶部", "底部", "左侧", "右侧"], ""))
                         .child(ui_label("地图", 11.0, 700.0, ui_muted()))
                         .child(settings_cycle_row(s, "地图提供方", "map_provider", &["全局（离线瓦片）", "天地图（未联网）"], ""))
@@ -4513,11 +4690,17 @@ fn lap_dialog(s: &AppState) -> El {
         2 => lap_dialog_button("dialog-confirm", "保存", true, |st: &mut AppState, _| run_metadata_dialog(st)),
         3 => lap_dialog_button(
             "dialog-confirm",
-            if settings_extra_value(s, "file_delete_behavior").parse::<usize>().unwrap_or(0) == 1 { "永久删除" } else { "移到回收站" },
+            if s.dialog_force_permanent.get() || settings_extra_value(s, "file_delete_behavior").parse::<usize>().unwrap_or(0) == 1 { "永久删除" } else { "移到回收站" },
             true,
             |st: &mut AppState, _| {
-                let permanent = settings_extra_value(st, "file_delete_behavior").parse::<usize>().unwrap_or(0) == 1;
-                run_delete_dialog(st, permanent)
+                let permanent = st.dialog_force_permanent.get()
+                    || settings_extra_value(st, "file_delete_behavior").parse::<usize>().unwrap_or(0) == 1;
+                if permanent && !st.dialog_permanent_armed.get() {
+                    st.dialog_permanent_armed.set(true);
+                    *st.dialog_result.borrow_mut() = "再次点击确认永久删除".to_string();
+                    return;
+                }
+                run_delete_dialog(st, permanent);
             },
         ),
         5 => lap_dialog_button("dialog-confirm", "创建合集", true, |st: &mut AppState, _| {
@@ -5291,6 +5474,7 @@ fn lap_context_menu(s: &AppState, cid: i64) -> El {
         }))
         .child(lap_context_item("context-delete", "移到回收站…", move |st: &mut AppState, _tx| {
             st.selected_file.set(idx);
+            st.dialog_force_permanent.set(false);
             st.dialog.set(3);
             st.context_file.set(None);
         }))
@@ -5426,6 +5610,8 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     apply_filters(state);
                     let _ = save_ui_state(state);
                 })
+                .drag_out(move |state: &AppState| folder_drag_out_item(state, fid))
+                .on_drag_end(drag_out_end)
                 .child(
                     rune::el()
                         .key(format!("folder-toggle-{fid}"))
@@ -5874,12 +6060,15 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 }
             } else {
                 let (box_w, box_h) = viewer_fit_box(s, record, 760.0, 520.0);
-                let mut img = viewer_image_el(s, record, idx, box_w, box_h);
+                let rec_id = record.id;
+                let (mut img, label) = viewer_image_el(s, record, idx, box_w, box_h);
                 img = img
+                    .drag_out(move |state: &AppState| drag_out_item(state, rec_id))
+                    .on_drag_end(drag_out_end)
                     .scale(s.viewer_zoom.get())
                     .rotate((s.viewer_rotate.get() as f32).to_radians());
                 canvas = canvas.child(img);
-                source_label = s.viewer_source.borrow().clone();
+                source_label = label;
             }
             caption_primary = format!(
                 "{} · {}×{} · {}% · {}°",
@@ -6367,6 +6556,7 @@ fn legacy_text_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .role("dialog-trigger")
                 .on_press(|state: &mut AppState| {
                     state.dialog_permanent_armed.set(false);
+                    state.dialog_force_permanent.set(false);
                     state.dialog.set(3)
                 })
                 .child(text("Delete…")),
@@ -7541,8 +7731,13 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
                 let t = video.time().clamp(0.0, duration_s);
                 playback.position_ms = (t * 1000.0).round() as u64;
                 if t >= duration_s - 0.005 {
-                    playback.playing = false;
-                    playback.position_ms = playback.duration_ms;
+                    if s.video_loop.get() {
+                        // Lap loopVideo: AVFoundation wraps to 0; keep mirroring so the wrap shows.
+                        playback.position_ms = ((video.time().clamp(0.0, duration_s)) * 1000.0).round() as u64;
+                    } else {
+                        playback.playing = false;
+                        playback.position_ms = playback.duration_ms;
+                    }
                 }
             }
         }
@@ -10271,7 +10466,13 @@ fn main() {
     let state_settings_file = settings_file_path.clone().map(Rc::new);
     let initial_db_dir = config_get(&initial_settings_body, "db_storage_dir");
     let initial_cache_dir = config_get(&initial_settings_body, "thumbnail_cache_dir");
-    let light_default = saved_value(&initial_settings_body, "appearance").is_some_and(|v| v == "light");
+    let saved_appearance = saved_value(&initial_settings_body, "appearance");
+    let appearance_system = saved_appearance == Some("system");
+    let light_default = match saved_appearance {
+        Some("light") => true,
+        Some("system") => !system_prefers_dark(),
+        _ => false,
+    };
     LIGHT_THEME.store(light_default, std::sync::atomic::Ordering::Relaxed);
     let viewer_original_default = saved_value(&initial_settings_body, "viewer_original").map(|v| v != "false").unwrap_or(true);
     let grid_default = saved_value(&initial_settings_body, "grid_size")
@@ -10504,7 +10705,6 @@ fn main() {
             viewer_fit: Cell::new(true),
             viewer_open: Cell::new(false),
             viewer_fullscreen: Cell::new(false),
-            viewer_source: RefCell::new(String::new()),
             original_cache: Rc::new(RefCell::new(std::collections::HashMap::new())),
             folder_rows: Rc::new(lap_core::sidebar_folder_rows(&cli.db_path, 1, 2, 36).unwrap_or_default()),
             folder_collapsed: Rc::new(RefCell::new(std::collections::HashSet::new())),
@@ -10543,6 +10743,9 @@ fn main() {
             semantic_seen_version: Cell::new(0),
             pending_import: RefCell::new(Vec::new()),
             light_theme: Cell::new(light_default),
+            appearance_system: Cell::new(appearance_system),
+            dialog_force_permanent: Cell::new(false),
+            clipboard_file_ids: RefCell::new(Vec::new()),
             viewer_original_preview: Cell::new(viewer_original_default),
             settings_db_edit: TextEdit::new(settings_db_init),
             settings_cache_edit: TextEdit::new(settings_cache_init),
