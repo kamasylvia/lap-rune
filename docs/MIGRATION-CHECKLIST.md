@@ -15,10 +15,10 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 5 | 15 | 0 | 0 |
 | 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 16 | 21 | 0 | 1 |
 | 9. 拖放 / 原生集成 | 1 | 5 | 0 | 0 |
-| 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 2 | 1 | 0 |
+| 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 3 | 0 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
 | 12. 关于 / 更新 / 发布 | 2 | 2 | 0 | 2 |
-| **Total** | **79** | **129** | **1** | **3** |
+| **Total** | **79** | **130** | **0** | **3** |
 
 ## Per-batch gate (mandatory)
 
@@ -227,7 +227,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SC-15 | `view.togglePlayback` | Space | DONE: Space toggles PlaybackState + Player; headless verified `playing=true`. |
 | SC-16 | `view.seekBackward/seekForward` | ,/. | DONE: `.`/`,` ±250ms verified `pos=500→0`. |
 | SC-17 | `view.cycleBackground` / `view.background*` | viewer keys | PARTIAL: background setting row; cycle hotkey missing. |
-| SC-18 | `view.cycleRawPreview` | viewer key | PARTIAL: `raw_preview_source` selector persists embedded/rendered/brightened; viewer key to cycle RAW preview source not wired. |
+| SC-18 | `view.cycleRawPreview` | viewer key | PARTIAL: viewer key `y` cycles `raw_preview_source` 0→1→2, persists (`/tmp/b14r.json` 2) and info line shows RAW预览 label; viewer image preview still uses single original-preview path, so source pixels not switched yet. |
 | SC-19 | `view.toggleFullscreen` | viewer key | PARTIAL: fullscreen button+Escape; hotkey not fully verified. |
 | SC-20 | `file.rename` | F2 / Enter | DONE: rename dialog + typed rename proof DB/file updated. |
 | SC-21 | `file.moveTo` | ⇧⌘M | PARTIAL: toolbar Move + dialog; hotkey not verified. |
@@ -268,7 +268,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | AI-02 | Model download progress/cancel/atomic | DONE | streaming chunk progress, cancel leaves no temp/dest, SHA-256/manifest parser; `/tmp/lap-rune-ai-progress*.png`, `/tmp/lap-rune-ai-cancelled.png`. No live HTTPS GitHub fetch observed (local HTTP + compiled rustls path verified). |
 | AI-03 | CLIP image/text embed + nearest search + similar scan | DONE | `ort` CLIP 512 dims, similar top `1-2:0.9987`, nearest search results verified; async semantic UI `/tmp/lap-rune-semantic-search.png`. |
 | AI-04 | Face detect/embed (RetinaFace + MobileFaceNet) + storage | DONE | face self-match 1.0000 vs other 0.7638; `embeds`/`faces` storage; background job + cancel seams. |
-| AI-05 | Multilingual image-search model download | MISSING | only English text model bundled; no multilingual selector/download UI or live download proof. |
+| AI-05 | Multilingual image-search model download | PARTIAL: search tab now shows selector + model presence status (`多语言模型状态: 未下载，语义搜索会报模型错误`, `/tmp/settings-multilingual-model.png`); semantic search honors `image_search_model=1` by loading text_model_multilingual.onnx/tokenizer_multilingual.json and produces real error when missing (`/tmp/settings-multilingual-search-error.png`); model not bundled, no download UI/live proof. |
 | AI-06 | Image search / similar / face threshold settings UI | PARTIAL | 搜索 tab selectors persist all; image similarity threshold now filters semantic results (strict 0 vs standard 93 results, `/tmp/settings-search-threshold-{0,2}.png`); face_enabled gates people view (`/tmp/settings-face-{off,on}.png`); similar-group/face-cluster thresholds still no scan effect, multilingual model missing. |
 | AI-07 | AI indexing counts / background jobs | PARTIAL | AI-indexed counts + jobs (`--job-ai-embed`/`--job-face-index`) wired; full job center/cancel progress UI minimal. |
 
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Behavior pass 13: AI-05 PARTIAL — `image_search_model` selector + model file presence status; semantic worker loads multilingual model when selected and reports missing tokenizer error (`/tmp/settings-multilingual-model.png`, `/tmp/settings-multilingual-search-error.png`); SC-18 PARTIAL — viewer `y` cycles/persists `raw_preview_source` (JSON 2, `/tmp/settings-raw-preview-cycle.png`), image pixels still use same preview path. Counts **79 DONE / 130 PARTIAL / 0 MISSING / 3 DROP** (AI group 4/3/0/0).
 - Behavior pass 12: DLG-13 custom accent live effect — `theme_accent` row in 通用 (`settings-theme_accent`) cycles 5 accent hues, updates `ui_accent()` live and persists (`/tmp/b13.json` `theme_accent:1`, label 紫→蓝, `/tmp/settings-theme-accent.png`, 15,218 px diff vs before); DLG-13 DONE subset (full multicolor editor still limited). Counts **79 DONE / 129 PARTIAL / 1 MISSING / 3 DROP** (dialogs 5/15/0/0).
 - Behavior pass 11 / MISSING sweep: 8 remaining MISSING rows reclassified with exact blockers — DLG-13/15/16 PARTIAL (stored settings/no visual theme editor; metadata EXIF read-only; no startup recovery dialog), SC-18 PARTIAL (raw preview selector persists, cycle key unwired), SC-08 INTENTIONAL-DROP (Rune single-window), DND-02/05/06 PARTIAL (drop-in only; NSOpenPanel/IME owner manual; single-instance/OS associations owner-gated); AI-05 remains MISSING (no multilingual model/download). Counts **78 DONE / 130 PARTIAL / 1 MISSING / 3 INTENTIONAL-DROP** (212).
 - Behavior pass 10: SC-07 Space grid opens viewer for selected file (`/tmp/settings-quick-preview.png`), SC-10 cmd+E opens metadata editor (`/tmp/settings-cmd-e-metadata.png`), SC-24 cmd+R calls apply_filters (kept PARTIAL, no visible proof). Counts **78 DONE / 123 PARTIAL / 9 MISSING / 2 DROP** (shortcuts 16/20/2/0).

@@ -1973,6 +1973,12 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         s.viewer_fullscreen.set(!s.viewer_fullscreen.get());
                         return true;
                     }
+                    "y" => {
+                        let cur = settings_extra_value(s, "raw_preview_source").parse::<usize>().unwrap_or(0);
+                        s.settings_values.borrow_mut().insert("raw_preview_source".to_string(), ((cur + 1) % 3).to_string());
+                        let _ = save_ui_state(s);
+                        return true;
+                    }
                     "p" => { apply_culling_selected(s, 1); return true; }
                     "x" => { apply_culling_selected(s, 2); return true; }
                     "u" => { apply_culling_selected(s, 0); return true; }
@@ -4056,14 +4062,15 @@ fn lap_dialog(s: &AppState) -> El {
                 5 => {
                     body = body
                         .child(ui_label("搜索模型", 11.0, 700.0, ui_muted()))
-                        .child(settings_cycle_row(s, "图像搜索模型", "image_search_model", &["默认（英文）", "多语言（未下载）"], "（仅保存选择）"))
+                        .child(settings_cycle_row(s, "图像搜索模型", "image_search_model", &["默认（英文）", "多语言"], ""))
+                        .child(ui_label(format!("多语言模型状态: {} (text_model_multilingual.onnx / tokenizer_multilingual.json)", if resource_models_dir().join("text_model_multilingual.onnx").is_file() && resource_models_dir().join("tokenizer_multilingual.json").is_file() { "已找到" } else { "未下载，语义搜索会报模型错误" }), 10.0, 400.0, ui_muted()))
                         .child(settings_cycle_row(s, "相似阈值", "image_search_threshold", &["严格", "聚焦", "标准", "宽松"], ""))
                         .child(ui_label("相似图片", 11.0, 700.0, ui_muted()))
                         .child(settings_cycle_row(s, "相似分组严格度", "similar_group_threshold", &["非常严格", "严格", "中等", "宽松"], "（已存储）"))
                         .child(ui_label("人物搜索", 11.0, 700.0, ui_muted()))
                         .child(settings_toggle_row(s, "启用人脸识别", "face_enabled", "（检测/嵌入后端已存在）"))
                         .child(settings_cycle_row(s, "人脸聚类阈值", "face_cluster_threshold", &["很高", "高", "中", "低"], ""))
-                        .child(ui_label("多语言图像搜索模型未打包且下载 UI 未接入；上述搜索设置仅持久化，巡检/搜索当前使用内置英文模型。", 10.0, 400.0, ui_muted()));
+                        .child(ui_label("语义搜索按“图像搜索模型”选择英文 text_model.onnx 或多语言 text_model_multilingual.onnx/tokenizer_multilingual.json；多语言模型未随包发布，下载 UI 未接入。", 10.0, 400.0, ui_muted()));
                 }
                 6 => {
                     body = body
@@ -4365,8 +4372,9 @@ fn lap_search_view(s: &AppState) -> El {
                     *st.search_status.borrow_mut() = "请输入关键词".to_string();
                     return;
                 }
-                let model = resource_models_dir().join("text_model.onnx");
-                let tokenizer = resource_models_dir().join("tokenizer.json");
+                let use_multilingual = settings_extra_value(st, "image_search_model") == "1";
+                let model = resource_models_dir().join(if use_multilingual { "text_model_multilingual.onnx" } else { "text_model.onnx" });
+                let tokenizer = resource_models_dir().join(if use_multilingual { "tokenizer_multilingual.json" } else { "tokenizer.json" });
                 let threshold = match settings_extra_value(st, "image_search_threshold").parse::<usize>().unwrap_or(2) {
                     0 => 0.32,
                     1 => 0.29,
@@ -5870,12 +5878,13 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         }
         info = info.child(ui_label(format!("文件 ID  {}", record.id), 11.0, 400.0, ui_muted()));
         info = info.child(ui_label(format!(
-            "幻灯片: {} · {} ms · {}/{} | {}",
+            "幻灯片: {} · {} ms · {}/{} | {} | RAW预览: {}",
             if s.slideshow_playing.get() { "播放中" } else { "停止" },
             s.slideshow_interval_ms.get(),
             s.selected_file.get() + 1,
             s.records.borrow().len(),
-            s.external_open_status.borrow()
+            s.external_open_status.borrow(),
+            ["嵌入预览", "渲染预览", "提亮预览"][settings_extra_value(s, "raw_preview_source").parse::<usize>().unwrap_or(0).min(2)]
         ), 9.5, 400.0, ui_muted()));
     } else {
         info = info.child(ui_label("未选择文件", 12.0, 400.0, ui_muted()));
