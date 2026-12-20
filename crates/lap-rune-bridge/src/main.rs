@@ -2084,6 +2084,9 @@ struct AppState {
     settings_creator_edit: TextEdit,
     settings_copyright_edit: TextEdit,
     settings_map_token_edit: TextEdit,
+    settings_ext_app_edit: TextEdit,
+    settings_backup_edit: TextEdit,
+    settings_restore_edit: TextEdit,
     hover_file: Cell<Option<i64>>,
     viewer_wheel_accum: Cell<f32>,
     slideshow_playing: Cell<bool>,
@@ -2811,7 +2814,7 @@ fn compact_action(state: &mut AppState, tx: &mut Tx, key: &str) {
             if let Some(job) = &state.job { job.cancel(); }
         }
         "external-open" => {
-            let program = std::env::var("LAP_RUNE_OPEN_PROGRAM").unwrap_or_default();
+            let program = configured_external_program(state);
             let result = if program.trim().is_empty() {
                 format!("ExternalOpen: planned program=open path={}", state.op_path.display())
             } else {
@@ -3206,11 +3209,24 @@ const SETTINGS_EXTRA_DEFAULTS: &[(&str, &str)] = &[
     ("hover_info_tooltip", "false"), ("preview_position", "1"), ("image_fit_mode", "0"),
     ("mouse_wheel_mode", "1"), ("slideshow_transition", "0"), ("navigator_view_mode", "0"),
     ("navigator_view_size", "1"), ("navigator_sharpness_grid", "false"),
-    ("auto_play_video", "true"), ("external_apps", "0"), ("image_search_model", "0"),
+    ("auto_play_video", "true"),     ("external_apps", ""), ("image_search_model", "0"),
     ("image_search_threshold", "2"), ("similar_group_threshold", "1"),
     ("face_enabled", "false"), ("face_cluster_threshold", "2"),
     ("import_xmp_sidecars", "true"), ("default_creator", ""), ("default_copyright", ""),
 ];
+
+fn configured_external_program(state: &AppState) -> String {
+    let env = std::env::var("LAP_RUNE_OPEN_PROGRAM").unwrap_or_default();
+    if !env.trim().is_empty() {
+        return env;
+    }
+    settings_extra_value(state, "external_apps")
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && *l != "0")
+        .unwrap_or("")
+        .to_string()
+}
 
 fn settings_extra_value(s: &AppState, key: &str) -> String {
     s.settings_values.borrow().get(key).cloned().unwrap_or_else(|| {
@@ -3377,12 +3393,13 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
             state.last_clicked.set(Some(i));
             state.context_file.set(Some(rec_id));
         })
-        .on_hover_change(move |state: &mut AppState, inside: bool, _tx: &mut Tx| {
+        .on_hover_change(move |state: &mut AppState, inside: bool, tx: &mut Tx| {
             if inside {
                 state.hover_file.set(Some(rec_id));
             } else if state.hover_file.get() == Some(rec_id) {
                 state.hover_file.set(None);
             }
+            tx.wake_after(Duration::ZERO);
         })
         .on_double_press(move |state: &mut AppState| {
             state.selected_file.set(i);
@@ -3995,8 +4012,77 @@ fn lap_dialog(s: &AppState) -> El {
                                 let _ = save_ui_state(st);
                             })))
                         .child(ui_label("地图瓦片联网（全局/天地图）尚未接入；提供方/Token 仅持久化占位。", 10.0, 400.0, ui_muted()))
+                        .child(ui_label("外部应用（打开方式）", 11.0, 700.0, ui_muted()))
+                        .child(ui_label(format!("已配置: {}", {
+                            let apps = settings_extra_value(s, "external_apps");
+                            if apps.trim().is_empty() || apps == "0" { "无".to_string() } else { apps.replace('\n', " · ") }
+                        }), 10.5, 400.0, ui_text()))
+                        .child(row().w_full().gap(6.0).center_y()
+                            .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                                .child(text_input(&s.settings_ext_app_edit, TextStyle::new(10.5, 400.0)).w_full().label("应用路径（如 /usr/bin/true）").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_ext_app_edit)))
+                            .child(lap_pill("settings-ext-app-add", "添加".to_string(), false, |st: &mut AppState, _| {
+                                let v = st.settings_ext_app_edit.text.trim().to_string();
+                                if v.is_empty() { *st.dialog_result.borrow_mut() = "应用路径为空".to_string(); return; }
+                                let mut apps = settings_extra_value(st, "external_apps");
+                                if apps == "0" { apps.clear(); }
+                                if !apps.lines().any(|l| l.trim() == v) {
+                                    if !apps.is_empty() { apps.push('\n'); }
+                                    apps.push_str(&v);
+                                }
+                                st.settings_values.borrow_mut().insert("external_apps".to_string(), apps.clone());
+                                *st.dialog_result.borrow_mut() = format!("外部应用已添加: {v}");
+                                let _ = save_ui_state(st);
+                            }))
+                            .child(lap_pill("settings-ext-app-clear", "清空".to_string(), false, |st: &mut AppState, _| {
+                                st.settings_values.borrow_mut().insert("external_apps".to_string(), String::new());
+                                st.settings_ext_app_edit.text.clear();
+                                *st.dialog_result.borrow_mut() = "外部应用列表已清空".to_string();
+                                let _ = save_ui_state(st);
+                            })))
+                        .child(ui_label("打开方式使用列表首个应用（或 LAP_RUNE_OPEN_PROGRAM 覆盖）。", 10.0, 400.0, ui_muted()))
                         .child(ui_label("缩略图缓存维护", 11.0, 700.0, ui_muted()))
-                        .child(ui_label("清理/重建/备份恢复对话框未接入此页；当前可通过 CLI 或工具条缩略图操作。", 10.0, 400.0, ui_muted()))
+                        .child(row().w_full().gap(6.0).center_y()
+                            .child(lap_pill("settings-cache-clean", "清理未使用缓存".to_string(), false, |st: &mut AppState, _| {
+                                let db = st.db_path.borrow().clone();
+                                let root = state_cache_root(st);
+                                *st.dialog_result.borrow_mut() = match root {
+                                    Some(root) => match lap_core::clean_unused_thumbnail_cache(&db, &root, "default") {
+                                        Ok(o) => format!("缓存清理: removed_files={} bytes={} orphan_rows={} kept={}", o.removed_cache_files, o.removed_cache_bytes, o.removed_orphan_rows, o.kept_files),
+                                        Err(e) => format!("缓存清理错误: {e}"),
+                                    },
+                                    None => "缓存路径未设置".to_string(),
+                                };
+                            })))
+                        .child(ui_label("数据备份 / 恢复（目录操作，沙箱内执行）", 11.0, 700.0, ui_muted()))
+                        .child(row().w_full().gap(6.0).center_y()
+                            .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                                .child(text_input(&s.settings_backup_edit, TextStyle::new(10.5, 400.0)).w_full().label("备份目录").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_backup_edit)))
+                            .child(lap_pill("settings-backup-run", "备份".to_string(), false, |st: &mut AppState, _| {
+                                let dest = std::path::PathBuf::from(st.settings_backup_edit.text.trim());
+                                let db = st.db_path.borrow().clone();
+                                let cache = state_cache_root(st).unwrap_or_default();
+                                *st.dialog_result.borrow_mut() = match lap_core::backup_library(&db, &cache, &dest) {
+                                    Ok(s) => format!("备份完成: db={} bytes cache_files={} cache_bytes={} -> {}", s.db_bytes, s.cache_files, s.cache_bytes, dest.display()),
+                                    Err(e) => format!("备份错误: {e}"),
+                                };
+                            })))
+                        .child(row().w_full().gap(6.0).center_y()
+                            .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                                .child(text_input(&s.settings_restore_edit, TextStyle::new(10.5, 400.0)).w_full().label("恢复备份目录").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_restore_edit)))
+                            .child(lap_pill("settings-restore-run", "恢复".to_string(), false, |st: &mut AppState, _| {
+                                let backup = std::path::PathBuf::from(st.settings_restore_edit.text.trim());
+                                let dest_db = std::path::PathBuf::from("/tmp/lap-rune-restore/library.db");
+                                let dest_thumbs = std::path::PathBuf::from("/tmp/lap-rune-restore/thumbs");
+                                *st.dialog_result.borrow_mut() = match lap_core::restore_library(&backup, &dest_db, &dest_thumbs) {
+                                    Ok(s) => {
+                                        st.settings_db_edit.text = dest_db.display().to_string();
+                                        st.settings_cache_edit.text = dest_thumbs.display().to_string();
+                                        format!("恢复完成: db={} bytes cache_files={} cache_bytes={} -> /tmp/lap-rune-restore", s.db_bytes, s.cache_files, s.cache_bytes)
+                                    }
+                                    Err(e) => format!("恢复错误: {e}"),
+                                };
+                            })))
+                        .child(ui_label("备份/恢复结果记录在对话框；恢复后需点击 DB/缓存路径应用切换。清理/重建/缩略图 regenerate 仍通过工具条或 CLI。", 10.0, 400.0, ui_muted()))
                         .child(settings_toggle_row(s, "调试模式", "debug_mode", "（诊断 UI 未接入）"))
                         .child(ui_label("AI 模型", 11.0, 700.0, ui_muted()))
                         .child(ui_label(format!("已存在 {present_count}/{}，缺失 {}", models.len(), missing.len()), 11.0, 500.0, ui_text()))
@@ -6054,7 +6140,7 @@ fn legacy_text_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .key("external-open")
                 .role("viewer-button")
                 .on_press(|state: &mut AppState| {
-                    let program = std::env::var("LAP_RUNE_OPEN_PROGRAM").unwrap_or_default();
+                    let program = configured_external_program(state);
                     let result = if program.trim().is_empty() {
                         format!(
                             "ExternalOpen: planned program=open path={}",
@@ -10109,6 +10195,9 @@ fn main() {
             settings_creator_edit: TextEdit::new(settings_values_init.get("default_creator").cloned().unwrap_or_default()),
             settings_copyright_edit: TextEdit::new(settings_values_init.get("default_copyright").cloned().unwrap_or_default()),
             settings_map_token_edit: TextEdit::new(settings_values_init.get("map_token").cloned().unwrap_or_default()),
+            settings_ext_app_edit: TextEdit::new(String::new()),
+            settings_backup_edit: TextEdit::new("/tmp/lap-rune-backup".to_string()),
+            settings_restore_edit: TextEdit::new("/tmp/lap-rune-backup".to_string()),
             hover_file: Cell::new(None),
             viewer_wheel_accum: Cell::new(0.0),
             slideshow_playing: Cell::new(false),
