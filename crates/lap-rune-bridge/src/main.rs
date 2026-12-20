@@ -1706,7 +1706,31 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let _ = save_ui_state(s);
         return true;
     }
+    if ev.is_command('b') {
+        let hidden = settings_extra_value(s, "sidebar_hidden") != "true";
+        s.settings_values.borrow_mut().insert("sidebar_hidden".to_string(), hidden.to_string());
+        let _ = save_ui_state(s);
+        return true;
+    }
+    if ev.is_command(',') {
+        s.dialog.set(4);
+        return true;
+    }
+    if ev.is_command('/') {
+        s.screen_mode.set(6);
+        return true;
+    }
+    if ev.is_command('f') && ev.mods.ctrl && s.viewer_open.get() {
+        s.viewer_fullscreen.set(!s.viewer_fullscreen.get());
+        return true;
+    }
     if matches!(ev.key, Key::Escape) {
+        // Close the topmost layer first: dialog over viewer, then viewer, then selection/menu.
+        if s.dialog.get() != 0 {
+            s.dialog.set(0);
+            s.dialog_permanent_armed.set(false);
+            return true;
+        }
         if s.viewer_open.get() {
             s.viewer_open.set(false);
             s.viewer_fullscreen.set(false);
@@ -1720,20 +1744,23 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.multi_selected.borrow_mut().clear();
             return true;
         }
-        if s.dialog.get() == 0 && s.screen_mode.get() != 0 {
+        if s.screen_mode.get() != 0 {
             s.screen_mode.set(0);
             return true;
         }
-        s.dialog.set(0);
-        s.dialog_permanent_armed.set(false);
         return true;
     }
     if ev.is_command('e') {
-        open_metadata_dialog(s);
+        external_open_selected(s);
         return true;
     }
     if ev.is_command('r') {
-        apply_filters(s);
+        if ev.mods.shift {
+            apply_filters(s);
+            *s.external_open_status.borrow_mut() = format!("Refresh: 已重新加载 {} 个文件", s.records.borrow().len());
+        } else {
+            reveal_selected(s);
+        }
         return true;
     }
     if !s.viewer_open.get() && s.dialog.get() == 0
@@ -1765,6 +1792,16 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         for rec in s.records.borrow().iter() { set.insert(rec.id); }
         return true;
     }
+    if ev.is_command('d') && !s.viewer_open.get() && s.dialog.get() == 0 {
+        s.multi_selected.borrow_mut().clear();
+        return true;
+    }
+    if ev.is_command('i') && !s.viewer_open.get() && s.dialog.get() == 0 {
+        let selected: std::collections::HashSet<i64> = s.multi_selected.borrow().iter().copied().collect();
+        let inverted = s.records.borrow().iter().map(|r| r.id).filter(|id| !selected.contains(id)).collect();
+        *s.multi_selected.borrow_mut() = inverted;
+        return true;
+    }
     if s.screen_mode.get() == 6 && matches!(ev.key, Key::Enter) {
         let q = s.search_edit.text.trim().to_lowercase();
         let db = s.db_path.borrow().clone();
@@ -1790,11 +1827,21 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             "m" => {
-                s.view_mode.set(2);
+                open_metadata_dialog(s);
                 return true;
             }
             "i" => {
                 s.info_open.set(!s.info_open.get());
+                return true;
+            }
+            "B" => {
+                s.view_background.set((s.view_background.get() + 1) % 5);
+                let _ = save_ui_state(s);
+                return true;
+            }
+            "z" => {
+                s.grid_size.set(210.0);
+                let _ = save_ui_state(s);
                 return true;
             }
             "1" | "2" | "3" | "4" | "5" => {
@@ -1840,10 +1887,6 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.collection_filter_edit.text.clear();
                 apply_filters(s);
                 let _ = save_ui_state(s);
-                return true;
-            }
-            "z" => {
-                s.grid_size.set((s.grid_size.get() - 30.0).max(150.0));
                 return true;
             }
             "c" => { s.screen_mode.set(1); return true; }
@@ -1897,17 +1940,12 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.viewer_rotate.set(0);
                 return true;
             }
+            "z" => {
+                s.viewer_zoom.set(1.0);
+                return true;
+            }
             "e" => {
-                let program = configured_external_program(s);
-                let result = if program.trim().is_empty() {
-                    format!("ExternalOpen: planned program=open path={}", s.op_path.display())
-                } else {
-                    match lap_core::spawn_external_open(&program, &s.op_path) {
-                        Ok(()) => format!("ExternalOpen: spawned program={program} path={}", s.op_path.display()),
-                        Err(error) => format!("ExternalOpen: error={error}"),
-                    }
-                };
-                *s.external_open_status.borrow_mut() = result;
+                external_open_selected(s);
                 return true;
             }
             "s" => {
@@ -1917,6 +1955,11 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 if next {
                     tx.wake_after(Duration::from_millis(s.slideshow_interval_ms.get()));
                 }
+                return true;
+            }
+            "B" => {
+                s.view_background.set((s.view_background.get() + 1) % 5);
+                let _ = save_ui_state(s);
                 return true;
             }
             _ => {}
@@ -1970,7 +2013,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         return true;
                     }
                     "m" => {
-                        s.viewer_fullscreen.set(!s.viewer_fullscreen.get());
+                        open_metadata_dialog(s);
                         return true;
                     }
                     "y" => {
@@ -1979,6 +2022,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         let _ = save_ui_state(s);
                         return true;
                     }
+                    "R" => { s.viewer_rotate.set(s.viewer_rotate.get() - 90); return true; }
                     "p" => { apply_culling_selected(s, 1); return true; }
                     "x" => { apply_culling_selected(s, 2); return true; }
                     "u" => { apply_culling_selected(s, 0); return true; }
@@ -2001,24 +2045,31 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     _ => {}
                 }
             }
-            match &ev.key {
-                Key::Left | Key::Right => {
-                    let n = s.records.borrow().len();
-                    if n > 0 {
-                        let cur = s.selected_file.get();
-                        let next = if matches!(ev.key, Key::Left) { cur.saturating_sub(1) } else { (cur + 1).min(n - 1) };
-                        s.selected_file.set(next);
-                        if let Some(rec) = s.records.borrow().get(next) {
-                            s.viewer_favorite.set(rec.is_favorite);
-                            s.viewer_rating.set(rec.rating.unwrap_or(0).clamp(0, 5) as u8);
-                            s.viewer_culling.set(rec.culling_flag.unwrap_or(0).clamp(0, 2) as u8);
-                        }
-                        s.viewer_zoom.set(1.0);
-                        s.viewer_rotate.set(0);
-                    }
-                    return true;
+            // Lap `view.previous/next/pageUp/pageDown/first/last` (←/→/PgUp/PgDn, ⌘↑/⌘↓ and Home/End).
+            let n = s.records.borrow().len();
+            let last = n.saturating_sub(1);
+            let cur = s.selected_file.get();
+            let page = |delta: i64| Some((cur as i64 + delta).clamp(0, last as i64) as usize);
+            let next = match (&ev.key, ev.mods.cmd) {
+                (Key::Left, false) => page(-1),
+                (Key::Right, false) => page(1),
+                (Key::PageUp, false) => page(-10),
+                (Key::PageDown, false) => page(10),
+                (Key::Home, _) | (Key::Up, true) => Some(0),
+                (Key::End, _) | (Key::Down, true) => Some(last),
+                (Key::Left | Key::Right | Key::PageUp | Key::PageDown | Key::Up | Key::Down, _) => Some(cur),
+                _ => None,
+            };
+            if let Some(next) = next {
+                if let Some(rec) = s.records.borrow().get(next) {
+                    s.viewer_favorite.set(rec.is_favorite);
+                    s.viewer_rating.set(rec.rating.unwrap_or(0).clamp(0, 5) as u8);
+                    s.viewer_culling.set(rec.culling_flag.unwrap_or(0).clamp(0, 2) as u8);
                 }
-                _ => {}
+                s.selected_file.set(next);
+                s.viewer_zoom.set(1.0);
+                s.viewer_rotate.set(0);
+                return true;
             }
     }
     let token = match &ev.key {
@@ -2168,6 +2219,7 @@ struct AppState {
     video_volume: Cell<f32>,
     fullscreen: Cell<bool>,
     external_open_status: RefCell<String>,
+    video_autoplay_id: Cell<i64>,
     rename_policy_index: Cell<u8>,
     rename_target_edit: TextEdit,
     tag_mode: Cell<u8>,
@@ -2383,10 +2435,41 @@ fn apply_filters(s: &AppState) {
         })
         .cloned()
         .collect();
+    // Lap `groupRawJpegPairs` + `rawPairDisplaySource`: collapse a same-folder same-stem
+    // RAW + JPEG pair into one tile, keeping JPEG (0) or RAW (1); other files untouched.
+    let visible: Vec<FileRecord> = if settings_extra_value(s, "group_raw_pairs") == "true" {
+        let prefer_raw = settings_extra_value(s, "raw_pair_display_source") == "1";
+        let mut pairs: std::collections::HashMap<(i64, String), (Option<usize>, Option<usize>)> = std::collections::HashMap::new();
+        for (i, rec) in visible.iter().enumerate() {
+            if let Some((is_raw, stem)) = raw_pair_kind(&rec.name) {
+                let entry = pairs.entry((rec.folder_id, stem)).or_insert((None, None));
+                if is_raw { entry.0 = Some(i); } else { entry.1 = Some(i); }
+            }
+        }
+        let mut dropped = vec![false; visible.len()];
+        for (raw, jpeg) in pairs.values() {
+            if let (Some(raw_index), Some(jpeg_index)) = (raw, jpeg) {
+                if prefer_raw { dropped[*jpeg_index] = true; } else { dropped[*raw_index] = true; }
+            }
+        }
+        visible.iter().enumerate().filter(|(i, _)| !dropped[*i]).map(|(_, rec)| rec.clone()).collect()
+    } else {
+        visible
+    };
     *s.records.borrow_mut() = visible;
     s.selected_file.set(0);
     s.grid_top_row.set(0);
     s.grid_scroll_gen.set(s.grid_scroll_gen.get().wrapping_add(1));
+}
+
+/// Classify a file name for Lap `groupRawJpegPairs`: `(true, stem)` for RAW, `(false, stem)` for
+/// JPEG, `None` otherwise. Stem is lower-cased so `LTM001.ARW` pairs with `ltm001.jpg`.
+fn raw_pair_kind(name: &str) -> Option<(bool, String)> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    let ext = ext.to_ascii_lowercase();
+    let is_raw = matches!(ext.as_str(), "arw" | "cr2" | "cr3" | "nef" | "nrw" | "raf" | "dng" | "orf" | "rw2" | "pef" | "srw" | "x3f" | "3fr" | "iiq" | "erf" | "mrw" | "kdc" | "dcr" | "mef" | "mos" | "rwl");
+    let is_jpeg = matches!(ext.as_str(), "jpg" | "jpeg");
+    (is_raw || is_jpeg).then(|| (is_raw, stem.to_ascii_lowercase()))
 }
 
 fn selected_dialog_record(s: &AppState) -> Option<(i64, String)> {
@@ -3298,6 +3381,7 @@ const SETTINGS_EXTRA_DEFAULTS: &[(&str, &str)] = &[
     ("mouse_wheel_mode", "1"), ("slideshow_transition", "0"), ("navigator_view_mode", "0"),
     ("navigator_view_size", "1"), ("navigator_sharpness_grid", "false"),
     ("auto_play_video", "true"),     ("external_apps", ""), ("image_search_model", "0"),
+    ("sidebar_hidden", "false"),
     ("image_search_threshold", "2"), ("similar_group_threshold", "1"),
     ("face_enabled", "false"), ("face_cluster_threshold", "2"),
     ("import_xmp_sidecars", "true"), ("default_creator", ""), ("default_copyright", ""),
@@ -3314,6 +3398,39 @@ fn configured_external_program(state: &AppState) -> String {
         .find(|l| !l.is_empty() && *l != "0")
         .unwrap_or("")
         .to_string()
+}
+
+/// On-disk path of the selected record (viewer record when open, else the grid selection).
+fn selected_disk_path(s: &AppState) -> Option<std::path::PathBuf> {
+    let (_, id) = selected_record_id(s)?;
+    let db = s.db_path.borrow().clone();
+    lap_core::original_file_path(&db, id).ok().flatten()
+}
+
+/// `file.openExternalApp` / `file.editImage`: hand the selected file to the configured external program.
+fn external_open_selected(s: &mut AppState) {
+    let program = configured_external_program(s);
+    let result = match selected_disk_path(s) {
+        None => "ExternalOpen: 未选中文件或原文件不存在".to_string(),
+        Some(path) if program.trim().is_empty() => format!("ExternalOpen: 未配置外部程序 path={}", path.display()),
+        Some(path) => match lap_core::spawn_external_open(&program, &path) {
+            Ok(()) => format!("ExternalOpen: spawned program={program} path={}", path.display()),
+            Err(error) => format!("ExternalOpen: error={error}"),
+        },
+    };
+    *s.external_open_status.borrow_mut() = result;
+}
+
+/// `file.reveal`: show the selected file in Finder / the file manager.
+fn reveal_selected(s: &mut AppState) {
+    let result = match selected_disk_path(s) {
+        None => "Reveal: 未选中文件或原文件不存在".to_string(),
+        Some(path) => match lap_core::reveal_path(&path) {
+            Ok(()) => format!("Reveal: spawned path={}", path.display()),
+            Err(error) => format!("Reveal: error={error}"),
+        },
+    };
+    *s.external_open_status.borrow_mut() = result;
 }
 
 fn settings_extra_value(s: &AppState, key: &str) -> String {
@@ -3340,6 +3457,9 @@ fn settings_cycle_row(s: &AppState, label: &'static str, key: &'static str, opti
         }
         *st.dialog_result.borrow_mut() = format!("{label}: {} 已保存", options[next]);
         let _ = save_ui_state(st);
+        if matches!(key, "raw_pair_display_source") {
+            apply_filters(st);
+        }
     }))
 }
 
@@ -3350,6 +3470,9 @@ fn settings_toggle_row(s: &AppState, label: &'static str, key: &'static str, suf
         st.settings_values.borrow_mut().insert(key.to_string(), next.to_string());
         *st.dialog_result.borrow_mut() = format!("{label}: {} 已保存", if next { "开" } else { "关" });
         let _ = save_ui_state(st);
+        if key == "group_raw_pairs" {
+            apply_filters(st);
+        }
     }))
 }
 
@@ -3425,7 +3548,8 @@ fn lap_grid_cols(s: &AppState) -> usize {
     let cell_w = s.grid_size.get();
     let gap = grid_gap(s);
     let info_w: f32 = if s.info_open.get() { 286.0 } else { 0.0 };
-    let avail = (1504.0 - 48.0 - 236.0 - info_w - 28.0).max(cell_w + gap);
+    let sidebar_w = if settings_extra_value(s, "sidebar_hidden") == "true" { 0.0 } else { 236.0 };
+    let avail = (1504.0 - 48.0 - sidebar_w - info_w - 28.0).max(cell_w + gap);
     (((avail + gap) / (cell_w + gap)).floor() as usize).max(1)
 }
 
@@ -4021,7 +4145,7 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(settings_cycle_row(s, "导航器大小", "navigator_view_size", &["160 px", "240 px", "320 px", "400 px"], ""))
                         .child(settings_toggle_row(s, "导航器清晰度网格", "navigator_sharpness_grid", ""))
                         .child(ui_label("视频", 11.0, 700.0, ui_muted()))
-                        .child(settings_toggle_row(s, "自动播放视频", "auto_play_video", "（已存储）"))
+                        .child(settings_toggle_row(s, "自动播放视频", "auto_play_video", ""))
                         .child(settings_row("循环播放视频", lap_pill("settings-video-loop", if s.video_loop.get() { "开".to_string() } else { "关".to_string() }, s.video_loop.get(), |st: &mut AppState, _| {
                             let next = !st.video_loop.get();
                             st.video_loop.set(next);
@@ -4033,10 +4157,10 @@ fn lap_dialog(s: &AppState) -> El {
                 3 => {
                     body = body
                         .child(ui_label("配对文件", 11.0, 700.0, ui_muted()))
-                        .child(settings_toggle_row(s, "分组 RAW+JPEG 配对", "group_raw_pairs", "（扫描已记录配对，网格分组未接入）"))
+                        .child(settings_toggle_row(s, "分组 RAW+JPEG 配对", "group_raw_pairs", ""))
                         .child(settings_cycle_row(s, "分组显示源", "raw_pair_display_source", &["JPEG", "RAW"], ""))
                         .child(ui_label("预览源", 11.0, 700.0, ui_muted()))
-                        .child(settings_cycle_row(s, "RAW 预览来源", "raw_preview_source", &["嵌入预览", "渲染预览", "提亮预览"], "（已存储）"))
+                        .child(settings_cycle_row(s, "RAW 预览来源", "raw_preview_source", &["嵌入预览", "渲染预览", "提亮预览"], ""))
                         .child(ui_label("RAW 解码/渲染设置仅持久化；真实相机 RAW 夹具尚未入库，当前走已提取预览/代理路径。", 10.0, 400.0, ui_muted()));
                 }
                 4 => {
@@ -4078,10 +4202,28 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(ui_label(format!("多语言模型状态: {} (text_model_multilingual.onnx / tokenizer_multilingual.json)", if resource_models_dir().join("text_model_multilingual.onnx").is_file() && resource_models_dir().join("tokenizer_multilingual.json").is_file() { "已找到" } else { "未下载，语义搜索会报模型错误" }), 10.0, 400.0, ui_muted()))
                         .child(settings_cycle_row(s, "相似阈值", "image_search_threshold", &["严格", "聚焦", "标准", "宽松"], ""))
                         .child(ui_label("相似图片", 11.0, 700.0, ui_muted()))
-                        .child(settings_cycle_row(s, "相似分组严格度", "similar_group_threshold", &["非常严格", "严格", "中等", "宽松"], "（已存储）"))
+                        .child(settings_cycle_row(s, "相似分组严格度", "similar_group_threshold", &["非常严格", "严格", "中等", "宽松"], ""))
+                        .child(settings_row_el("相似扫描（前 400 个已嵌入文件）", lap_pill("similar-scan-run", "扫描相似".to_string(), false, |st: &mut AppState, _| {
+                            let db = st.db_path.borrow().clone();
+                            let idx = settings_extra_value(st, "similar_group_threshold").parse::<usize>().unwrap_or(1).min(lap_core::SIMILAR_GROUP_THRESHOLDS.len() - 1);
+                            let threshold = lap_core::SIMILAR_GROUP_THRESHOLDS[idx];
+                            *st.dialog_result.borrow_mut() = match lap_core::group_similar_images(&db, threshold, 400, || false) {
+                                Ok(outcome) => format!("相似扫描: 阈值 {:.2} · {} 组 / {} 个文件", threshold, outcome.groups, outcome.files),
+                                Err(error) => format!("相似扫描错误: {error}"),
+                            };
+                        })))
                         .child(ui_label("人物搜索", 11.0, 700.0, ui_muted()))
                         .child(settings_toggle_row(s, "启用人脸识别", "face_enabled", "（检测/嵌入后端已存在）"))
                         .child(settings_cycle_row(s, "人脸聚类阈值", "face_cluster_threshold", &["很高", "高", "中", "低"], ""))
+                        .child(settings_row_el("人脸聚类（按阈值分组已嵌入的人脸）", lap_pill("face-cluster-run", "运行聚类".to_string(), false, |st: &mut AppState, _| {
+                            let db = st.db_path.borrow().clone();
+                            let idx = settings_extra_value(st, "face_cluster_threshold").parse::<usize>().unwrap_or(2).min(lap_core::FACE_CLUSTER_EPSILONS.len() - 1);
+                            let epsilon = lap_core::FACE_CLUSTER_EPSILONS[idx];
+                            *st.dialog_result.borrow_mut() = match lap_core::cluster_face_embeddings(&db, epsilon) {
+                                Ok(outcome) => format!("人脸聚类: 阈值 {:.2} · {} 组 · 分配 {} 张脸 · 共 {} 人", epsilon, outcome.clusters, outcome.assigned, outcome.persons_total),
+                                Err(error) => format!("人脸聚类错误: {error}"),
+                            };
+                        })))
                         .child(ui_label("语义搜索按“图像搜索模型”选择英文 text_model.onnx 或多语言 text_model_multilingual.onnx/tokenizer_multilingual.json；多语言模型未随包发布，下载 UI 未接入。", 10.0, 400.0, ui_muted()));
                 }
                 6 => {
@@ -4202,15 +4344,15 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(ui_label("⌘B 切换侧栏 · ⌘, 设置 · ⌘/ 搜索 · ⌘= / ⌘- 字号 · ⌘0 字号重置", 10.5, 400.0, ui_text()))
                         .child(ui_label("图像浏览", 11.0, 700.0, ui_muted()))
                         .child(ui_label("⌘+ / ⌘- 缩略图缩放 · ←/→ 上一张/下一张 · Home/End 首尾 · PageUp/PageDown 翻页", 10.5, 400.0, ui_text()))
-                        .child(ui_label("Space 快速预览 · ⌘⏎ 新窗口 · ⇧⌘E 外部应用 · ⌘E 编辑图像 · ⌘I 搜索相似 · I 信息", 10.5, 400.0, ui_text()))
+                        .child(ui_label("Space 快速预览 · ⇧⌘E 外部应用 · ⌘E 外部编辑器 · I 信息 · ⌃⌘F 全屏", 10.5, 400.0, ui_text()))
                         .child(ui_label("查看器", 11.0, 700.0, ui_muted()))
                         .child(ui_label("⌘+ / ⌘- 缩放 · ⌘0 适应 · ⌘] / ⌘[ 旋转 · Space 播放/暂停 · . / , 步进", 10.5, 400.0, ui_text()))
-                        .child(ui_label("[/] 旋转 · F 全屏 · B 背景循环 · R 原始预览循环（部分快捷键未接线）", 10.5, 400.0, ui_text()))
+                        .child(ui_label("R / ⇧R 旋转 · Z 适应 · ⇧B 背景循环 · Y 原始预览循环（⌥ 组合键未接线）", 10.5, 400.0, ui_text()))
                         .child(ui_label("文件操作", 11.0, 700.0, ui_muted()))
                         .child(ui_label("Enter/F2 重命名 · ⇧⌘M 移动 · ⌘C/⌘V 复制粘贴 · ⌥⌘C 复制路径 · ⌘A 全选 · ⌘D 取消选择 · ⌘I 反选", 10.5, 400.0, ui_text()))
-                        .child(ui_label("⌘⌫ / Delete 移到回收站 · ⇧⌫ 永久删除 · ⌘⇧O 打开位置 · ⌘R 刷新信息", 10.5, 400.0, ui_text()))
+                        .child(ui_label("⌘⌫ / Delete 移到回收站 · ⇧⌫ 永久删除 · ⌘R 在 Finder 中显示 · ⇧⌘R 刷新信息", 10.5, 400.0, ui_text()))
                         .child(ui_label("元数据", 11.0, 700.0, ui_muted()))
-                        .child(ui_label("F 收藏 · 0–5 评分 · P 留用 · X 拒绝 · U 未审 · T 标签 · C 合集 · E 编辑元数据", 10.5, 400.0, ui_text()))
+                        .child(ui_label("F 收藏 · 0–5 评分 · P 留用 · X 拒绝 · U 未审 · T 标签 · M 编辑元数据", 10.5, 400.0, ui_text()))
                         .child(ui_label("↑/↓ 相反方向快捷键省略；完整默认键位以 Lap shortcuts.ts 为准（本页仅展示参考）。", 10.5, 400.0, ui_muted()));
                 }
                 _ => {
@@ -5608,6 +5750,11 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             let idx = selected_file.min(s.thumb_paths.borrow().len().saturating_sub(1));
             let mut source_label = String::new();
             if record.file_type == Some(2) {
+                // Lap `autoPlayVideo`: start once per record so Space can still pause it.
+                if settings_extra_value(s, "auto_play_video") != "false" && s.video_autoplay_id.get() != record.id {
+                    s.video_autoplay_id.set(record.id);
+                    if let Some(v) = &s.video { v.play(); s.playback.borrow_mut().play(); }
+                }
                 if let Some(video) = &s.video {
                     canvas = canvas.child(
                         rune::el()
@@ -5969,7 +6116,10 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .h_full()
         .fill(ui_bg());
     if !fullscreen {
-        shell = shell.child(lap_icon_rail(s)).child(sidebar);
+        shell = shell.child(lap_icon_rail(s));
+        if settings_extra_value(s, "sidebar_hidden") != "true" {
+            shell = shell.child(sidebar);
+        }
     }
     shell = shell.child(main_col);
     if !fullscreen && s.info_open.get() {
@@ -10400,6 +10550,7 @@ fn main() {
             video_volume: Cell::new(video_volume_init),
             fullscreen: Cell::new(false),
             external_open_status: RefCell::new("ExternalOpen: not requested".to_string()),
+            video_autoplay_id: Cell::new(0),
             rename_policy_index: Cell::new(0),
             rename_target_edit: TextEdit::new(
                 std::env::var("LAP_RUNE_RENAME_TO").unwrap_or_else(|_| "renamed-dialog.jpg".to_string()),

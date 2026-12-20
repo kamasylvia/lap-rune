@@ -2793,6 +2793,213 @@ where
     })
 }
 
+/// Lap `similarPhotoGroupingThresholds` (strictest → loosest cosine similarity).
+pub const SIMILAR_GROUP_THRESHOLDS: [f32; 4] = [0.97, 0.93, 0.90, 0.85];
+
+/// Lap `faceClusterThresholds` (cosine distance, strictest → loosest).
+pub const FACE_CLUSTER_EPSILONS: [f32; 4] = [0.35, 0.45, 0.55, 0.65];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimilarGroupOutcome {
+    pub groups: usize,
+    pub files: usize,
+    pub cancelled: bool,
+}
+
+/// Group similar images among the first `limit` embedded files (`afiles.embeds`) by cosine
+/// similarity ≥ `threshold`, writing Lap's `similarity_scans` / `similarity_groups` /
+/// `similarity_group_items` tables. Subset: single-link greedy grouping over the first
+/// `limit` embedded files (Lap scans the current query scope with its own graph clustering).
+pub fn group_similar_images<F>(
+    db_path: &std::path::Path,
+    threshold: f32,
+    limit: usize,
+    should_cancel: F,
+) -> Result<SimilarGroupOutcome, String>
+where
+    F: Fn() -> bool,
+{
+    fs_mutation_guard(db_path)?;
+    let mut conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    let mut items: Vec<(i64, Vec<f32>)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, embeds FROM afiles WHERE embeds IS NOT NULL ORDER BY id LIMIT ?1")
+            .map_err(|e| format!("prepare similar group: {e}"))?;
+        let rows = stmt
+            .query_map([limit as i64], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| format!("query similar group: {e}"))?;
+        for row in rows {
+            if should_cancel() {
+                return Ok(SimilarGroupOutcome { groups: 0, files: 0, cancelled: true });
+            }
+            let (id, blob) = row.map_err(|e| format!("similar group row: {e}"))?;
+            let mut vec = embedding_from_blob(&blob);
+            let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for x in &mut vec {
+                    *x /= norm;
+                }
+                items.push((id, vec));
+            }
+        }
+    }
+    // Single-link greedy groups: per group keep member vectors + (file_id, score) pairs.
+    let mut groups: Vec<(Vec<Vec<f32>>, Vec<(i64, f32)>)> = Vec::new();
+    for (i, (id, vec)) in items.iter().enumerate() {
+        if i % 16 == 0 && should_cancel() {
+            return Ok(SimilarGroupOutcome { groups: 0, files: 0, cancelled: true });
+        }
+        let mut best: Option<(usize, f32)> = None;
+        for (gi, (vecs, _)) in groups.iter().enumerate() {
+            for other in vecs {
+                let score = cosine_similarity(vec, other);
+                if score >= threshold && best.is_none_or(|(_, top)| score > top) {
+                    best = Some((gi, score));
+                }
+            }
+        }
+        if let Some((gi, score)) = best {
+            groups[gi].0.push(vec.clone());
+            groups[gi].1.push((*id, score));
+        } else {
+            groups.push((vec![vec.clone()], vec![(*id, 1.0)]));
+        }
+    }
+    let mut report = SimilarGroupOutcome { groups: 0, files: 0, cancelled: false };
+    let tx = conn.transaction().map_err(|e| format!("begin similar group tx: {e}"))?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS similarity_scans (id INTEGER PRIMARY KEY AUTOINCREMENT, scope_key TEXT NOT NULL UNIQUE, source_version INTEGER NOT NULL, status TEXT NOT NULL, file_count INTEGER NOT NULL DEFAULT 0, group_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, completed_at INTEGER); \
+         CREATE TABLE IF NOT EXISTS similarity_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, scan_id INTEGER NOT NULL, representative_file_id INTEGER NOT NULL, file_count INTEGER NOT NULL, latest_taken_date INTEGER NOT NULL DEFAULT 0, min_score REAL NOT NULL DEFAULT 0, max_score REAL NOT NULL DEFAULT 0); \
+         CREATE TABLE IF NOT EXISTS similarity_group_items (group_id INTEGER NOT NULL, file_id INTEGER NOT NULL, score REAL NOT NULL, is_keep INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (group_id, file_id));",
+    ).map_err(|e| format!("ensure similarity tables: {e}"))?;
+    tx.execute("DELETE FROM similarity_group_items", []).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM similarity_groups", []).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM similarity_scans", []).map_err(|e| e.to_string())?;
+    let kept: Vec<&(Vec<Vec<f32>>, Vec<(i64, f32)>)> = groups.iter().filter(|g| g.1.len() > 1).collect();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let scope_key = format!("rune:similar:threshold={threshold:.2}:limit={limit}");
+    tx.execute(
+        "INSERT INTO similarity_scans (scope_key, source_version, status, file_count, group_count, created_at, completed_at) VALUES (?1, 1, 'completed', ?2, ?3, ?4, ?4)",
+        rusqlite::params![scope_key, items.len() as i64, kept.len() as i64, now],
+    ).map_err(|e| format!("insert similarity scan: {e}"))?;
+    let scan_id = tx.last_insert_rowid();
+    for group in &kept {
+        let rep_id = group.1[0].0;
+        let min_score = group.1.iter().map(|(_, s)| *s).fold(f32::INFINITY, f32::min);
+        let max_score = group.1.iter().map(|(_, s)| *s).fold(f32::NEG_INFINITY, f32::max);
+        tx.execute(
+            "INSERT INTO similarity_groups (scan_id, representative_file_id, file_count, latest_taken_date, min_score, max_score) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+            rusqlite::params![scan_id, rep_id, group.1.len() as i64, min_score, max_score],
+        ).map_err(|e| format!("insert similarity group: {e}"))?;
+        let group_id = tx.last_insert_rowid();
+        for (file_id, score) in &group.1 {
+            tx.execute(
+                "INSERT OR REPLACE INTO similarity_group_items (group_id, file_id, score, is_keep) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![group_id, file_id, score, i64::from(*file_id == rep_id)],
+            ).map_err(|e| format!("insert similarity item: {e}"))?;
+        }
+        report.groups += 1;
+        report.files += group.1.len();
+    }
+    tx.commit().map_err(|e| format!("commit similar groups: {e}"))?;
+    Ok(report)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaceClusterOutcome {
+    pub clusters: usize,
+    pub assigned: usize,
+    pub persons_total: usize,
+}
+
+/// Cluster stored face embeddings (`faces.embedding`) by cosine distance ≤ `epsilon`
+/// (Lap `faceClusterThresholds`) into `persons`, assigning `faces.person_id`.
+/// Faces already attached to a non-Rune person are kept; re-running replaces the
+/// `人物 N` clusters created here. Subset of Lap's graph clustering (single-link greedy).
+pub fn cluster_face_embeddings(
+    db_path: &std::path::Path,
+    epsilon: f32,
+) -> Result<FaceClusterOutcome, String> {
+    fs_mutation_guard(db_path)?;
+    let mut conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open writable {}: {}", db_path.display(), e))?;
+    let mut items: Vec<(i64, Vec<f32>)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, embedding FROM faces WHERE embedding IS NOT NULL AND (person_id IS NULL OR person_id IN (SELECT id FROM persons WHERE name LIKE '人物 %')) ORDER BY id")
+            .map_err(|e| format!("prepare face cluster: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
+            .map_err(|e| format!("query face cluster: {e}"))?;
+        for row in rows {
+            let (face_id, blob) = row.map_err(|e| format!("face cluster row: {e}"))?;
+            let mut vec = embedding_from_blob(&blob);
+            let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for x in &mut vec {
+                    *x /= norm;
+                }
+                items.push((face_id, vec));
+            }
+        }
+    }
+    let mut clusters: Vec<Vec<Vec<f32>>> = Vec::new();
+    let mut assignment: Vec<(i64, usize)> = Vec::new();
+    for (face_id, vec) in &items {
+        let mut best: Option<(usize, f32)> = None;
+        for (ci, vecs) in clusters.iter().enumerate() {
+            for other in vecs {
+                let distance = 1.0 - cosine_similarity(vec, other);
+                if distance <= epsilon && best.is_none_or(|(_, d)| distance < d) {
+                    best = Some((ci, distance));
+                }
+            }
+        }
+        let ci = match best {
+            Some((ci, _)) => {
+                clusters[ci].push(vec.clone());
+                ci
+            }
+            None => {
+                clusters.push(vec![vec.clone()]);
+                clusters.len() - 1
+            }
+        };
+        assignment.push((*face_id, ci));
+    }
+    let tx = conn.transaction().map_err(|e| format!("begin face cluster tx: {e}"))?;
+    tx.execute("UPDATE faces SET person_id = NULL WHERE person_id IN (SELECT id FROM persons WHERE name LIKE '人物 %')", [])
+        .map_err(|e| format!("reset rune persons: {e}"))?;
+    tx.execute("DELETE FROM persons WHERE name LIKE '人物 %'", [])
+        .map_err(|e| format!("delete rune persons: {e}"))?;
+    let mut person_ids = Vec::with_capacity(clusters.len());
+    for (ci, _) in clusters.iter().enumerate() {
+        tx.execute("INSERT INTO persons (name) VALUES (?1)", rusqlite::params![format!("人物 {}", ci + 1)])
+            .map_err(|e| format!("insert person: {e}"))?;
+        person_ids.push(tx.last_insert_rowid());
+    }
+    for (face_id, ci) in &assignment {
+        tx.execute("UPDATE faces SET person_id = ?1 WHERE id = ?2", rusqlite::params![person_ids[*ci], face_id])
+            .map_err(|e| format!("assign face {face_id}: {e}"))?;
+    }
+    let persons_total: i64 = tx
+        .query_row("SELECT COUNT(*) FROM persons", [], |r| r.get(0))
+        .map_err(|e| format!("count persons: {e}"))?;
+    tx.commit().map_err(|e| format!("commit face clusters: {e}"))?;
+    Ok(FaceClusterOutcome {
+        clusters: clusters.len(),
+        assigned: assignment.len(),
+        persons_total: persons_total as usize,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DedupScanOutcome {
     pub groups: usize,
@@ -3347,6 +3554,35 @@ pub fn spawn_external_open(program: &str, path: &std::path::Path) -> Result<(), 
     }
 }
 
+/// `file.reveal`: select `path` in Finder (macOS `open -R`), or open its folder elsewhere.
+/// `LAP_RUNE_REVEAL_PROGRAM` swaps the opener so tests never touch Finder.
+pub fn reveal_path(path: &std::path::Path) -> Result<(), String> {
+    let env = std::env::var("LAP_RUNE_REVEAL_PROGRAM").unwrap_or_default();
+    if !env.trim().is_empty() {
+        return spawn_external_open(&env, path);
+    }
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg("-R").arg(path);
+        c
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = {
+        let folder = path.parent().ok_or_else(|| format!("no parent folder for {}", path.display()))?;
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(folder);
+        c
+    };
+    let status = cmd.status().map_err(|e| format!("spawn reveal: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("reveal program exited with {status}"))
+    }
+}
+
+/// Supplemental sidebar entries (R4/R5 GUI shell): collections, people, calendar
 /// Supplemental sidebar entries (R4/R5 GUI shell): collections, people, calendar
 /// months as (label, file_ids), tolerating absent optional tables.
 fn read_only_conn(db_path: &std::path::Path) -> Result<rusqlite::Connection, String> {
