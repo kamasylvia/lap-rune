@@ -1680,6 +1680,32 @@ fn poll_slideshow(s: &mut AppState, clock: f64, tx: &mut Tx) {
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command('=') || ev.is_command('+') {
+        let steps = [0.8_f32, 0.9, 1.0, 1.1, 1.2];
+        let cur = s.font_scale.get();
+        let idx = steps.iter().position(|v| (*v - cur).abs() < 0.01).unwrap_or(2);
+        let next = steps[(idx + 1).min(steps.len() - 1)];
+        s.font_scale.set(next);
+        FONT_SCALE_BITS.store(next.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let _ = save_ui_state(s);
+        return true;
+    }
+    if ev.is_command('-') {
+        let steps = [0.8_f32, 0.9, 1.0, 1.1, 1.2];
+        let cur = s.font_scale.get();
+        let idx = steps.iter().position(|v| (*v - cur).abs() < 0.01).unwrap_or(2);
+        let next = steps[idx.saturating_sub(1)];
+        s.font_scale.set(next);
+        FONT_SCALE_BITS.store(next.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let _ = save_ui_state(s);
+        return true;
+    }
+    if ev.is_command('0') {
+        s.font_scale.set(1.0);
+        FONT_SCALE_BITS.store(1.0_f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let _ = save_ui_state(s);
+        return true;
+    }
     if matches!(ev.key, Key::Escape) {
         if s.viewer_open.get() {
             s.viewer_open.set(false);
@@ -4150,7 +4176,29 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(ui_label(format!("版本 0.5.0-r0 · commit {}", app_commit_short()), 11.0, 500.0, ui_text()))
                         .child(ui_label(format!("模型 {present_count}/{} · DB user_version {}", models.len(), db_version), 10.5, 400.0, ui_muted()))
                         .child(ui_label("更新：R6 前禁用（无上游 updater endpoint / 签名）", 10.5, 400.0, ui_muted()))
-                        .child(ui_label("仓库 / Issues / Privacy: github.com/kamasylvia/lap-rune", 10.5, 400.0, ui_muted()))
+                        .child(row().gap(8.0)
+                            .child(lap_pill("about-repo", "仓库".to_string(), false, |st: &mut AppState, _| {
+                                let program = std::env::var("LAP_RUNE_OPEN_PROGRAM").unwrap_or_else(|_| "open".to_string());
+                                *st.external_open_status.borrow_mut() = match lap_core::spawn_external_open(&program, Path::new("https://github.com/kamasylvia/lap-rune")) {
+                                    Ok(()) => format!("链接已打开: https://github.com/kamasylvia/lap-rune ({program})"),
+                                    Err(e) => format!("链接错误: {e}"),
+                                };
+                            }))
+                            .child(lap_pill("about-issues", "Issues".to_string(), false, |st: &mut AppState, _| {
+                                let program = std::env::var("LAP_RUNE_OPEN_PROGRAM").unwrap_or_else(|_| "open".to_string());
+                                *st.external_open_status.borrow_mut() = match lap_core::spawn_external_open(&program, Path::new("https://github.com/kamasylvia/lap-rune/issues")) {
+                                    Ok(()) => format!("链接已打开: https://github.com/kamasylvia/lap-rune/issues ({program})"),
+                                    Err(e) => format!("链接错误: {e}"),
+                                };
+                            }))
+                            .child(lap_pill("about-privacy", "Privacy".to_string(), false, |st: &mut AppState, _| {
+                                let program = std::env::var("LAP_RUNE_OPEN_PROGRAM").unwrap_or_else(|_| "open".to_string());
+                                *st.external_open_status.borrow_mut() = match lap_core::spawn_external_open(&program, Path::new("https://github.com/kamasylvia/lap-rune/blob/main/PRIVACY.md")) {
+                                    Ok(()) => format!("链接已打开: https://github.com/kamasylvia/lap-rune/blob/main/PRIVACY.md ({program})"),
+                                    Err(e) => format!("链接错误: {e}"),
+                                };
+                            })))
+                        .child(ui_label(format!("链接状态: {}", s.external_open_status.borrow()), 10.0, 400.0, ui_muted()))
                         .child(ui_label("许可与构建时间：待关于页链接迁移", 10.5, 400.0, ui_muted()));
                 }
             }

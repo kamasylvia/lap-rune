@@ -13,12 +13,12 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
 | 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 30 | 41 | 0 | 0 |
 | 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 13 | 3 | 0 |
-| 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 13 | 19 | 6 | 0 |
+| 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 14 | 19 | 5 | 0 |
 | 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 2 | 1 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
-| 12. 关于 / 更新 / 发布 | 1 | 3 | 0 | 2 |
-| **Total** | **74** | **123** | **13** | **2** |
+| 12. 关于 / 更新 / 发布 | 2 | 2 | 0 | 2 |
+| **Total** | **76** | **122** | **12** | **2** |
 
 ## Per-batch gate (mandatory)
 
@@ -211,7 +211,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | ID | Lap action(s) | Default Lap shortcut | Lap Rune status / missing |
 |---|---|---|---|
 | SC-01 | `app.sidebar.toggle` | ⌘B | PARTIAL: sidebar toggle button; no ⌘B key verified/handled? |
-| SC-02 | `app.scale.increase/decrease/reset` | ⌘=/⌘-/⌘0 | MISSING: font scale shortcuts not wired. |
+| SC-02 | `app.scale.increase/decrease/reset` | ⌘=/⌘-/⌘0 | DONE: `on_key` handles command `=`/`+`, `-`, `0` cycling font_scale 0.8..1.2 / reset 1.0 and persists; real-window CGEvent cmd+= → font_scale 1.1, cmd+- → 1.0, cmd+0 → 1.0 (`/tmp/b11.json`). |
 | SC-03 | `app.preferences` | ⌘, | PARTIAL: `e` key and gear open settings; ⌘, not verified. |
 | SC-04 | `app.search` | ⌘/ | PARTIAL: `q`/toolbar opens search; ⌘/ not verified. |
 | SC-05 | `view.zoomIn/zoomOut` (thumbnails) | arrows/± | PARTIAL: grid size toolbar buttons, no full wheel/key matrix parity. |
@@ -292,7 +292,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | ID | Lap source ref | Lap Rune status | Missing bits / verification |
 |---|---|---|---|
 | META-01 | SettingsAbout product/version/commit | PARTIAL | version 0.5.0-r0 + short commit + models/DB user_version; missing build time/license/links. |
-| META-02 | GitHub issues/privacy/sponsor links | PARTIAL | About tab shows repo/issues/privacy text (`github.com/kamasylvia/lap-rune`) and version/commit; links are not clickable, sponsor link missing. |
+| META-02 | GitHub issues/privacy/sponsor links | DONE (subset): About tab has clickable 仓库/Issues/Privacy buttons (`about-repo/about-issues/about-privacy`) calling `spawn_external_open`; real-window click with LAP_RUNE_OPEN_PROGRAM=/usr/bin/true showed `链接已打开: https://github.com/kamasylvia/lap-rune` (`/tmp/settings-about-links.png`); sponsor link still omitted. |
 | META-03 | Updater / update channel | INTENTIONAL-DROP (until R6) | Tauri updater removed; no upstream endpoint/pubkey; fork updater deferred to R6 owner-gated. |
 | META-04 | Telemetry | INTENTIONAL-DROP | Aptabase removed; no telemetry. |
 | META-05 | Release automation | PARTIAL | `.github/workflows/release-rune.yml` draft workflow_dispatch builds macOS bridge zip draft release; not executed; raw binary placeholder must be real `.app`; owner-gated R6. |
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Behavior pass 9: About links clickable (`about-repo` click → `链接状态: 链接已打开: https://github.com/kamasylvia/lap-rune (/usr/bin/true)`, `/tmp/settings-about-links.png`; Issues/Privacy same handler) and SC-02 font-scale shortcuts via on_key cmd+=/cmd-/cmd0 observed persisted 1.1→1.0→1.0 (`/tmp/b11.json`); META-02 + SC-02 updated (META-02 DONE subset, SC-02 DONE). Counts **76 DONE / 122 PARTIAL / 12 MISSING / 2 DROP** (shortcuts 14/19/5, about 2/2/0).
 - Behavior pass 8: metadata defaults wired — `XmpFields` gained `creator`/`rights` read/write (`dc:creator` Seq, `dc:rights` Alt); metadata dialog prefilled from XMP or settings `default_creator`/`default_copyright` (`/tmp/settings-metadata-defaults.png`), save through `--xmp` auto writeback wrote both tags into the canonical/stem sidecar (verified file 694 on `/tmp/b9.db`); SET-58/SET-59 DONE. Counts **74 DONE / 123 PARTIAL / 13 MISSING / 2 DROP** (settings 30/41/0/0).
 - Behavior pass 7: camera sort order parsed from screenshots (SET-20 DONE): asc vs count-desc card sequences above; counts **72 DONE / 125 PARTIAL / 13 MISSING / 2 DROP** (settings 28/43/0/0). No code change; binary remains `97605524ef` (bundle `c1141656`).
 - Behavior pass 6: semantic threshold applied to `nearest_embeddings` results (strict 0 / standard 93 results observed, `/tmp/settings-search-threshold-{0,2}.png`); `face_enabled` gates people view (off notice `/tmp/settings-face-off.png`, on `人物 2 Alice/Bob` `/tmp/settings-face-on.png`); SET-53 + SET-55 flip DONE, SEARCH-03/05 + AI-06 evidence updated. Counts **71 DONE / 126 PARTIAL / 13 MISSING / 2 DROP** (settings 27/44/0/0).
