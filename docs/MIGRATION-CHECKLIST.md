@@ -12,13 +12,13 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 4. 搜索 | 2 | 4 | 0 | 0 |
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
 | 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 30 | 41 | 0 | 0 |
-| 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 5 | 15 | 0 | 0 |
+| 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 6 | 14 | 0 | 0 |
 | 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 17 | 20 | 0 | 1 |
 | 9. 拖放 / 原生集成 | 1 | 5 | 0 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 3 | 0 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
 | 12. 关于 / 更新 / 发布 | 2 | 2 | 0 | 2 |
-| **Total** | **80** | **129** | **0** | **3** |
+| **Total** | **81** | **128** | **0** | **3** |
 
 ## Per-batch gate (mandatory)
 
@@ -200,7 +200,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | DLG-13 | Theme editor dialog | DONE (subset): light/dark selectors + theme IDs persist; added `theme_accent` 5-color palette (紫/蓝/绿/橙/红) applied live through `ACCENT_HUE_BITS` and persisted; real-window click changed label 紫→蓝, JSON `theme_accent:1`, screenshots `/tmp/settings-theme-before.png` → `/tmp/settings-theme-accent.png` (15,218 px diff); full custom multicolor editor still not built. |
 | DLG-14 | `RefreshFileInfoDialog.vue` | PARTIAL | backend refresh info seam; no dialog UI. |
 | DLG-15 | `EditCaptureMetadataDialog.vue` | PARTIAL | metadata dialog edits title/description/rating + creator/copyright written to XMP (`/tmp/settings-metadata-defaults.png`); capture EXIF fields (camera/lens/date) are read-only, not edited in dialog. |
-| DLG-16 | `IndexRecoveryDialog.vue` | PARTIAL | DB quick_check/backup/restore backend + Advanced buttons exist; no automatic broken-index recovery dialog on startup. |
+| DLG-16 | `IndexRecoveryDialog.vue` | DONE (subset): corrupt/unreadable DB in window startup sets dialog 17 索引恢复 with `数据库无法读取或 quick_check 未通过…`, health check `失败 / 不可读`, buttons `高级备份/恢复` (opens Advanced tab) and `重新检查`; fixture `/tmp/corrupt.db` screenshot `/tmp/settings-recovery-dialog.png`; automatic repair remains manual via backup/restore. |
 | DLG-17 | ImportOfficialLapDialog | DONE | Settings import row + backend copy/snapshot/collision/abort verified; quick dialog UI present. |
 | DLG-18 | Library switch / add / edit / remove dialog | PARTIAL | library list/switch/relink + `LibraryStore` backend; settings row; no full Lap library manager UI? switch dialog rows verified with fixture; mark PARTIAL for add/edit/hide/reorder UI. |
 | DLG-19 | Confirm / two-step delete | DONE | dangerous permanent two-click confirm + backdrop dim; tree proof in #5. |
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Behavior pass 15: DLG-16 recovery dialog — window DB query failure no longer exits; sets dialog 17 索引恢复 (`/tmp/corrupt.db` tree: 索引恢复, 数据库无法读取或 quick_check 未通过, 数据库健康检查: 失败 / 不可读, 高级备份/恢复, 重新检查; `/tmp/settings-recovery-dialog.png`). Counts **81 DONE / 128 PARTIAL / 0 MISSING / 3 DROP** (dialogs 6/14/0/0).
 - Behavior pass 14: SC-18 DONE subset — `viewer_image_el` honors `raw_preview_source`: 0 embedded thumb, 1 rendered 1600px, 2 brightened ffmpeg eq preview with separate cache key; screenshots `/tmp/raw-preview-{0,1,2}.png` mean luminance 6.00/82.51/107.58. Counts **80 DONE / 129 PARTIAL / 0 MISSING / 3 DROP** (shortcuts 17/20/0/1).
 - Behavior pass 13: AI-05 PARTIAL — `image_search_model` selector + model file presence status; semantic worker loads multilingual model when selected and reports missing tokenizer error (`/tmp/settings-multilingual-model.png`, `/tmp/settings-multilingual-search-error.png`); SC-18 PARTIAL — viewer `y` cycles/persists `raw_preview_source` (JSON 2, `/tmp/settings-raw-preview-cycle.png`), image pixels still use same preview path. Counts **79 DONE / 130 PARTIAL / 0 MISSING / 3 DROP** (AI group 4/3/0/0).
 - Behavior pass 12: DLG-13 custom accent live effect — `theme_accent` row in 通用 (`settings-theme_accent`) cycles 5 accent hues, updates `ui_accent()` live and persists (`/tmp/b13.json` `theme_accent:1`, label 紫→蓝, `/tmp/settings-theme-accent.png`, 15,218 px diff vs before); DLG-13 DONE subset (full multicolor editor still limited). Counts **79 DONE / 129 PARTIAL / 1 MISSING / 3 DROP** (dialogs 5/15/0/0).

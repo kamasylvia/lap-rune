@@ -4247,6 +4247,15 @@ fn lap_dialog(s: &AppState) -> El {
             }
             ("设置", body)
         }
+        17 => ("索引恢复", col().gap(8.0)
+            .child(ui_label("数据库无法读取或 quick_check 未通过。请先备份/恢复数据库，或切换到其他图库。", 11.5, 400.0, ui_text()))
+            .child(ui_label(format!("数据库健康检查: {}", if lap_core::database_health(s.db_path.borrow().as_path()).is_ok() { "通过" } else { "失败 / 不可读" }), 10.5, 400.0, ui_muted()))
+            .child(row().gap(8.0)
+                .child(lap_pill("recovery-open-settings", "高级备份/恢复".to_string(), false, |st: &mut AppState, _| { st.dialog.set(4); st.settings_tab.set(6); }))
+                .child(lap_pill("recovery-recheck", "重新检查".to_string(), false, |st: &mut AppState, _| {
+                    let ok = lap_core::database_health(st.db_path.borrow().as_path()).is_ok();
+                    *st.dialog_result.borrow_mut() = if ok { "数据库检查通过".to_string() } else { "数据库检查失败".to_string() };
+                })))),
         16 => ("确认清理缓存", col().gap(8.0)
             .child(ui_label("将删除未使用的缩略图缓存文件与孤立记录，保留仍被引用的缩略图。", 11.5, 400.0, ui_text()))
             .child(ui_label(format!("缓存: {}", match state_cache_root(s) { Some(p) => p.display().to_string(), None => "未设置".to_string() }), 10.5, 400.0, ui_muted()))),
@@ -5967,7 +5976,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         shell = shell.child(info);
     }
     let dlg = s.dialog.get();
-    if (1..=7).contains(&dlg) || dlg == 16 {
+    if (1..=7).contains(&dlg) || dlg == 16 || dlg == 17 {
         col()
             .key("lap-root")
             .w_full()
@@ -5975,7 +5984,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .fill(ui_bg())
             .child(shell)
             .child(rune::el().key("dialog-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(ui_overlay()).opacity(if ui_light() { 0.35 } else { 0.55 }))
-            .child(lap_dialog(s).absolute(if dlg == 4 { 290.0 } else if dlg == 16 { 380.0 } else { 430.0 }, if dlg == 4 { 38.0 } else if dlg == 16 { 180.0 } else { 130.0 }))
+            .child(lap_dialog(s).absolute(if dlg == 4 { 290.0 } else if dlg == 16 || dlg == 17 { 380.0 } else { 430.0 }, if dlg == 4 { 38.0 } else if dlg == 16 || dlg == 17 { 180.0 } else { 130.0 }))
     } else {
         let mut root = col()
             .key("lap-root")
@@ -8157,11 +8166,17 @@ fn main() {
         name_contains: cli.search.clone(),
         ..Default::default()
     };
+    let mut db_recovery = false;
     let records = match backend.query_files(&query) {
         Ok(records) => records,
         Err(error) => {
             eprintln!("lap-rune-bridge: query failed: {error}");
-            std::process::exit(1);
+            if cli.window {
+                db_recovery = true;
+                Vec::new()
+            } else {
+                std::process::exit(1);
+            }
         }
     };
 
@@ -10325,7 +10340,7 @@ fn main() {
             viewer_rotate: Cell::new(saved_rotate),
             viewer_rating: Cell::new(0),
             viewer_favorite: Cell::new(false),
-            dialog: Cell::new(0),
+            dialog: Cell::new(if db_recovery { 17 } else { 0 }),
             dialog_result: RefCell::new(String::new()),
             dialog_permanent_armed: Cell::new(false),
             db_path: Rc::new(RefCell::new(cli.db_path.clone())),
