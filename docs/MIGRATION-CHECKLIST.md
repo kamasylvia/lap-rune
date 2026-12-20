@@ -11,14 +11,14 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 3. 查看器 | 5 | 10 | 0 | 0 |
 | 4. 搜索 | 2 | 2 | 2 | 0 |
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
-| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 16 | 55 | 0 | 0 |
+| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 18 | 53 | 0 | 0 |
 | 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 10 | 6 | 0 |
 | 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 12 | 19 | 7 | 0 |
 | 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 1 | 2 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 4 | 5 | 1 | 0 |
 | 12. 关于 / 更新 / 发布 | 1 | 2 | 1 | 2 |
-| **Total** | **55** | **131** | **24** | **2** |
+| **Total** | **57** | **129** | **24** | **2** |
 
 ## Per-batch gate (mandatory)
 
@@ -124,11 +124,11 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-13 | File delete behavior (`fileDeleteBehavior`) | `trash` | `file_delete_behavior` (Rune) | trash vs permanent | PARTIAL: selector persists 移到回收站/永久删除; dialog-confirm label+decision now follows setting (code, unobserved dialog screenshot); persistent-delete still requires explicit confirmation flow polish. |
 | SET-14 | `debugMode` | false | `debug_mode` (Rune) | debug diagnostics | PARTIAL: toggle persists; diagnostics UI not wired (CLI `--diagnostics`). |
 | SET-15 | Folder sort (`folderSort`) | 0 name asc | `folder_sort` (Rune) | folder tree order | PARTIAL: selector persists 4 modes; folder tree order still fixed. |
-| SET-16 | Calendar sort (`calendarSort`) | 0 taken asc | `calendar_sort` (Rune) | calendar grouping sort | PARTIAL: selector persists 6 modes; calendar grouping order not applied yet. |
-| SET-17 | Tag sort (`tagSort`) | 0 name asc | `tag_sort` (Rune) | tag order | PARTIAL: selector persists 4 modes; tag rail order not applied yet. |
+| SET-16 | Calendar sort (`calendarSort`) | 0 taken asc | `calendar_sort` (Rune) | calendar grouping sort | PARTIAL: selector persists 6 modes; month order reverses for odd modes (taken desc); created/modified sorts unavailable; no screenshot proof yet. |
+| SET-17 | Tag sort (`tagSort`) | 0 name asc | `tag_sort` (Rune) | tag order | DONE: selector persists 4 modes; tag rail sorts by chosen mode (name asc/desc, count asc/desc); mode 1 real-window tree `酸奶 选中 小小张 媛媛 出片 tif` matches DB name-desc query; screenshot `/tmp/settings-behavior-tags-sorted.png`; fixture `/tmp/b2.json`. |
 | SET-18 | Location sort (`locationSort`) | 0 | `location_sort` (Rune) | location order | PARTIAL: selector persists 4 modes; Location view not migrated. |
-| SET-19 | Person sort (`personSort`) | 0 | `person_sort` (Rune) | person order | PARTIAL: selector persists 4 modes; people order not applied yet. |
-| SET-20 | Camera/lens sort (`cameraSort`) | 0 | `camera_sort` (Rune) | camera order | PARTIAL: selector persists 4 modes; camera/lens order not applied yet. |
+| SET-19 | Person sort (`personSort`) | 0 | `person_sort` (Rune) | person order | PARTIAL: selector persists 4 modes; people view sorts by name/count (code); no person fixture screenshot proof yet. |
+| SET-20 | Camera/lens sort (`cameraSort`) | 0 | `camera_sort` (Rune) | camera order | PARTIAL: selector persists 4 modes; camera/lens lists sort by name/count (code); screenshot proof pending. |
 | SET-21 | Show subfolder files (`showSubfolderFiles`) | false | `show_subfolder_files` (Rune) | include subfolder files | PARTIAL: toggle persists; subfolder file inclusion behavior not wired. |
 | SET-22 | Group RAW+JPEG (`groupRawJpegPairs`) | false | `group_raw_pairs` (Rune) | raw pairing display | PARTIAL: toggle persists (`group_raw_pairs`); raw_jpeg_pairs scan/index exists; grid pairing grouping still not wired. |
 | SET-23 | RAW pair display source (`rawPairDisplaySource`) | `jpeg` | `raw_pair_display_source` (Rune) | jpeg/raw when grouped | PARTIAL: selector persists JPEG/RAW; grid pairing display not wired. |
@@ -147,10 +147,10 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-36 | Primary grid label (`grid.labelPrimary`) | 1 Name | `grid_label_primary` (Rune) | card label | PARTIAL: selector persists 无/文件名; tile still always shows name. |
 | SET-37 | Secondary grid label (`grid.labelSecondary`) | 3 Dimension | `grid_label_secondary` (Rune) | secondary label | DONE (migrated subset): selector persists 无/名称/尺寸; dimension mode observed in tile tree `JPG 172...jpg 6336×8974` + screenshot `/tmp/settings-behavior-grid.png`. |
 | SET-38 | Thumbnail badge (`grid.thumbnailBadge`) | 0 empty | `thumbnail_badge` (Rune) | format/ISO/shutter/etc badge | PARTIAL: selector persists 7 choices; file-format mode observed (`JPG` badge in tile tree + `/tmp/settings-behavior-grid.png`); ISO/shutter/aperture/focal/exposure badge data not wired yet. |
-| SET-39 | Hover info tooltip (`grid.hoverInfoTooltip`) | false | `hover_info_tooltip` (Rune) | tooltip on grid hover | PARTIAL: toggle persists; hover tooltip layer not wired. |
+| SET-39 | Hover info tooltip (`grid.hoverInfoTooltip`) | false | `hover_info_tooltip` (Rune) | tooltip on grid hover | PARTIAL: toggle persists; `on_hover_change` tile handler + `grid-hover-tooltip` overlay (name·W×H·type) added, but automated pointer test did not show overlay (event/positioning unverified); keep PARTIAL. |
 | SET-40 | Filmstrip preview position (`grid.previewPosition`) | 1 bottom | `preview_position` (Rune) | viewer preview placement | PARTIAL: selector persists 顶部/底部/左侧/右侧; preview stays bottom. |
 | SET-41 | Viewer fit mode (`imageFitMode`) | `fit` | `image_fit_mode` (Rune) | fit/shrink | PARTIAL: selector persists 适应/仅缩小; viewer still uses fixed SurfaceFit::Fit. |
-| SET-42 | Mouse wheel mode (`mouseWheelMode`) | 1 zoom | `mouse_wheel_mode` (Rune) | wheel prev/next vs zoom | PARTIAL: selector persists 上一张/缩放; viewer wheel behavior not wired. |
+| SET-42 | Mouse wheel mode (`mouseWheelMode`) | 1 zoom | `mouse_wheel_mode` (Rune) | wheel prev/next vs zoom | DONE: viewer canvas `on_wheel` honors mode; zoom mode real-window 100%→133% (`/tmp/settings-behavior-viewer-zoom.png`), prev/next mode record 5/10000→9/10000 (`/tmp/settings-behavior-wheel-prevnext.png`); fixture `/tmp/b2w.json`. |
 | SET-43 | Slideshow interval (`slideShowInterval`) | 1s | `slideshow_interval_ms` (Rune) | 1/3/5/10/30/60s | PARTIAL: `settings-slideshow-interval` row wired to `slideshow_interval_ms: Cell<u64>` (poll_slideshow uses it) + persists; live tick/timeout not separately observed. |
 | SET-44 | Slideshow transition (`slideShowTransition`) | 0 Slide | `slideshow_transition` (Rune) | Slide/Fade/None | PARTIAL: selector persists 3 modes; transition animation not wired. |
 | SET-45 | Navigator view mode (`navigatorViewMode`) | 0 Auto | `navigator_view_mode` (Rune) | Auto/Always/Hide | PARTIAL: selector persists 3 modes; navigator panel not wired. |
@@ -301,7 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
-- `SET-*` — tabs batch + behavior pass: real 9 Lap tabs + persisted controls for all SET rows; grid primary/secondary label + file-format badge + detailed status bar now render real tile/status text (`/tmp/settings-behavior-grid.png`, fixture `/tmp/beh.json`); counts 55 DONE / 131 PARTIAL / 24 MISSING / 2 DROP, settings 16/55/0/0. Screenshots `/tmp/settings-tab-0-general.png` .. `/tmp/settings-tab-8-about.png`, `/tmp/settings-tab-general-light-font.png`, `/tmp/settings-tab-advanced-token.png`, `/tmp/settings-behavior-grid.png`; persistence `/tmp/settings-tabs.json`.
+- `SET-*` — tabs + behavior passes: real 9 Lap tabs + persisted controls; grid labels/badge/status detail render real text (`/tmp/settings-behavior-grid.png`); tag_sort applied/verified (`/tmp/settings-behavior-tags-sorted.png`); viewer wheel mode zoom 100→133% (`/tmp/settings-behavior-viewer-zoom.png`) and prev/next record 5→9 (`/tmp/settings-behavior-wheel-prevnext.png`); calendar/person/camera sort code wired (screenshot pending); hover tooltip code wired but pointer proof missing. Counts 57 DONE / 129 PARTIAL / 24 MISSING / 2 DROP (settings 18/53/0/0).
 
 ## Verification evidence index
 

@@ -2084,6 +2084,8 @@ struct AppState {
     settings_creator_edit: TextEdit,
     settings_copyright_edit: TextEdit,
     settings_map_token_edit: TextEdit,
+    hover_file: Cell<Option<i64>>,
+    viewer_wheel_accum: Cell<f32>,
     slideshow_playing: Cell<bool>,
     auto_advance: Cell<bool>,
     slideshow_interval_ms: Cell<u64>,
@@ -3251,6 +3253,15 @@ fn settings_tab_button(s: &AppState, idx: u8, label: &'static str) -> El {
     })
 }
 
+fn sort_name_count(items: &mut [(String, u64)], mode: usize) {
+    match mode {
+        1 => items.sort_by(|a, b| b.0.to_lowercase().cmp(&a.0.to_lowercase()).then_with(|| a.1.cmp(&b.1))),
+        2 => items.sort_by_key(|x| x.1),
+        3 => items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))),
+        _ => items.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.1.cmp(&b.1))),
+    }
+}
+
 fn ellipsize_middle(input: &str, max_chars: usize) -> String {
     let chars: Vec<char> = input.chars().collect();
     if chars.len() <= max_chars {
@@ -3365,6 +3376,13 @@ fn lap_grid_tile(s: &AppState, i: usize) -> El {
             state.selected_file.set(i);
             state.last_clicked.set(Some(i));
             state.context_file.set(Some(rec_id));
+        })
+        .on_hover_change(move |state: &mut AppState, inside: bool, _tx: &mut Tx| {
+            if inside {
+                state.hover_file.set(Some(rec_id));
+            } else if state.hover_file.get() == Some(rec_id) {
+                state.hover_file.set(None);
+            }
         })
         .on_double_press(move |state: &mut AppState| {
             state.selected_file.set(i);
@@ -4269,6 +4287,9 @@ fn lap_screen_view(s: &AppState) -> El {
             let mut months: Vec<String> = dates.iter().map(|(d, _)| d.get(..7).unwrap_or("").to_string()).collect();
             months.sort();
             months.dedup();
+            if settings_extra_value(s, "calendar_sort").parse::<usize>().unwrap_or(0) % 2 == 1 {
+                months.reverse();
+            }
             if months.is_empty() {
                 return col().key("calendar-view").w_full().grow(1.0).center().child(ui_label("暂无拍摄日期", 14.0, 500.0, ui_muted()));
             }
@@ -4352,7 +4373,14 @@ fn lap_screen_view(s: &AppState) -> El {
             col().key("calendar-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(8.0).fill(ui_main()).child(header).child(weekdays).child(grid)
         }
         2 => {
-            let people = lap_core::SqlitePersonQuery::new(&db).list_people().unwrap_or_default();
+            let mut people = lap_core::SqlitePersonQuery::new(&db).list_people().unwrap_or_default();
+            let mode = settings_extra_value(s, "person_sort").parse::<usize>().unwrap_or(0);
+            people.sort_by(|a, b| match mode {
+                1 => b.name.to_lowercase().cmp(&a.name.to_lowercase()),
+                2 => a.count.cmp(&b.count),
+                3 => b.count.cmp(&a.count),
+                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            });
             let mut view = col().key("people-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(12.0).fill(ui_main());
             view = view.child(row().w_full().center_y().child(ui_label(format!("人物  {}", people.len()), 16.0, 700.0, ui_text())));
             if people.is_empty() {
@@ -4394,7 +4422,14 @@ fn lap_screen_view(s: &AppState) -> El {
             view.child(rows)
         }
         3 => {
-            let tags = lap_core::SqliteTagQuery::new(&db).list_tags().unwrap_or_default();
+            let mut tags = lap_core::SqliteTagQuery::new(&db).list_tags().unwrap_or_default();
+            let mode = settings_extra_value(s, "tag_sort").parse::<usize>().unwrap_or(0);
+            tags.sort_by(|a, b| match mode {
+                1 => b.name.to_lowercase().cmp(&a.name.to_lowercase()),
+                2 => a.count.cmp(&b.count),
+                3 => b.count.cmp(&a.count),
+                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            });
             let mut view = col().key("tags-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(10.0).fill(ui_main());
             view = view.child(ui_label(format!("标签  {}", tags.len()), 16.0, 700.0, ui_text()));
             let mut wrap = col().w_full().gap(8.0);
@@ -4546,8 +4581,11 @@ fn lap_screen_view(s: &AppState) -> El {
             view.child(col().w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
         }
         8 => {
-            let cameras = lap_core::camera_info(&db).unwrap_or_default();
-            let lenses = lap_core::lens_info(&db).unwrap_or_default();
+            let mut cameras = lap_core::camera_info(&db).unwrap_or_default();
+            let mut lenses = lap_core::lens_info(&db).unwrap_or_default();
+            let cam_mode = settings_extra_value(s, "camera_sort").parse::<usize>().unwrap_or(0);
+            sort_name_count(&mut cameras, cam_mode);
+            sort_name_count(&mut lenses, cam_mode);
             let mut view = col().key("camera-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(10.0).fill(ui_main());
             view = view.child(ui_label(format!("相机  {}  ·  镜头 {}", cameras.len(), lenses.len()), 16.0, 700.0, ui_text()));
             let mut list = col().w_full().gap(8.0);
@@ -5281,15 +5319,35 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         let selected_record = s.records.borrow().get(selected_file.min(s.records.borrow().len().saturating_sub(1))).cloned();
         let mut canvas = col()
             .key("viewer-canvas")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .fill(viewer_bg(s))
-            .clip_rounded(0.0)
-            .center()
-            .gap(10.0)
-            .px(12.0)
-            .py(10.0);
+            .w_full().grow(1.0).min_h(0.0).fill(viewer_bg(s)).clip_rounded(0.0).center().gap(10.0).px(12.0).py(10.0)
+            .on_wheel(|s: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
+                if !s.viewer_open.get() { return false; }
+                let delta = -ev.dy;
+                if settings_extra_value(s, "mouse_wheel_mode").parse::<usize>().unwrap_or(1) == 0 {
+                    let acc = s.viewer_wheel_accum.get() + delta;
+                    let steps = (acc / 40.0).trunc();
+                    if steps == 0.0 {
+                        s.viewer_wheel_accum.set(acc);
+                    } else {
+                        let total = s.records.borrow().len();
+                        if total > 0 {
+                            let next = (s.selected_file.get() as i64 + steps as i64).clamp(0, total as i64 - 1) as usize;
+                            s.selected_file.set(next);
+                            let rec = s.records.borrow().get(next).cloned();
+                            if let Some(rec) = rec {
+                                s.viewer_rating.set(rec.rating.unwrap_or(0).clamp(0, 5) as u8);
+                                s.viewer_favorite.set(rec.is_favorite);
+                                s.viewer_culling.set(rec.culling_flag.unwrap_or(0).clamp(0, 2) as u8);
+                            }
+                        }
+                        s.viewer_wheel_accum.set(acc - steps * 40.0);
+                    }
+                } else {
+                    let factor = if delta > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                    s.viewer_zoom.set((s.viewer_zoom.get() * factor).clamp(0.25, 4.0));
+                }
+                true
+            });
         let mut caption_primary = String::new();
         let mut caption_source = String::new();
         if let Some(record) = &selected_record {
@@ -5590,15 +5648,32 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         info = info.child(ui_label("未选择文件", 12.0, 400.0, ui_muted()));
     }
 
-    let mut main_col = col()
-        .key("lap-main")
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .h_full()
-        .fill(ui_main())
-        .child(top_bar)
-        .child(content);
+        let mut main_col = col()
+            .key("lap-main")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .h_full()
+            .fill(ui_main())
+            .child(top_bar)
+            .child(content);
+        if settings_extra_value(s, "hover_info_tooltip") == "true"
+            && let Some(hid) = s.hover_file.get()
+            && let Some(rec) = s.records.borrow().iter().find(|r| r.id == hid)
+        {
+            main_col = main_col.child(
+                row()
+                    .key("grid-hover-tooltip")
+                    .absolute(420.0, 82.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .fill(ui_side())
+                    .border(1.0, ui_accent())
+                    .shadow(10.0, 24.0, ui_shadow())
+                    .child(ui_label(format!("{} · {}×{} · {}", rec.name, rec.width.unwrap_or(0), rec.height.unwrap_or(0), rec.file_type.map(|t| if t == 2 { "视频" } else { "图像" }).unwrap_or("文件")), 11.0, 500.0, ui_text())),
+            );
+        }
     if s.show_status_bar.get() {
         let status_detail = settings_extra_value(s, "status_bar_fields").parse::<usize>().unwrap_or(0) == 1;
         let status_right = sel.as_ref().map(|r| {
@@ -10034,6 +10109,8 @@ fn main() {
             settings_creator_edit: TextEdit::new(settings_values_init.get("default_creator").cloned().unwrap_or_default()),
             settings_copyright_edit: TextEdit::new(settings_values_init.get("default_copyright").cloned().unwrap_or_default()),
             settings_map_token_edit: TextEdit::new(settings_values_init.get("map_token").cloned().unwrap_or_default()),
+            hover_file: Cell::new(None),
+            viewer_wheel_accum: Cell::new(0.0),
             slideshow_playing: Cell::new(false),
             auto_advance: Cell::new(true),
             slideshow_interval_ms: Cell::new(slideshow_interval_ms),
