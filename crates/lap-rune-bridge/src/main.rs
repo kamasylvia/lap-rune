@@ -3222,7 +3222,7 @@ fn ui_control() -> rune::Color { if ui_light() { rune::oklch(0.905, 0.004, 270.0
 fn ui_border() -> rune::Color { if ui_light() { rune::oklch(0.80, 0.005, 270.0) } else { rune::oklch(0.29, 0.005, 270.0) } }
 fn ui_text() -> rune::Color { if ui_light() { rune::oklch(0.20, 0.004, 270.0) } else { rune::oklch(0.93, 0.003, 270.0) } }
 fn ui_muted() -> rune::Color { if ui_light() { rune::oklch(0.46, 0.005, 270.0) } else { rune::oklch(0.63, 0.005, 270.0) } }
-fn ui_accent() -> rune::Color { rune::oklch(0.68, 0.16, 285.0) }
+fn ui_accent() -> rune::Color { rune::oklch(0.68, 0.16, f32::from_bits(ACCENT_HUE_BITS.load(std::sync::atomic::Ordering::Relaxed))) }
 fn ui_stage() -> rune::Color { if ui_light() { rune::oklch(0.90, 0.004, 270.0) } else { rune::oklch(0.095, 0.003, 270.0) } }
 fn ui_video_bg() -> rune::Color { if ui_light() { rune::oklch(0.84, 0.004, 270.0) } else { rune::oklch(0.06, 0.0, 0.0) } }
 fn ui_map_bg() -> rune::Color { if ui_light() { rune::oklch(0.89, 0.006, 250.0) } else { rune::oklch(0.11, 0.01, 240.0) } }
@@ -3235,6 +3235,12 @@ fn ui_map_tile(shade: f32) -> rune::Color {
 }
 
 static FONT_SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f800000);
+static ACCENT_HUE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x43900000);
+fn apply_theme_accent(values: &std::collections::HashMap<String, String>) {
+    let idx = values.get("theme_accent").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(4);
+    let hue = [285.0_f32, 250.0, 150.0, 65.0, 25.0][idx];
+    ACCENT_HUE_BITS.store(hue.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
 fn ui_font_scale() -> f32 {
     f32::from_bits(FONT_SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -3280,7 +3286,7 @@ const SETTINGS_EXTRA_DEFAULTS: &[(&str, &str)] = &[
     ("show_subfolder_files", "false"), ("group_raw_pairs", "false"),
     ("raw_pair_display_source", "0"), ("raw_preview_source", "0"),
     ("thumbnail_quality", "1"), ("map_provider", "0"), ("map_token", ""),
-    ("map_marker_size", "1"), ("map_theme", "0"), ("grid_style", "0"),
+    ("map_marker_size", "1"), ("map_theme", "0"),     ("grid_style", "0"), ("theme_accent", "0"),
     ("grid_label_primary", "1"), ("grid_label_secondary", "3"), ("thumbnail_badge", "0"),
     ("hover_info_tooltip", "false"), ("preview_position", "1"), ("image_fit_mode", "0"),
     ("mouse_wheel_mode", "1"), ("slideshow_transition", "0"), ("navigator_view_mode", "0"),
@@ -3323,6 +3329,9 @@ fn settings_cycle_row(s: &AppState, label: &'static str, key: &'static str, opti
         let cur = settings_extra_value(st, key).parse::<usize>().unwrap_or(0).min(options.len().saturating_sub(1));
         let next = (cur + 1) % options.len();
         st.settings_values.borrow_mut().insert(key.to_string(), next.to_string());
+        if key == "theme_accent" {
+            apply_theme_accent(&st.settings_values.borrow());
+        }
         *st.dialog_result.borrow_mut() = format!("{label}: {} 已保存", options[next]);
         let _ = save_ui_state(st);
     }))
@@ -3897,7 +3906,8 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(settings_cycle_row(s, "浅色主题", "light_theme_id", &["Lap 默认"], ""))
                         .child(settings_cycle_row(s, "深色主题", "dark_theme_id", &["Lap 默认"], ""))
                         .child(settings_cycle_row(s, "自定义主题", "custom_themes", &["未编辑"], ""))
-                        .child(ui_label("主题编辑器/跟随系统外观尚未迁移；当前提供 Lap 官方默认亮/暗两套。", 10.0, 400.0, ui_muted()))
+                        .child(settings_cycle_row(s, "主题强调色", "theme_accent", &["紫", "蓝", "绿", "橙", "红"], ""))
+                        .child(ui_label("强调色实时应用并持久化（自定义配色编辑器/跟随系统外观仍未迁移）；其余为 Lap 默认亮/暗两套。", 10.0, 400.0, ui_muted()))
                         .child(settings_row("字体大小", lap_pill("settings-font-scale", format!("{:.1}×", s.font_scale.get()), s.font_scale.get() != 1.0, |st: &mut AppState, _| {
                             let vals = [0.8f32, 0.9, 1.0, 1.1, 1.2];
                             let cur = st.font_scale.get();
@@ -10037,6 +10047,7 @@ fn main() {
         .and_then(|v| v.parse::<f32>().ok())
         .unwrap_or(1.0);
     FONT_SCALE_BITS.store(font_scale_default.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    apply_theme_accent(&settings_values_init);
     let settings_db_init = initial_db_dir.clone().unwrap_or_else(|| cli.db_path.display().to_string());
     let settings_cache_init = initial_cache_dir.clone()
         .or_else(|| cli.cache_root.as_ref().map(|p| p.display().to_string()))

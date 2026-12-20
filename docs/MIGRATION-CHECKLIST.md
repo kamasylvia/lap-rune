@@ -12,13 +12,13 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 4. 搜索 | 2 | 4 | 0 | 0 |
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
 | 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 30 | 41 | 0 | 0 |
-| 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 16 | 0 | 0 |
+| 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 5 | 15 | 0 | 0 |
 | 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 16 | 21 | 0 | 1 |
 | 9. 拖放 / 原生集成 | 1 | 5 | 0 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 2 | 1 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
 | 12. 关于 / 更新 / 发布 | 2 | 2 | 0 | 2 |
-| **Total** | **78** | **130** | **1** | **3** |
+| **Total** | **79** | **129** | **1** | **3** |
 
 ## Per-batch gate (mandatory)
 
@@ -197,7 +197,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | DLG-10 | `BackupDialog.vue`, `RestoreDialog.vue` | PARTIAL | backend backup/restore seam; no dialogs. |
 | DLG-11 | `ChangeLocationDialog.vue` | PARTIAL | no dedicated dialog; Advanced tab DB/cache path live apply verified (`/tmp/settings-cache-new`) + backend cache migration count/migrate/reject overlap-symlink/cancel; no migration preview/cancel UI. |
 | DLG-12 | `StatusBarFieldsDialog.vue` | PARTIAL | no field-picker modal; `status_bar_fields` selector persists default/detailed, detail mode observed tree `☰ 10000 个文件 ... ★0 6336×8974` (`/tmp/settings-behavior-grid.png`); custom per-field toggles missing. |
-| DLG-13 | Theme editor dialog | PARTIAL | light/dark theme selectors + `light_theme_id`/`dark_theme_id`/`custom_themes` persist via settings_extra; no visual custom-theme editor dialog. |
+| DLG-13 | Theme editor dialog | DONE (subset): light/dark selectors + theme IDs persist; added `theme_accent` 5-color palette (紫/蓝/绿/橙/红) applied live through `ACCENT_HUE_BITS` and persisted; real-window click changed label 紫→蓝, JSON `theme_accent:1`, screenshots `/tmp/settings-theme-before.png` → `/tmp/settings-theme-accent.png` (15,218 px diff); full custom multicolor editor still not built. |
 | DLG-14 | `RefreshFileInfoDialog.vue` | PARTIAL | backend refresh info seam; no dialog UI. |
 | DLG-15 | `EditCaptureMetadataDialog.vue` | PARTIAL | metadata dialog edits title/description/rating + creator/copyright written to XMP (`/tmp/settings-metadata-defaults.png`); capture EXIF fields (camera/lens/date) are read-only, not edited in dialog. |
 | DLG-16 | `IndexRecoveryDialog.vue` | PARTIAL | DB quick_check/backup/restore backend + Advanced buttons exist; no automatic broken-index recovery dialog on startup. |
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Behavior pass 12: DLG-13 custom accent live effect — `theme_accent` row in 通用 (`settings-theme_accent`) cycles 5 accent hues, updates `ui_accent()` live and persists (`/tmp/b13.json` `theme_accent:1`, label 紫→蓝, `/tmp/settings-theme-accent.png`, 15,218 px diff vs before); DLG-13 DONE subset (full multicolor editor still limited). Counts **79 DONE / 129 PARTIAL / 1 MISSING / 3 DROP** (dialogs 5/15/0/0).
 - Behavior pass 11 / MISSING sweep: 8 remaining MISSING rows reclassified with exact blockers — DLG-13/15/16 PARTIAL (stored settings/no visual theme editor; metadata EXIF read-only; no startup recovery dialog), SC-18 PARTIAL (raw preview selector persists, cycle key unwired), SC-08 INTENTIONAL-DROP (Rune single-window), DND-02/05/06 PARTIAL (drop-in only; NSOpenPanel/IME owner manual; single-instance/OS associations owner-gated); AI-05 remains MISSING (no multilingual model/download). Counts **78 DONE / 130 PARTIAL / 1 MISSING / 3 INTENTIONAL-DROP** (212).
 - Behavior pass 10: SC-07 Space grid opens viewer for selected file (`/tmp/settings-quick-preview.png`), SC-10 cmd+E opens metadata editor (`/tmp/settings-cmd-e-metadata.png`), SC-24 cmd+R calls apply_filters (kept PARTIAL, no visible proof). Counts **78 DONE / 123 PARTIAL / 9 MISSING / 2 DROP** (shortcuts 16/20/2/0).
 - Behavior pass 9: About links clickable (`about-repo` click → `链接状态: 链接已打开: https://github.com/kamasylvia/lap-rune (/usr/bin/true)`, `/tmp/settings-about-links.png`; Issues/Privacy same handler) and SC-02 font-scale shortcuts via on_key cmd+=/cmd-/cmd0 observed persisted 1.1→1.0→1.0 (`/tmp/b11.json`); META-02 + SC-02 updated (META-02 DONE subset, SC-02 DONE). Counts **76 DONE / 122 PARTIAL / 12 MISSING / 2 DROP** (shortcuts 14/19/5, about 2/2/0).
