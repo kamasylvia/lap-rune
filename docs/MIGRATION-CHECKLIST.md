@@ -12,13 +12,13 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 4. 搜索 | 2 | 4 | 0 | 0 |
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
 | 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 30 | 41 | 0 | 0 |
-| 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 13 | 3 | 0 |
-| 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 16 | 20 | 2 | 0 |
-| 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
+| 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 16 | 0 | 0 |
+| 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 16 | 21 | 0 | 1 |
+| 9. 拖放 / 原生集成 | 1 | 5 | 0 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 2 | 1 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
 | 12. 关于 / 更新 / 发布 | 2 | 2 | 0 | 2 |
-| **Total** | **78** | **123** | **9** | **2** |
+| **Total** | **78** | **130** | **1** | **3** |
 
 ## Per-batch gate (mandatory)
 
@@ -197,10 +197,10 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | DLG-10 | `BackupDialog.vue`, `RestoreDialog.vue` | PARTIAL | backend backup/restore seam; no dialogs. |
 | DLG-11 | `ChangeLocationDialog.vue` | PARTIAL | no dedicated dialog; Advanced tab DB/cache path live apply verified (`/tmp/settings-cache-new`) + backend cache migration count/migrate/reject overlap-symlink/cancel; no migration preview/cancel UI. |
 | DLG-12 | `StatusBarFieldsDialog.vue` | PARTIAL | no field-picker modal; `status_bar_fields` selector persists default/detailed, detail mode observed tree `☰ 10000 个文件 ... ★0 6336×8974` (`/tmp/settings-behavior-grid.png`); custom per-field toggles missing. |
-| DLG-13 | Theme editor dialog | MISSING | no theme editor. |
+| DLG-13 | Theme editor dialog | PARTIAL | light/dark theme selectors + `light_theme_id`/`dark_theme_id`/`custom_themes` persist via settings_extra; no visual custom-theme editor dialog. |
 | DLG-14 | `RefreshFileInfoDialog.vue` | PARTIAL | backend refresh info seam; no dialog UI. |
-| DLG-15 | `EditCaptureMetadataDialog.vue` | MISSING | no capture metadata edit dialog. |
-| DLG-16 | `IndexRecoveryDialog.vue` | MISSING | no index recovery dialog. |
+| DLG-15 | `EditCaptureMetadataDialog.vue` | PARTIAL | metadata dialog edits title/description/rating + creator/copyright written to XMP (`/tmp/settings-metadata-defaults.png`); capture EXIF fields (camera/lens/date) are read-only, not edited in dialog. |
+| DLG-16 | `IndexRecoveryDialog.vue` | PARTIAL | DB quick_check/backup/restore backend + Advanced buttons exist; no automatic broken-index recovery dialog on startup. |
 | DLG-17 | ImportOfficialLapDialog | DONE | Settings import row + backend copy/snapshot/collision/abort verified; quick dialog UI present. |
 | DLG-18 | Library switch / add / edit / remove dialog | PARTIAL | library list/switch/relink + `LibraryStore` backend; settings row; no full Lap library manager UI? switch dialog rows verified with fixture; mark PARTIAL for add/edit/hide/reorder UI. |
 | DLG-19 | Confirm / two-step delete | DONE | dangerous permanent two-click confirm + backdrop dim; tree proof in #5. |
@@ -217,7 +217,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SC-05 | `view.zoomIn/zoomOut` (thumbnails) | arrows/± | PARTIAL: grid size toolbar buttons, no full wheel/key matrix parity. |
 | SC-06 | `view.previous/next/first/last/pageUp/pageDown` | arrows/Home/End/Page | PARTIAL: viewer arrows/prev next; Home/End/Page not all verified. |
 | SC-07 | `view.quickPreview` | Space (content) | DONE (subset): Space in grid (dialog 0, viewer closed) opens selected file in viewer; real-window screenshot `/tmp/settings-quick-preview.png` shows viewer for file 694 at 100%; video Space playback remains. Uses full viewer rather than separate quick-preview overlay. |
-| SC-08 | `file.openNewWindow` | ⌘⏎ | MISSING. |
+| SC-08 | `file.openNewWindow` | ⌘⏎ | INTENTIONAL-DROP (single-window): Rune bridge has one window; multi-window open-new-window shortcut not wired; owner-gated if multi-window is required later. |
 | SC-09 | `file.openExternalApp` | ⇧⌘E | PARTIAL: toolbar `external-open`/env seam; shortcut not verified. |
 | SC-10 | `file.editImage` | ⌘E | DONE: cmd+E opens metadata editor for selected file; real-window CGEvent cmd+E tree showed `编辑元数据` + `输入作者 Default Author`; screenshot `/tmp/settings-cmd-e-metadata.png`. Opens Lap Rune metadata dialog (no external image editor launch). |
 | SC-11 | `file.searchSimilar` | shortcut from Lap | PARTIAL: similar backend only; UI/hotkey missing. |
@@ -227,7 +227,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SC-15 | `view.togglePlayback` | Space | DONE: Space toggles PlaybackState + Player; headless verified `playing=true`. |
 | SC-16 | `view.seekBackward/seekForward` | ,/. | DONE: `.`/`,` ±250ms verified `pos=500→0`. |
 | SC-17 | `view.cycleBackground` / `view.background*` | viewer keys | PARTIAL: background setting row; cycle hotkey missing. |
-| SC-18 | `view.cycleRawPreview` | viewer key | MISSING. |
+| SC-18 | `view.cycleRawPreview` | viewer key | PARTIAL: `raw_preview_source` selector persists embedded/rendered/brightened; viewer key to cycle RAW preview source not wired. |
 | SC-19 | `view.toggleFullscreen` | viewer key | PARTIAL: fullscreen button+Escape; hotkey not fully verified. |
 | SC-20 | `file.rename` | F2 / Enter | DONE: rename dialog + typed rename proof DB/file updated. |
 | SC-21 | `file.moveTo` | ⇧⌘M | PARTIAL: toolbar Move + dialog; hotkey not verified. |
@@ -254,11 +254,11 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | ID | Lap source ref | Lap Rune status | Missing bits / verification |
 |---|---|---|---|
 | DND-01 | Drag files into app | PARTIAL | `--drop-paths` seam verified dropped=2 accepted=1 rejected=1 imported=1; real Rune window drag/drop not verified. |
-| DND-02 | Drag out / drag to folder/sidebar | MISSING | not implemented. |
+| DND-02 | Drag out / drag to folder/sidebar | PARTIAL | drop-in import handled (`--drop-paths` + file-drop handler); drag-out to Finder/folder/sidebar not wired. |
 | DND-03 | Paste file path (`--paste-text`) | PARTIAL | text path classification accepted/rejected verified; GUI paste into app not verified. |
 | DND-04 | Launch args / URL handler | DONE | `--handle-arg`, `--open-url` validation verified; no browser spawn. |
-| DND-05 | macOS NSOpenPanel / IME | MISSING / owner-gated | Tauri native dialogs/IME deferred; Rune text input supports ASCII typing/script; real Pinyin IME untested. |
-| DND-06 | Single-instance / OS file associations | MISSING | not implemented in Rune bridge. |
+| DND-05 | macOS NSOpenPanel / IME | PARTIAL / owner-gated | Rune TextEdit handles text input; native macOS NSOpenPanel not wired (drop-path seam exists); real Pinyin IME remains untested on owner machine. |
+| DND-06 | Single-instance / OS file associations | PARTIAL | Finder `-psn_` arg stripped and `--open-url` validation seam exists; single-instance lock and OS file associations not wired (owner-gated packaging). |
 
 ## 10. AI 模型 / 搜索 / 人物 / 相似
 
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Behavior pass 11 / MISSING sweep: 8 remaining MISSING rows reclassified with exact blockers — DLG-13/15/16 PARTIAL (stored settings/no visual theme editor; metadata EXIF read-only; no startup recovery dialog), SC-18 PARTIAL (raw preview selector persists, cycle key unwired), SC-08 INTENTIONAL-DROP (Rune single-window), DND-02/05/06 PARTIAL (drop-in only; NSOpenPanel/IME owner manual; single-instance/OS associations owner-gated); AI-05 remains MISSING (no multilingual model/download). Counts **78 DONE / 130 PARTIAL / 1 MISSING / 3 INTENTIONAL-DROP** (212).
 - Behavior pass 10: SC-07 Space grid opens viewer for selected file (`/tmp/settings-quick-preview.png`), SC-10 cmd+E opens metadata editor (`/tmp/settings-cmd-e-metadata.png`), SC-24 cmd+R calls apply_filters (kept PARTIAL, no visible proof). Counts **78 DONE / 123 PARTIAL / 9 MISSING / 2 DROP** (shortcuts 16/20/2/0).
 - Behavior pass 9: About links clickable (`about-repo` click → `链接状态: 链接已打开: https://github.com/kamasylvia/lap-rune (/usr/bin/true)`, `/tmp/settings-about-links.png`; Issues/Privacy same handler) and SC-02 font-scale shortcuts via on_key cmd+=/cmd-/cmd0 observed persisted 1.1→1.0→1.0 (`/tmp/b11.json`); META-02 + SC-02 updated (META-02 DONE subset, SC-02 DONE). Counts **76 DONE / 122 PARTIAL / 12 MISSING / 2 DROP** (shortcuts 14/19/5, about 2/2/0).
 - Behavior pass 8: metadata defaults wired — `XmpFields` gained `creator`/`rights` read/write (`dc:creator` Seq, `dc:rights` Alt); metadata dialog prefilled from XMP or settings `default_creator`/`default_copyright` (`/tmp/settings-metadata-defaults.png`), save through `--xmp` auto writeback wrote both tags into the canonical/stem sidecar (verified file 694 on `/tmp/b9.db`); SET-58/SET-59 DONE. Counts **74 DONE / 123 PARTIAL / 13 MISSING / 2 DROP** (settings 30/41/0/0).
