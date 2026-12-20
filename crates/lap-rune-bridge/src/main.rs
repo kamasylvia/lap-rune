@@ -4043,15 +4043,7 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(ui_label("缩略图缓存维护", 11.0, 700.0, ui_muted()))
                         .child(row().w_full().gap(6.0).center_y()
                             .child(lap_pill("settings-cache-clean", "清理未使用缓存".to_string(), false, |st: &mut AppState, _| {
-                                let db = st.db_path.borrow().clone();
-                                let root = state_cache_root(st);
-                                *st.dialog_result.borrow_mut() = match root {
-                                    Some(root) => match lap_core::clean_unused_thumbnail_cache(&db, &root, "default") {
-                                        Ok(o) => format!("缓存清理: removed_files={} bytes={} orphan_rows={} kept={}", o.removed_cache_files, o.removed_cache_bytes, o.removed_orphan_rows, o.kept_files),
-                                        Err(e) => format!("缓存清理错误: {e}"),
-                                    },
-                                    None => "缓存路径未设置".to_string(),
-                                };
+                                st.dialog.set(16);
                             })))
                         .child(ui_label("数据备份 / 恢复（目录操作，沙箱内执行）", 11.0, 700.0, ui_muted()))
                         .child(row().w_full().gap(6.0).center_y()
@@ -4118,6 +4110,9 @@ fn lap_dialog(s: &AppState) -> El {
             }
             ("设置", body)
         }
+        16 => ("确认清理缓存", col().gap(8.0)
+            .child(ui_label("将删除未使用的缩略图缓存文件与孤立记录，保留仍被引用的缩略图。", 11.5, 400.0, ui_text()))
+            .child(ui_label(format!("缓存: {}", match state_cache_root(s) { Some(p) => p.display().to_string(), None => "未设置".to_string() }), 10.5, 400.0, ui_muted()))),
         _ => ("设置", col().gap(8.0).child(ui_label("未知设置页", 12.0, 400.0, ui_muted()))),
     };
     let result = s.dialog_result.borrow().clone();
@@ -4197,6 +4192,18 @@ fn lap_dialog(s: &AppState) -> El {
                 Err(error) => format!("folder error: {error}"),
             };
             st.dialog.set(0);
+        }),
+        16 => lap_dialog_button("dialog-confirm", "清理", true, |st: &mut AppState, _| {
+            let db = st.db_path.borrow().clone();
+            let root = state_cache_root(st);
+            *st.dialog_result.borrow_mut() = match root {
+                Some(root) => match lap_core::clean_unused_thumbnail_cache(&db, &root, "default") {
+                    Ok(o) => format!("缓存清理: removed_files={} bytes={} orphan_rows={} kept={}", o.removed_cache_files, o.removed_cache_bytes, o.removed_orphan_rows, o.kept_files),
+                    Err(e) => format!("缓存清理错误: {e}"),
+                },
+                None => "缓存路径未设置".to_string(),
+            };
+            st.dialog.set(4);
         }),
         _ => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| st.dialog.set(0)),
     });
@@ -5799,7 +5806,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         shell = shell.child(info);
     }
     let dlg = s.dialog.get();
-    if (1..=7).contains(&dlg) {
+    if (1..=7).contains(&dlg) || dlg == 16 {
         col()
             .key("lap-root")
             .w_full()
@@ -5807,7 +5814,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .fill(ui_bg())
             .child(shell)
             .child(rune::el().key("dialog-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(ui_overlay()).opacity(if ui_light() { 0.35 } else { 0.55 }))
-            .child(lap_dialog(s).absolute(if dlg == 4 { 290.0 } else { 430.0 }, if dlg == 4 { 38.0 } else { 130.0 }))
+            .child(lap_dialog(s).absolute(if dlg == 4 { 290.0 } else if dlg == 16 { 380.0 } else { 430.0 }, if dlg == 4 { 38.0 } else if dlg == 16 { 180.0 } else { 130.0 }))
     } else {
         let mut root = col()
             .key("lap-root")

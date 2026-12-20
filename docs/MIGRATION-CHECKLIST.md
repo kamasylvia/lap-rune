@@ -11,14 +11,14 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 | 3. 查看器 | 5 | 10 | 0 | 0 |
 | 4. 搜索 | 2 | 2 | 2 | 0 |
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
-| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 20 | 51 | 0 | 0 |
+| 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 23 | 48 | 0 | 0 |
 | 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 10 | 6 | 0 |
 | 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 12 | 19 | 7 | 0 |
 | 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 1 | 2 | 0 |
-| 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 5 | 5 | 0 | 0 |
+| 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
 | 12. 关于 / 更新 / 发布 | 1 | 2 | 1 | 2 |
-| **Total** | **60** | **127** | **23** | **2** |
+| **Total** | **64** | **123** | **23** | **2** |
 
 ## Per-batch gate (mandatory)
 
@@ -124,11 +124,11 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-13 | File delete behavior (`fileDeleteBehavior`) | `trash` | `file_delete_behavior` (Rune) | trash vs permanent | PARTIAL: selector persists 移到回收站/永久删除; dialog-confirm label+decision now follows setting (code, unobserved dialog screenshot); persistent-delete still requires explicit confirmation flow polish. |
 | SET-14 | `debugMode` | false | `debug_mode` (Rune) | debug diagnostics | PARTIAL: toggle persists; diagnostics UI not wired (CLI `--diagnostics`). |
 | SET-15 | Folder sort (`folderSort`) | 0 name asc | `folder_sort` (Rune) | folder tree order | PARTIAL: selector persists 4 modes; folder tree order still fixed. |
-| SET-16 | Calendar sort (`calendarSort`) | 0 taken asc | `calendar_sort` (Rune) | calendar grouping sort | PARTIAL: selector persists 6 modes; month order reverses for odd modes (taken desc); created/modified sorts unavailable; no screenshot proof yet. |
+| SET-16 | Calendar sort (`calendarSort`) | 0 taken asc | `calendar_sort` (Rune) | calendar grouping sort | DONE (subset): real-window calendar rail asc header `2025 年 4 月` (`/tmp/settings-sort-calendar-asc.png`) vs desc `2026 年 12 月` (`/tmp/settings-sort-calendar-desc.png`); created/modified sort modes still unavailable (odd modes reverse taken). |
 | SET-17 | Tag sort (`tagSort`) | 0 name asc | `tag_sort` (Rune) | tag order | DONE: selector persists 4 modes; tag rail sorts by chosen mode (name asc/desc, count asc/desc); mode 1 real-window tree `酸奶 选中 小小张 媛媛 出片 tif` matches DB name-desc query; screenshot `/tmp/settings-behavior-tags-sorted.png`; fixture `/tmp/b2.json`. |
 | SET-18 | Location sort (`locationSort`) | 0 | `location_sort` (Rune) | location order | PARTIAL: selector persists 4 modes; Location view not migrated. |
-| SET-19 | Person sort (`personSort`) | 0 | `person_sort` (Rune) | person order | PARTIAL: selector persists 4 modes; people view sorts by name/count (code); no person fixture screenshot proof yet. |
-| SET-20 | Camera/lens sort (`cameraSort`) | 0 | `camera_sort` (Rune) | camera order | PARTIAL: selector persists 4 modes; camera/lens lists sort by name/count (code); screenshot proof pending. |
+| SET-19 | Person sort (`personSort`) | 0 | `person_sort` (Rune) | person order | DONE: real-window people rail asc `Alice 2 个文件 · Bob 1 个文件` (`/tmp/settings-sort-people-asc.png`) vs desc `Bob 1 个文件 · Alice 2 个文件` (`/tmp/settings-sort-people-desc.png`); fixture `/private/tmp/settings-fixture.db`. |
+| SET-20 | Camera/lens sort (`cameraSort`) | 0 | `camera_sort` (Rune) | camera order | PARTIAL: selector persists 4 modes; camera/lens lists sort by name/count; screenshots captured `/tmp/settings-sort-camera-asc.png` and `/tmp/settings-sort-camera-count.png` (header `相机 5 · 镜头 16`), per-card order not yet parsed/proven. |
 | SET-21 | Show subfolder files (`showSubfolderFiles`) | false | `show_subfolder_files` (Rune) | include subfolder files | PARTIAL: toggle persists; subfolder file inclusion behavior not wired. |
 | SET-22 | Group RAW+JPEG (`groupRawJpegPairs`) | false | `group_raw_pairs` (Rune) | raw pairing display | PARTIAL: toggle persists (`group_raw_pairs`); raw_jpeg_pairs scan/index exists; grid pairing grouping still not wired. |
 | SET-23 | RAW pair display source (`rawPairDisplaySource`) | `jpeg` | `raw_pair_display_source` (Rune) | jpeg/raw when grouped | PARTIAL: selector persists JPEG/RAW; grid pairing display not wired. |
@@ -141,7 +141,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-30 | Grid size position (`grid.sizePosition`) | 0 | `settings.grid.sizePosition` | zoom slider | PARTIAL: toolbar +/- grid size 150–330 persisted (`grid_size`); no slider. |
 | SET-31 | Grid style (`grid.style`) | 0 card | `grid_style` (Rune) | card/tile/justified/masonry | PARTIAL: selector persists 4 styles; grid still renders standard grid (list is separate view toggle). |
 | SET-32 | Grid view mode (`grid.viewMode`) | `grid` | `settings.grid.viewMode` | grid/filmstrip/map | PARTIAL: grid/list/map toggle; list is not Lap filmstrip. |
-| SET-33 | Grid scaling (`grid.scaling`) | 1 Crop to Fill | `grid_scaling` (Rune) | Fit/Fill/Stretch thumbs | PARTIAL: `settings-grid-scaling` wired + persists (`grid_scaling:2`), restart label `拉伸` verified; pixel crop difference not separately measured (blank thumbnail fixture). |
+| SET-33 | Grid scaling (`grid.scaling`) | 1 Crop to Fill | `grid_scaling` (Rune) | Fit/Fill/Stretch | PARTIAL: `settings-grid-scaling` persists (`grid_scaling:2`), restart label `拉伸`, tile `lap_grid_fit` wired; screenshots `/tmp/fit-0.png`/`/tmp/fit-1.png`/`/tmp/fit-2.png`; pixel diffs Fit↔Fill 332,338 px, Fill↔Stretch 75,727 px, Fit↔Stretch 330,990 px inside grid crop; note Fit screenshot 1280×694 vs Fill/Stretch 1088×590 and exact image-rect not measured — keep PARTIAL. |
 | SET-34 | Thumbnail corners (`grid.thumbnailCorners`) | 0 follow theme | `grid_square_corners` (Rune) | square vs rounded corners | DONE: `settings-grid-corners` wired + persists (`grid_square_corners:true`), restart label `直角`; `/tmp/settings-grid-effect.png` shows square tile corners. |
 | SET-35 | Grid spacing (`grid.spacing`) | 1 Comfortable | `grid_spacing` (Rune) | 6/10/14 gap + stride | DONE: `settings-grid-spacing` wired + persists (`grid_spacing:2`), restart label `宽松`; `/tmp/settings-grid-effect.png` shows wide 14px gaps/stride. |
 | SET-36 | Primary grid label (`grid.labelPrimary`) | 1 Name | `grid_label_primary` (Rune) | card label | PARTIAL: selector persists 无/文件名; tile still always shows name. |
@@ -172,7 +172,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SET-61 | Viewer original preview (Rune-specific seam) | true | `viewer_original` | ffmpeg 1600px original preview | DONE: `settings-viewer-original`; `/tmp/lap-rune-viewer-zoom.png`. |
 | SET-62 | Storage DB path (`advanced.data_storage`) | app default | `db_storage_dir`, `library_path` | live DB switch | DONE: `settings-db-apply` live switch `/tmp/five-db-new/library.db` → 3 files; invalid path rejected; `/tmp/lap-rune-live-storage-switch.png`. |
 | SET-63 | Thumbnail cache path (`advanced.thumbnail_cache`) | app default | `thumbnail_cache_dir` | live cache switch | DONE: `settings-cache-apply` label/persistence verified `缓存已切换: /tmp/settings-cache-new`; invalid path rejected; honest: state/persistence proof, not pixel diff. |
-| SET-64 | Thumbnail cache cleanup (`advanced.thumbnail_cache.cleanup`) | — | — | remove unused cache | PARTIAL: advanced tab button `settings-cache-clean` runs cleanup with immediate result; real-window fixture `/tmp/settings-cache-new` `缓存清理: removed_files=0 bytes=0 orphan_rows=0 kept=0` (`/tmp/settings-cache-clean-result.png`); no confirmation modal (see CACHE-10). |
+| SET-64 | Thumbnail cache cleanup (`advanced.thumbnail_cache.cleanup`) | — | — | remove unused cache | DONE: advanced `settings-cache-clean` opens Lap-style confirmation modal (`确认清理缓存`, target cache path, `/tmp/settings-cache-confirm.png`), confirm runs cleanup and returns to settings with result; fixture `/tmp/settings-cache-new` `缓存清理: removed_files=0 bytes=0 orphan_rows=0 kept=0` (`/tmp/settings-cache-clean-result.png`). |
 | SET-65 | Database backup/restore (`BackupDialog`, `RestoreDialog`) | — | — | DB backup/restore | DONE (inline subset): advanced tab backup/restore path fields + 备份/恢复 buttons; real-window fixture: `备份完成: db=78151680 bytes cache_files=0 cache_bytes=0 -> /tmp/lap-rune-backup` (`/tmp/settings-backup-result.png`), `恢复完成: db=78151680 ... -> /tmp/lap-rune-restore` (`/tmp/settings-restore-result.png`), files exist; no separate Lap-style modal dialogs and empty-cache fixture (cache_files=0). |
 | SET-66 | One-click official Lap import (`ImportOfficialLapDialog`) | — | `libraries-changed` | import official library copy | DONE: settings row polls official Lap process, disabled while running; backend copy/DB snapshot/cache merge verified prior; owner use pending. |
 | SET-67 | AI required models status/download/cancel | 5 bundled models | — | model status + download progress | DONE: `present=5/5`, in-flight progress screenshot `/tmp/lap-rune-ai-progress.png` (`0.1/1.0 MB 14%`), cancel `/tmp/lap-rune-ai-cancelled.png`, done `/tmp/lap-rune-ai-progress-done.png`, unknown length `/tmp/lap-rune-ai-indeterminate.png`. |
@@ -285,7 +285,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | CACHE-07 | XMP sidecars | DONE | deterministic read/write/import, canonical `<file>.xmp`, shared-stem rejection, RAW+JPEG pair test, trash/rename move, non-ASCII read/import; embedded JPEG/PNG XMP not rewritten (documented limit). |
 | CACHE-08 | Backup / restore | DONE | backend `backup_library`/`restore_library` + settings 高级 buttons/fields; temp fixture backup/restore DB 78,151,680 B each, outputs `/tmp/lap-rune-backup/library.db` and `/tmp/lap-rune-restore/library.db` (`/tmp/settings-backup-result.png`, `/tmp/settings-restore-result.png`); restore sets DB/cache edit fields for manual apply; empty-cache fixture (cache_files=0). |
 | CACHE-09 | Library switch/import official | DONE | live switch fixture official→bench 10000; settings import official row disabled while official runs; backend snapshot/copy/abort cleanup verified. |
-| CACHE-10 | Thumbnail cleanup confirmation dialog | PARTIAL | no `ModalDialog` confirmation UI; settings 高级 `settings-cache-clean` directly runs clean with inline result (`removed_files=0 ... kept=0`, `/tmp/settings-cache-clean-result.png`). CLI `--thumb-maint clean/clear/regen` still available. |
+| CACHE-10 | Thumbnail cleanup confirmation dialog | DONE | settings 高级 `settings-cache-clean` opens `dialog 16` confirmation (`确认清理缓存`, shows cache path, Cancel/清理; `/tmp/settings-cache-confirm.png`); confirm runs `clean_unused_thumbnail_cache` and returns to settings with inline result (`removed_files=0 bytes=0 orphan_rows=0 kept=0`, `/tmp/settings-cache-clean-result.png`); CLI `--thumb-maint` remains. |
 
 ## 12. 关于 / 更新 / 发布
 
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Behavior pass 4: calendar/person sort proven with asc/desc real-window screenshots (`/tmp/settings-sort-calendar-{asc,desc}.png`, `/tmp/settings-sort-people-{asc,desc}.png`); camera sort screenshots captured but card order not parsed (PARTIAL); grid fit modes captured (`/tmp/fit-{0,1,2}.png`, pixel diff counts above, kept PARTIAL); cache cleanup confirmation modal implemented/verified (`/tmp/settings-cache-confirm.png` → result `/tmp/settings-cache-clean-result.png`), SET-64 and CACHE-10 flip DONE. Counts **64 DONE / 123 PARTIAL / 23 MISSING / 2 DROP** (settings 23/48/0/0; cache 6/4/0).
 - `SET-*` — behavior pass 3: hover tooltip now observed (`/tmp/settings-behavior-hover2.png`; tree `1961751965990_.pic_hd.jpg · 3500×2333 · 图像`); advanced tab gained external-apps editor (add verified `/usr/bin/true`), cache clean button (`removed_files=0 kept=0`), backup/restore buttons (DB 78,151,680 B each, `/tmp/settings-backup-result.png`, `/tmp/settings-restore-result.png`). Counts **60 DONE / 127 PARTIAL / 23 MISSING / 2 DROP** (settings 20/51/0/0; cache 5/5/0).
 
 ## Verification evidence index
