@@ -6,19 +6,19 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 
 | Group | DONE | PARTIAL | MISSING | INTENTIONAL-DROP |
 |---|---:|---:|---:|---:|
-| 1. 主壳 / 侧栏 / rail | 5 | 6 | 1 | 0 |
-| 2. 图库网格 / 浏览 | 1 | 11 | 1 | 0 |
+| 1. 主壳 / 侧栏 / rail | 6 | 6 | 0 | 0 |
+| 2. 图库网格 / 浏览 | 2 | 11 | 0 | 0 |
 | 3. 查看器 | 5 | 10 | 0 | 0 |
-| 4. 搜索 | 2 | 2 | 2 | 0 |
+| 4. 搜索 | 2 | 4 | 0 | 0 |
 | 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 0 | 8 | 0 | 0 |
 | 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 25 | 46 | 0 | 0 |
-| 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 10 | 6 | 0 |
-| 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 12 | 19 | 7 | 0 |
+| 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 4 | 13 | 3 | 0 |
+| 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 13 | 19 | 6 | 0 |
 | 9. 拖放 / 原生集成 | 1 | 2 | 3 | 0 |
-| 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 1 | 2 | 0 |
+| 10. AI 模型 / 搜索 / 人物 / 相似 | 4 | 2 | 1 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
-| 12. 关于 / 更新 / 发布 | 1 | 2 | 1 | 2 |
-| **Total** | **66** | **121** | **23** | **2** |
+| 12. 关于 / 更新 / 发布 | 1 | 3 | 0 | 2 |
+| **Total** | **69** | **128** | **13** | **2** |
 
 ## Per-batch gate (mandatory)
 
@@ -35,7 +35,7 @@ Every UI/parity batch must: (1) update the affected rows in this file with curre
 | SHELL-05 | `Content.vue` top toolbar actions | DONE | Compact action toolbar Import/Metadata/Delete/Settings/Rename/Tags/Move/Libraries/Relink/AI/Thumbs/Albums/Tags admin/Collections/Folders/Compare/Slideshow/Auto-advance/Open external; packaged click Import/Cancel/Escape verified (`/tmp` tree evidence in #5); reset/toolbar keys in `main.rs:3419`. |
 | SHELL-06 | `Breadcrumb.vue` folder/album breadcrumb | DONE | Folder scope breadcrumb; `/tmp/lap-rune-folder-scope.png`; filter/sort selected scope resets scroll (`apply_filters`). |
 | SHELL-07 | `StatusBar.vue` status bar | PARTIAL | File count + selected filename; setting `show_status_bar` toggles bar (this batch, verified below). Missing: Lap configurable statusBarFields / customize dialog. |
-| SHELL-08 | `InfoTooltip.vue`, hover info tooltip | MISSING | No grid hover tooltip; `hoverInfoTooltip` setting not implemented. |
+| SHELL-08 | `InfoTooltip.vue`, hover info tooltip | DONE (subset) | `hover_info_tooltip` toggle + tile `on_hover_change` + `tx.wake_after(ZERO)` + `grid-hover-tooltip` overlay (name·W×H·type); observed tree `1961751965990_.pic_hd.jpg · 3500×2333 · 图像` and `/tmp/settings-behavior-hover2.png`; fixed top-left overlay, not pointer-following. |
 | SHELL-09 | `ContextMenu.vue` context menu | PARTIAL | Right-click grid selection + context actions incl. rating/favorite/delete verified `/tmp/lap-rune-context-menu.png`; no full Lap menu entries (move/copy/paste/reveal/refresh). |
 | SHELL-10 | `SmartAlbumList.vue` smart albums | PARTIAL | Collections/label rail views exist; arbitrary SmartQueryParams rule DSL not migrated (FileFilter subset only; see `command-inventory.md`). |
 | SHELL-11 | `SelectionPanel.vue` selection panel | PARTIAL | Multi-select Cmd/Shift/Cmd+A + bulk favorite/rating/tag/trash; screenshot `/tmp/lap-rune-bulk-select.png`; no Lap selection-chunk panel details. |
@@ -52,7 +52,7 @@ Every UI/parity batch must: (1) update the affected rows in this file with curre
 | GRID-05 | `GridView.vue` thumbnail corners | PARTIAL | `settings-grid-corners` cycle 跟随主题/直角 wired + persisted (this batch); verify below. |
 | GRID-06 | `GridView.vue` spacing | PARTIAL | `settings-grid-spacing` 紧凑/舒适/宽松 changes grid gap 6/10/14 and layout stride (this batch); verify below. |
 | GRID-07 | `GridView.vue` labels/badges | PARTIAL | filename + star/favorite badges; no Lap labelPrimary/labelSecondary/thumbnailBadge selectors (format/ISO/shutter/aperture/focal/exposure). |
-| GRID-08 | `GridView.vue` hover preview/tooltip | MISSING | no hover preview/tooltip. |
+| GRID-08 | `GridView.vue` hover preview/tooltip | DONE (subset) | same `grid-hover-tooltip` overlay from tile hover (`/tmp/settings-behavior-hover2.png`); text-only badge (no image thumbnail preview), fixed position. |
 | GRID-09 | `GridView.vue` selection/click/double-click | DONE | click/double-click viewer, Cmd/Shift selection, `/tmp/scroll-selection-viewer.png`; viewer opened index 53/10000. |
 | GRID-10 | `FilterPanel.vue` multi-criteria filter | PARTIAL | rating/favorite/culling/date/tag/collection SQL filters; `/tmp/filter-test.db` results=5; no full Lap filter panel UI. |
 | GRID-11 | `SortMenuButton.vue` sorting | PARTIAL | name/date/rating sort cycles + SQL sort; no full Lap sort menu fields. |
@@ -85,8 +85,8 @@ Every UI/parity batch must: (1) update the affected rows in this file with curre
 |---|---|---|---|
 | SEARCH-01 | `Search` view / `search` command | DONE | real text input + `search_file_ids` LIKE name/title/desc/tags; scripted `00002` → `Results: 1`; `/tmp/lap-rune-search.png`. |
 | SEARCH-02 | Semantic/CLIP search | DONE | async `SemanticSearchJob` worker, progress/cancel controls; verified `搜索中…`/`取消`, done 200 results `#1 0.307 LTM03190.ARW`; `/tmp/lap-rune-semantic-search.png`. Caveat: cancel only discards after inference returns. |
-| SEARCH-03 | `settings.imageSearch.model/thresholdIndex` | MISSING | single bundled text model; no multilingual download/model selector or threshold presets UI. |
-| SEARCH-04 | `similarPhotos` grouping threshold | MISSING | similar scan backend exists; no grouping setting UI. |
+| SEARCH-03 | `settings.imageSearch.model/thresholdIndex` | PARTIAL | 搜索 tab model selector (English/multilingual-unavailable) + threshold selector persist via `settings_extra`; single bundled text model; threshold not yet applied to semantic results; multilingual download/search missing. |
+| SEARCH-04 | `similarPhotos` grouping threshold | PARTIAL | 搜索 tab `similar_group_threshold` selector persists (严格/标准/宽松/极宽松); similar scan backend exists; grouping UI/effect not wired. |
 | SEARCH-05 | face recognition toggle/threshold | PARTIAL | face detection/embedding/scan jobs (`det_500m`, `w600k_mbf`) + storage; no `face.enabled`/cluster threshold settings UI. |
 | SEARCH-06 | Smart/arbitrary query rules | PARTIAL | FileFilter subset; arbitrary `SmartQueryParams` rule DSL documented gap (`#4/#5`, `command-inventory.md`). |
 
@@ -192,11 +192,11 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | DLG-05 | `BatchRenameDialog.vue` | PARTIAL | rename preview dry-run / batch rename backend + `apply_batch_rename`; no full batch-rename dialog UI. |
 | DLG-06 | `AddToCollectionDialog.vue` | PARTIAL | collection admin add/remove files; no dedicated multi-select dialog. |
 | DLG-07 | `AlbumRelinkDialog.vue` | DONE | relink preview + confirm wired; official-copy fixture `updated_folders=351`; quick dialog 8 rows verified. |
-| DLG-08 | `ExternalAppsDialog.vue` | MISSING | no external apps settings UI. |
+| DLG-08 | `ExternalAppsDialog.vue` | PARTIAL | inline Advanced-tab editor (TextEdit + 添加/清空 + configured list) replaces standalone dialog; add `/usr/bin/true` persisted `/tmp/b3.json`; viewer `e` runtime `ExternalOpen: spawned ...` (`/tmp/settings-external-open.png`); single shared list, no per-type picker. |
 | DLG-09 | `DedupSettings.vue` / `DedupPane.vue` | PARTIAL | duplicate counts + similar scan backend; no dedup pane/settings UI. |
 | DLG-10 | `BackupDialog.vue`, `RestoreDialog.vue` | PARTIAL | backend backup/restore seam; no dialogs. |
-| DLG-11 | `ChangeLocationDialog.vue` | MISSING | no dialog; cache migration CLI seam only. |
-| DLG-12 | `StatusBarFieldsDialog.vue` | MISSING | no status bar fields customization. |
+| DLG-11 | `ChangeLocationDialog.vue` | PARTIAL | no dedicated dialog; Advanced tab DB/cache path live apply verified (`/tmp/settings-cache-new`) + backend cache migration count/migrate/reject overlap-symlink/cancel; no migration preview/cancel UI. |
+| DLG-12 | `StatusBarFieldsDialog.vue` | PARTIAL | no field-picker modal; `status_bar_fields` selector persists default/detailed, detail mode observed tree `☰ 10000 个文件 ... ★0 6336×8974` (`/tmp/settings-behavior-grid.png`); custom per-field toggles missing. |
 | DLG-13 | Theme editor dialog | MISSING | no theme editor. |
 | DLG-14 | `RefreshFileInfoDialog.vue` | PARTIAL | backend refresh info seam; no dialog UI. |
 | DLG-15 | `EditCaptureMetadataDialog.vue` | MISSING | no capture metadata edit dialog. |
@@ -247,7 +247,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | SC-35 | Multi-select Cmd/Shift, drag/drop | mouse | PARTIAL: Cmd/Shift selection verified `/tmp/lap-rune-bulk-select.png`; real OS drag/drop unverified (`--drop-paths` seam only). |
 | SC-36 | Wheel/trackpad scrolling | native wheel | DONE: native scroll viewport, real CGEvent + gate proof (`dcf7b9784d`); rubber-band not automated. |
 | SC-37 | Viewer Escape / arrows / filmstrip click | keys/click | DONE: Escape/arrows/filmstrip selection wired; `/tmp/lap-rune-viewer-filmstrip-exif.png`. |
-| SC-38 | Shortcut reference UI | Settings Shortcuts tab | MISSING: no shortcut reference/editor page. |
+| SC-38 | Shortcut reference UI | Settings Shortcuts tab | DONE: 快捷键 tab renders Lap reference sections as static rows (`/tmp/settings-tab-7-shortcuts.png`); editing/rebinding combos not wired (tracked under SC combos). |
 
 ## 9. 拖放 / 原生集成
 
@@ -269,7 +269,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | AI-03 | CLIP image/text embed + nearest search + similar scan | DONE | `ort` CLIP 512 dims, similar top `1-2:0.9987`, nearest search results verified; async semantic UI `/tmp/lap-rune-semantic-search.png`. |
 | AI-04 | Face detect/embed (RetinaFace + MobileFaceNet) + storage | DONE | face self-match 1.0000 vs other 0.7638; `embeds`/`faces` storage; background job + cancel seams. |
 | AI-05 | Multilingual image-search model download | MISSING | only English text model bundled; no multilingual selector/download UI or live download proof. |
-| AI-06 | Image search / similar / face threshold settings UI | MISSING | see SET-52..56. |
+| AI-06 | Image search / similar / face threshold settings UI | PARTIAL | 搜索 tab renders model/similarity/similar-group/face-enabled/face-cluster selectors and persists all (`/tmp/settings-tabs.json` example face_enabled:true); threshold/limit effects on scan/search not wired yet. |
 | AI-07 | AI indexing counts / background jobs | PARTIAL | AI-indexed counts + jobs (`--job-ai-embed`/`--job-face-index`) wired; full job center/cancel progress UI minimal. |
 
 ## 11. 缩略图 / 缓存 / 维护 / 导入 / 备份
@@ -292,7 +292,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 | ID | Lap source ref | Lap Rune status | Missing bits / verification |
 |---|---|---|---|
 | META-01 | SettingsAbout product/version/commit | PARTIAL | version 0.5.0-r0 + short commit + models/DB user_version; missing build time/license/links. |
-| META-02 | GitHub issues/privacy/sponsor links | MISSING | no clickable links in About (privacy/README documented). |
+| META-02 | GitHub issues/privacy/sponsor links | PARTIAL | About tab shows repo/issues/privacy text (`github.com/kamasylvia/lap-rune`) and version/commit; links are not clickable, sponsor link missing. |
 | META-03 | Updater / update channel | INTENTIONAL-DROP (until R6) | Tauri updater removed; no upstream endpoint/pubkey; fork updater deferred to R6 owner-gated. |
 | META-04 | Telemetry | INTENTIONAL-DROP | Aptabase removed; no telemetry. |
 | META-05 | Release automation | PARTIAL | `.github/workflows/release-rune.yml` draft workflow_dispatch builds macOS bridge zip draft release; not executed; raw binary placeholder must be real `.app`; owner-gated R6. |
@@ -301,6 +301,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 ## Open owner-reported rows
 
 - `VIEW-03` — viewer caption bar previously sliced through image; fixed by dedicated opaque `viewer-caption-strip` outside clipped `viewer-canvas`; verified fresh photo/zoom+rotate/fullscreen/video screenshots; row flips to DONE this batch.
+- Checklist reconciliation (no code change): stale MISSING rows updated from prior implemented evidence: SHELL-08/GRID-08/SC-38 flip DONE; SEARCH-03/SEARCH-04/DLG-08/DLG-11/DLG-12/AI-06/META-02 flip PARTIAL; counts **69 DONE / 128 PARTIAL / 13 MISSING / 2 DROP** (212). Binary/code remains `8f9e001b46` (bundle sha `a2aeaf20...`).
 - Behavior pass 5: viewer `e` external-open runtime proof (`/tmp/settings-external-open.png`, status `ExternalOpen: spawned ...` via `/usr/bin/true`); slideshow `s` + interval fix: real-window 1000 ms advanced `5/10000` → `8/10000` (`/tmp/settings-slideshow.png`, `幻灯片: 播放中 · 1000 ms · 8/10000`); SET-43/SET-51 flip DONE (subsets). Counts **66 DONE / 121 PARTIAL / 23 MISSING / 2 DROP** (settings 25/46/0/0).
 - Behavior pass 4: calendar/person sort proven with asc/desc real-window screenshots (`/tmp/settings-sort-calendar-{asc,desc}.png`, `/tmp/settings-sort-people-{asc,desc}.png`); camera sort screenshots captured but card order not parsed (PARTIAL); grid fit modes captured (`/tmp/fit-{0,1,2}.png`, pixel diff counts above, kept PARTIAL); cache cleanup confirmation modal implemented/verified (`/tmp/settings-cache-confirm.png` → result `/tmp/settings-cache-clean-result.png`), SET-64 and CACHE-10 flip DONE. Counts **64 DONE / 123 PARTIAL / 23 MISSING / 2 DROP** (settings 23/48/0/0; cache 6/4/0).
 - `SET-*` — behavior pass 3: hover tooltip now observed (`/tmp/settings-behavior-hover2.png`; tree `1961751965990_.pic_hd.jpg · 3500×2333 · 图像`); advanced tab gained external-apps editor (add verified `/usr/bin/true`), cache clean button (`removed_files=0 kept=0`), backup/restore buttons (DB 78,151,680 B each, `/tmp/settings-backup-result.png`, `/tmp/settings-restore-result.png`). Counts **60 DONE / 127 PARTIAL / 23 MISSING / 2 DROP** (settings 20/51/0/0; cache 5/5/0).
