@@ -165,6 +165,23 @@ pub struct FileRecord {
     pub e_focal_length: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e_exposure_bias: Option<String>,
+    /// Status-bar / info fields (Lap `statusBarFields`): file size, camera, lens, colour, place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_make: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_lens_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icc_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_space: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_name: Option<String>,
 }
 
 /// Read-only file query backend. Implemented by the host crate over rusqlite.
@@ -370,6 +387,14 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
         e_f_number: cell_string(row, 14)?,
         e_focal_length: cell_string(row, 15)?,
         e_exposure_bias: cell_string(row, 16)?,
+        size: cell_string(row, 17)?.and_then(|v| v.parse::<i64>().ok()),
+        e_make: cell_string(row, 18)?,
+        e_model: cell_string(row, 19)?,
+        e_lens_model: cell_string(row, 20)?,
+        icc_profile: cell_string(row, 21)?,
+        color_space: cell_string(row, 22)?,
+        bit_depth: cell_string(row, 23)?,
+        geo_name: cell_string(row, 24)?,
     })
 }
 
@@ -490,8 +515,16 @@ impl FileQueryBackend for SqliteFileQuery {
         let fnumber_expr = col_or("e_f_number", "NULL");
         let focal_expr = col_or("e_focal_length", "NULL");
         let bias_expr = col_or("e_exposure_bias", "NULL");
+        let size_expr = col_or("size", "NULL");
+        let make_expr = col_or("e_make", "NULL");
+        let model_expr = col_or("e_model", "NULL");
+        let lens_expr = col_or("e_lens_model", "NULL");
+        let icc_expr = col_or("icc_profile", "NULL");
+        let cs_expr = col_or("color_space", "NULL");
+        let depth_expr = col_or("bit_depth", "NULL");
+        let geo_expr = col_or("geo_name", "NULL");
         let columns = format!(
-            "SELECT a.id, a.name, a.folder_id, f.album_id, t.thumb_key, a.file_type, a.width, a.height, a.taken_date, {rating_expr}, {favorite_expr}, {culling_expr}, {iso_expr}, {exposure_expr}, {fnumber_expr}, {focal_expr}, {bias_expr}"
+            "SELECT a.id, a.name, a.folder_id, f.album_id, t.thumb_key, a.file_type, a.width, a.height, a.taken_date, {rating_expr}, {favorite_expr}, {culling_expr}, {iso_expr}, {exposure_expr}, {fnumber_expr}, {focal_expr}, {bias_expr}, {size_expr}, {make_expr}, {model_expr}, {lens_expr}, {icc_expr}, {cs_expr}, {depth_expr}, {geo_expr}"
         );
         let mut clauses: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -792,10 +825,12 @@ impl FileInfoBackend for SqliteFileInfo {
         let culling = if cols.iter().any(|c| c == "culling_flag") { "a.culling_flag" } else { "NULL" };
         let exif = |name: &str| if cols.iter().any(|c| c == name) { format!("a.{name}") } else { "NULL".to_string() };
         let (iso, exposure, fnumber, focal, bias) = (exif("e_iso_speed"), exif("e_exposure_time"), exif("e_f_number"), exif("e_focal_length"), exif("e_exposure_bias"));
+        let (size, make, model, lens, icc, cs, depth, geo) = (exif("size"), exif("e_make"), exif("e_model"), exif("e_lens_model"), exif("icc_profile"), exif("color_space"), exif("bit_depth"), exif("geo_name"));
         let sql = format!(
             "SELECT a.id, a.name, a.folder_id, f.album_id, t.thumb_key, \
                     a.file_type, a.width, a.height, a.taken_date, \
-                    {rating}, {favorite}, {culling}, {iso}, {exposure}, {fnumber}, {focal}, {bias} \
+                    {rating}, {favorite}, {culling}, {iso}, {exposure}, {fnumber}, {focal}, {bias}, \
+                    {size}, {make}, {model}, {lens}, {icc}, {cs}, {depth}, {geo} \
              FROM afiles a \
              LEFT JOIN afolders f ON f.id = a.folder_id \
              LEFT JOIN athumbs t ON t.file_id = a.id \
@@ -4004,6 +4039,12 @@ pub fn file_metadata_fields(db_path: &std::path::Path, file_id: i64) -> Option<(
         [file_id],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
     ).ok()
+}
+
+/// Album display name; `None` when the row is missing (read-only).
+pub fn album_title(db_path: &std::path::Path, album_id: i64) -> Option<String> {
+    let conn = read_only_conn(db_path).ok()?;
+    conn.query_row("SELECT name FROM albums WHERE id = ?1", [album_id], |r| r.get(0)).ok()
 }
 
 pub fn album_root_path(db_path: &std::path::Path, album_id: i64) -> Result<String, String> {

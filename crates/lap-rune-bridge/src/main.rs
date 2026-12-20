@@ -2288,6 +2288,14 @@ struct AppState {
     settings_ext_app_edit: TextEdit,
     settings_backup_edit: TextEdit,
     settings_restore_edit: TextEdit,
+    /// Lap `statusBarFields`: folder/album name lookups for the custom status bar, the field list,
+    /// and the batch-rename dialog state (prefix/suffix/numbering/policy + dry-run preview).
+    status_name_cache: RefCell<std::collections::HashMap<(u8, i64), String>>,
+    batch_prefix_edit: TextEdit,
+    batch_suffix_edit: TextEdit,
+    batch_numbering: Cell<bool>,
+    batch_policy_index: Cell<u8>,
+    batch_preview: RefCell<Vec<(i64, String, String, bool)>>,
     hover_file: Cell<Option<i64>>,
     grid_layout_cache: RefCell<Option<(u64, GridLayout)>>,
     viewer_wheel_accum: Cell<f32>,
@@ -2771,6 +2779,233 @@ fn run_delete_dialog(state: &mut AppState, permanent: bool) {
     state.dialog.set(0);
 }
 
+/// Lap `statusBarFields` keys (label shown in the picker). Order = status bar order.
+const STATUS_FIELD_KEYS: [(&str, &str); 10] = [
+    ("name", "名称与大小"),
+    ("folder", "文件夹"),
+    ("dimension", "尺寸"),
+    ("album_name", "相册"),
+    ("colorInfo", "色彩"),
+    ("takenDate", "拍摄日期"),
+    ("camera", "相机"),
+    ("lens", "镜头"),
+    ("exposure", "拍摄参数"),
+    ("location", "地点"),
+];
+
+fn human_bytes(bytes: i64) -> String {
+    let b = bytes as f64;
+    if b >= 1_073_741_824.0 {
+        format!("{:.1} GB", b / 1_073_741_824.0)
+    } else if b >= 1_048_576.0 {
+        format!("{:.1} MB", b / 1_048_576.0)
+    } else {
+        format!("{:.0} KB", b / 1024.0)
+    }
+}
+
+/// Days since 1970-01-01 -> (year, month, day) (Howard Hinnant's civil calendar algorithm).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Folder (`album == false`) or album name for the status bar, memoised per session.
+fn status_name_lookup(s: &AppState, album: bool, id: i64) -> String {
+    if let Some(v) = s.status_name_cache.borrow().get(&(album as u8, id)) {
+        return v.clone();
+    }
+    let db = s.db_path.borrow().clone();
+    let name = if album {
+        lap_core::album_title(&db, id).unwrap_or_default()
+    } else {
+        lap_core::folder_path(&db, id)
+            .ok()
+            .and_then(|p| std::path::PathBuf::from(p).file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default()
+    };
+    s.status_name_cache.borrow_mut().insert((album as u8, id), name.clone());
+    name
+}
+
+fn status_field_enabled(s: &AppState, key: &str) -> bool {
+    settings_extra_value(s, "status_bar_custom").split(',').any(|k| k.trim() == key)
+}
+
+/// Set `key` on/off in `status_bar_custom`, keeping the canonical field order.
+fn set_status_field(st: &mut AppState, key: &str, on: bool) {
+    let current = settings_extra_value(st, "status_bar_custom");
+    let mut keys: Vec<&str> = current.split(',').map(|k| k.trim()).filter(|k| !k.is_empty()).collect();
+    if on {
+        if !keys.contains(&key) { keys.push(key); }
+    } else {
+        keys.retain(|k| *k != key);
+    }
+    let ordered: Vec<&str> = STATUS_FIELD_KEYS.iter().map(|(k, _)| *k).filter(|k| keys.contains(k)).collect();
+    st.settings_values.borrow_mut().insert("status_bar_custom".to_string(), ordered.join(","));
+}
+
+/// Right-hand status bar text for the custom field list (Lap `statusBarFields`).
+fn status_field_text(s: &AppState, r: &FileRecord) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (key, _) in STATUS_FIELD_KEYS {
+        if !status_field_enabled(s, key) {
+            continue;
+        }
+        let value = match key {
+            "name" => Some(match r.size {
+                Some(b) => format!("{} ({})", r.name, human_bytes(b)),
+                None => r.name.clone(),
+            }),
+            "dimension" => Some(format!("{}×{}", r.width.unwrap_or(0), r.height.unwrap_or(0))),
+            "folder" => Some(status_name_lookup(s, false, r.folder_id)),
+            "album_name" => r.album_id.map(|id| status_name_lookup(s, true, id)),
+            "colorInfo" => {
+                let mut v: Vec<String> = [&r.icc_profile, &r.color_space]
+                    .iter()
+                    .filter_map(|c| c.as_deref())
+                    .filter(|c| !c.is_empty())
+                    .map(|c| c.to_string())
+                    .collect();
+                if let Some(d) = &r.bit_depth
+                    && !d.is_empty()
+                {
+                    v.push(format!("{d} bit"));
+                }
+                Some(v.join(" "))
+            }
+            "takenDate" => r.taken_date.map(|t| {
+                let (y, m, d) = civil_from_days((t.clamp(0, 253_402_300_799)) / 86_400);
+                format!("{y:04}-{m:02}-{d:02}")
+            }),
+            "camera" => Some([r.e_make.as_deref(), r.e_model.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ")),
+            "lens" => r.e_lens_model.clone().filter(|v| v != "----"),
+            "exposure" => Some(
+                [
+                    r.e_iso_speed.as_deref().map(|v| format!("ISO {}", format_capture_value(v))),
+                    r.e_exposure_time.as_deref().map(format_capture_value),
+                    r.e_f_number.as_deref().map(|v| {
+                        let f = format_capture_value(v);
+                        if f.to_ascii_lowercase().starts_with("f/") { f } else { format!("f/{f}") }
+                    }),
+                    r.e_focal_length.as_deref().map(format_capture_value),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · "),
+            ),
+            "location" => r.geo_name.clone(),
+            _ => None,
+        };
+        if let Some(v) = value
+            && !v.trim().is_empty()
+        {
+            parts.push(v);
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Records the batch rename acts on: the multi-selection, else the current record.
+fn batch_rename_targets(state: &AppState) -> Vec<FileRecord> {
+    let multi = state.multi_selected.borrow();
+    let recs = state.records.borrow();
+    let mut out: Vec<FileRecord> = recs.iter().filter(|r| multi.contains(&r.id)).cloned().collect();
+    if out.is_empty()
+        && let Some(rec) = recs.get(state.selected_file.get())
+    {
+        out.push(rec.clone());
+    }
+    out.sort_by_key(|r| r.id);
+    out
+}
+
+fn batch_new_name(state: &AppState, rec: &FileRecord, index: usize, total: usize) -> String {
+    let prefix = state.batch_prefix_edit.text.trim();
+    let suffix = state.batch_suffix_edit.text.trim();
+    let (stem, ext) = match rec.name.rsplit_once('.') {
+        Some((stem, ext)) => (stem.to_string(), ext.to_string()),
+        None => (rec.name.clone(), String::new()),
+    };
+    let core = if state.batch_numbering.get() {
+        let width = total.to_string().len();
+        format!("{:0width$}", index + 1, width = width)
+    } else {
+        stem
+    };
+    let name = format!("{prefix}{core}{suffix}");
+    if ext.is_empty() { name } else { format!("{name}.{ext}") }
+}
+
+/// Dry run: fill the preview list (id, from, to, target exists) and summarise it.
+fn run_batch_preview(state: &mut AppState) {
+    let targets = batch_rename_targets(state);
+    let db = state.db_path.borrow().clone();
+    let total = targets.len();
+    let mut preview = Vec::with_capacity(total);
+    for (index, rec) in targets.iter().enumerate() {
+        let new_name = batch_new_name(state, rec, index, total);
+        let exists = lap_core::original_file_path(&db, rec.id)
+            .ok()
+            .flatten()
+            .and_then(|p| p.parent().map(|dir| dir.join(&new_name).exists()))
+            .unwrap_or(false);
+        preview.push((rec.id, rec.name.clone(), new_name, exists));
+    }
+    let conflicts = preview.iter().filter(|(_, from, to, exists)| *exists && from != to).count();
+    let unchanged = preview.iter().filter(|(_, from, to, _)| from == to).count();
+    *state.dialog_result.borrow_mut() = format!("预览: {total} 个文件 · {unchanged} 个不变 · {conflicts} 个目标已存在");
+    *state.batch_preview.borrow_mut() = preview;
+}
+
+fn run_batch_rename(state: &mut AppState) {
+    if state.batch_preview.borrow().is_empty() {
+        run_batch_preview(state);
+    }
+    let db = state.db_path.borrow().clone();
+    let items: Vec<(i64, PathBuf, String)> = state
+        .batch_preview
+        .borrow()
+        .iter()
+        .filter(|(_, from, to, _)| from != to)
+        .filter_map(|(id, _, to, _)| lap_core::original_file_path(&db, *id).ok().flatten().map(|p| (*id, p, to.clone())))
+        .collect();
+    let policy = match state.batch_policy_index.get() % 3 {
+        1 => lap_core::RenameConflictPolicy::Reject,
+        2 => lap_core::RenameConflictPolicy::Suffix,
+        _ => lap_core::RenameConflictPolicy::Skip,
+    };
+    *state.dialog_result.borrow_mut() = match lap_core::apply_batch_rename(state.db_path.borrow().as_path(), &items, policy) {
+        Ok(outcomes) => {
+            let skipped = outcomes.iter().filter(|o| o.skipped).count();
+            format!("批量重命名: {} 个已改名 · {skipped} 个跳过（策略 {}）", outcomes.len() - skipped, ["跳过", "拒绝", "后缀"][state.batch_policy_index.get() as usize % 3])
+        }
+        Err(error) => format!("批量重命名错误: {error}"),
+    };
+    state.status_name_cache.borrow_mut().clear();
+    apply_filters(state);
+    state.batch_preview.borrow_mut().clear();
+}
+
+fn open_batch_rename_dialog(state: &mut AppState) {
+    state.batch_preview.borrow_mut().clear();
+    state.batch_prefix_edit.text.clear();
+    state.batch_suffix_edit.text.clear();
+    state.batch_numbering.set(false);
+    state.dialog_permanent_armed.set(false);
+    *state.dialog_result.borrow_mut() = String::new();
+    state.dialog.set(19);
+}
+
 fn run_rename_dialog(state: &mut AppState) {
     let Some((file_id, _)) = selected_dialog_record(state) else {
         *state.dialog_result.borrow_mut() = "rename error: no record".to_string();
@@ -3037,6 +3272,7 @@ fn compact_action(state: &mut AppState, tx: &mut Tx, key: &str) {
         "open-delete" => { state.dialog_force_permanent.set(false); state.dialog.set(3); }
         "open-settings" => state.dialog.set(4),
         "open-rename" => state.dialog.set(5),
+        "open-batch-rename" => open_batch_rename_dialog(state),
         "open-tag" => state.dialog.set(6),
         "open-move" => state.dialog.set(7),
         "open-library" => {
@@ -3482,6 +3718,7 @@ const SETTINGS_EXTRA_DEFAULTS: &[(&str, &str)] = &[
     ("map_marker_size", "1"), ("map_theme", "0"),     ("grid_style", "0"), ("theme_accent", "0"),
     ("grid_label_primary", "1"), ("grid_label_secondary", "3"), ("thumbnail_badge", "0"),
     ("hover_info_tooltip", "true"), ("preview_position", "1"), ("image_fit_mode", "0"),
+    ("status_bar_custom", "name,folder,dimension"),
     ("mouse_wheel_mode", "1"), ("slideshow_transition", "0"), ("navigator_view_mode", "0"),
     ("navigator_view_size", "1"), ("navigator_sharpness_grid", "false"),
     ("auto_play_video", "true"),     ("external_apps", ""), ("image_search_model", "0"),
@@ -4536,7 +4773,18 @@ fn lap_dialog(s: &AppState) -> El {
                             let _ = save_ui_state(st);
                         })))
                         .child(settings_toggle_row(s, "显示工具提示", "show_tool_tip", "（已存储，提示层未接入）"))
-                        .child(settings_cycle_row(s, "状态栏字段", "status_bar_fields", &["默认（文件数+名称）"], ""))
+                        .child(settings_row("状态栏字段", row().gap(6.0).center_y()
+                            .child(lap_pill("settings-status-bar-fields", ["默认", "详细", "自定义"][settings_extra_value(s, "status_bar_fields").parse::<usize>().unwrap_or(0).min(2)].to_string(), settings_extra_value(s, "status_bar_fields").parse::<usize>().unwrap_or(0) != 0, |st: &mut AppState, _| {
+                                let next = (st.settings_values.borrow().get("status_bar_fields").cloned().unwrap_or_else(|| "0".to_string()).parse::<usize>().unwrap_or(0) + 1) % 3;
+                                st.settings_values.borrow_mut().insert("status_bar_fields".to_string(), next.to_string());
+                                *st.dialog_result.borrow_mut() = format!("状态栏字段: {} 已保存", ["默认", "详细", "自定义"][next]);
+                                let _ = save_ui_state(st);
+                            }))
+                            .child(lap_pill("settings-status-custom", "自定义字段".to_string(), false, |st: &mut AppState, _| {
+                                st.settings_values.borrow_mut().insert("status_bar_fields".to_string(), "2".to_string());
+                                *st.dialog_result.borrow_mut() = String::new();
+                                st.dialog.set(18);
+                            }))))
                         .child(settings_cycle_row(s, "删除行为", "file_delete_behavior", &["移到回收站", "永久删除"], "（对话框仍提供两种确认）"))
                         .child(ui_label("导航排序", 11.0, 700.0, ui_muted()))
                         .child(settings_cycle_row(s, "文件夹排序", "folder_sort", &["名称升序", "名称降序", "日期升序", "日期降序"], ""))
@@ -4867,6 +5115,64 @@ fn lap_dialog(s: &AppState) -> El {
             }
             ("设置", body)
         }
+        18 => {
+            let mut list = col().w_full().gap(6.0);
+            for (key, label) in STATUS_FIELD_KEYS {
+                let on = status_field_enabled(s, key);
+                list = list.child(
+                    row().key(format!("status-field-{key}")).w_full().h(30.0).px(8.0).center_y().radius(8.0).fill(ui_control())
+                        .child(ui_label(label, 11.5, 400.0, ui_text()))
+                        .child(rune::el().grow(1.0))
+                        .child(lap_pill(format!("status-field-toggle-{key}"), if on { "显示".to_string() } else { "隐藏".to_string() }, on, move |st: &mut AppState, _| {
+                            set_status_field(st, key, !status_field_enabled(st, key));
+                            *st.dialog_result.borrow_mut() = format!("状态栏字段: {label} {}", if status_field_enabled(st, key) { "显示" } else { "隐藏" });
+                            let _ = save_ui_state(st);
+                        })),
+                );
+            }
+            (
+                "状态栏字段",
+                col().gap(10.0)
+                    .child(ui_label("选择状态栏右侧显示的字段（按列表顺序拼接）", 11.0, 500.0, ui_muted()))
+                    .child(list)
+                    .child(row().gap(8.0)
+                        .child(lap_pill("status-field-defaults", "恢复默认（名称、文件夹、尺寸）".to_string(), false, |st: &mut AppState, _| {
+                            st.settings_values.borrow_mut().insert("status_bar_custom".to_string(), "name,folder,dimension".to_string());
+                            *st.dialog_result.borrow_mut() = "状态栏字段: 已恢复默认".to_string();
+                            let _ = save_ui_state(st);
+                        }))),
+            )
+        }
+        19 => {
+            let mut list = col().w_full().gap(4.0);
+            let preview = s.batch_preview.borrow();
+            if preview.is_empty() {
+                list = list.child(ui_label("尚未预览：填写规则后点击「预览」查看新旧文件名。", 10.5, 400.0, ui_muted()));
+            }
+            for (id, from, to, exists) in preview.iter().take(60) {
+                list = list.child(
+                    row().key(format!("batch-rename-row-{id}")).role("batch-rename-row").w_full().h(22.0).px(6.0).center_y().radius(6.0).fill(if *exists { ui_control() } else { ui_side() })
+                        .child(ui_label(from, 11.0, 400.0, if *exists { ui_muted() } else { ui_text() }))
+                        .child(ui_label(" → ", 11.0, 400.0, ui_muted()))
+                        .child(ui_label(format!("{to}{}", if *exists { "  （目标已存在）" } else { "" }), 11.0, 500.0, if *exists { ui_accent() } else { ui_text() })),
+                );
+            }
+            (
+                "批量重命名",
+                col().gap(10.0)
+                    .child(ui_label(format!("已选 {} 个文件（多选 ⌘A / ⇧点选；未多选时为当前文件）", batch_rename_targets(s).len()), 11.0, 500.0, ui_muted()))
+                    .child(row().w_full().gap(8.0)
+                        .child(row().h(34.0).grow(1.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                            .child(text_input(&s.batch_prefix_edit, TextStyle::new(12.0, 400.0)).w_full().label("前缀").color(ui_text()).on_edit(|state: &mut AppState| &mut state.batch_prefix_edit).key("batch-rename-prefix").role("dialog-field")))
+                        .child(row().h(34.0).grow(1.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                            .child(text_input(&s.batch_suffix_edit, TextStyle::new(12.0, 400.0)).w_full().label("后缀").color(ui_text()).on_edit(|state: &mut AppState| &mut state.batch_suffix_edit).key("batch-rename-suffix").role("dialog-field"))))
+                    .child(row().gap(8.0)
+                        .child(lap_pill("batch-rename-numbering", if s.batch_numbering.get() { "序号: 开（替换原名）".to_string() } else { "序号: 关".to_string() }, s.batch_numbering.get(), |st: &mut AppState, _| st.batch_numbering.set(!st.batch_numbering.get())))
+                        .child(lap_pill("batch-rename-policy", format!("冲突: {}", ["跳过", "拒绝", "后缀"][s.batch_policy_index.get() as usize % 3]), s.batch_policy_index.get() != 0, |st: &mut AppState, _| st.batch_policy_index.set((st.batch_policy_index.get() + 1) % 3)))
+                        .child(lap_pill("batch-rename-preview", "预览".to_string(), false, |st: &mut AppState, _| run_batch_preview(st))))
+                    .child(col().w_full().h(200.0).gap(4.0).px(6.0).radius(8.0).fill(ui_main()).scroll(ScrollSpec { stick_bottom: false }).child(list).key("batch-rename-list")),
+            )
+        }
         17 => ("索引恢复", col().gap(8.0)
             .child(ui_label("数据库无法读取或 quick_check 未通过。请先备份/恢复数据库，或切换到其他图库。", 11.5, 400.0, ui_text()))
             .child(ui_label(format!("数据库健康检查: {}", if lap_core::database_health(s.db_path.borrow().as_path()).is_ok() { "通过" } else { "失败 / 不可读" }), 10.5, 400.0, ui_muted()))
@@ -4965,6 +5271,11 @@ fn lap_dialog(s: &AppState) -> El {
             };
             st.dialog.set(0);
         }),
+        18 => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| {
+            let _ = save_ui_state(st);
+            st.dialog.set(4);
+        }),
+        19 => lap_dialog_button("dialog-confirm", "应用重命名", true, |st: &mut AppState, _| run_batch_rename(st)),
         16 => lap_dialog_button("dialog-confirm", "清理", true, |st: &mut AppState, _| {
             let db = st.db_path.borrow().clone();
             let root = state_cache_root(st);
@@ -6139,6 +6450,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         }))
         .child(lap_icon_btn("open-import", "⤓", s.dialog.get() == 1, |state: &mut AppState, _tx| state.dialog.set(1)))
         .child(lap_icon_btn("open-metadata", "✎", s.dialog.get() == 2, |state: &mut AppState, _tx| open_metadata_dialog(state)))
+        .child(lap_icon_btn("open-batch-rename", "⇶", s.dialog.get() == 19, |state: &mut AppState, _tx| open_batch_rename_dialog(state)))
         .child(lap_icon_btn("open-delete", "⌦", s.dialog.get() == 3, |state: &mut AppState, _tx| state.dialog.set(3)))
         .child(lap_icon_btn("open-settings", "⚙", s.dialog.get() == 4, |state: &mut AppState, _tx| state.dialog.set(4)))
     };
@@ -6356,7 +6668,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         } else {
             canvas = canvas.child(ui_label("未选择文件", 14.0, 500.0, ui_muted()));
         }
-        let mut stage = col().key("viewer-stage").w_full().grow(1.0).min_h(0.0).child(canvas);
+        let mut stage = col().key("viewer-stage").grow(1.0).min_w(0.0).min_h(0.0).child(canvas);
         if !caption_primary.is_empty() {
             stage = stage.child(
                 row()
@@ -6379,17 +6691,18 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     ),
             );
         }
-        let mut vcol = col().w_full().grow(1.0).min_h(0.0).child(stage);
+        // Lap `grid.previewPosition`: filmstrip above, below (default), left or right of the stage.
+        let position = settings_extra_value(s, "preview_position").parse::<usize>().unwrap_or(1).min(3);
         let recs = s.records.borrow();
+        let mut thumbs: Vec<El> = Vec::new();
         if recs.len() > 1 {
             let center = selected_file.min(recs.len() - 1);
             let start = center.saturating_sub(4);
-            let mut strip = row().key("viewer-filmstrip").w_full().h(74.0).px(14.0).gap(6.0).center_y().fill(ui_main()).border_sides([1.0, 0.0, 0.0, 0.0], ui_border());
-            for (offset, i) in (start..(start + 9).min(recs.len())).enumerate() {
+            for i in start..(start + 9).min(recs.len()) {
                 let record = &recs[i];
                 let selected = i == center;
                 let thumb_idx = i;
-                strip = strip.child(
+                thumbs.push(
                     rune::el()
                         .key(format!("viewer-film-{}", record.id))
                         .role("film-thumb")
@@ -6399,21 +6712,69 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         .border(if selected { 2.0 } else { 1.0 }, if selected { ui_accent() } else { ui_border() })
                         .on_press(move |state: &mut AppState, _tx: &mut Tx| {
                             state.selected_file.set(thumb_idx);
-                        if let Some(rec) = state.records.borrow().get(thumb_idx) {
-                            state.viewer_favorite.set(rec.is_favorite);
-                            state.viewer_rating.set(rec.rating.unwrap_or(0).clamp(0, 5) as u8);
-                            state.viewer_culling.set(rec.culling_flag.unwrap_or(0).clamp(0, 2) as u8);
-                        }
+                            if let Some(rec) = state.records.borrow().get(thumb_idx) {
+                                state.viewer_favorite.set(rec.is_favorite);
+                                state.viewer_rating.set(rec.rating.unwrap_or(0).clamp(0, 5) as u8);
+                                state.viewer_culling.set(rec.culling_flag.unwrap_or(0).clamp(0, 2) as u8);
+                            }
                             state.viewer_zoom.set(1.0);
                             state.viewer_rotate.set(0);
                         })
                         .child(lap_thumb_el(s, i, record.id, 72.0, 48.0, SurfaceFit::Fill)),
                 );
-                let _ = offset;
             }
-            vcol = vcol.child(strip);
         }
-        vcol
+        let strip: Option<El> = if thumbs.is_empty() {
+            None
+        } else if position >= 2 {
+            let mut strip = col().key("viewer-filmstrip").w(92.0).h_full().py(8.0).gap(6.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .fill(ui_main())
+                .border_sides(if position == 2 { [0.0, 0.0, 1.0, 0.0] } else { [0.0, 1.0, 0.0, 0.0] }, ui_border());
+            for t in thumbs {
+                strip = strip.child(t);
+            }
+            Some(strip)
+        } else {
+            let mut strip = row().key("viewer-filmstrip").w_full().h(74.0).px(14.0).gap(6.0).center_y()
+                .fill(ui_main())
+                .border_sides(if position == 0 { [0.0, 0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0, 0.0] }, ui_border());
+            for t in thumbs {
+                strip = strip.child(t);
+            }
+            Some(strip)
+        };
+        match position {
+            0 => {
+                let mut v = col().w_full().grow(1.0).min_h(0.0);
+                if let Some(strip) = strip {
+                    v = v.child(strip);
+                }
+                v.child(stage.w_full())
+            }
+            2 | 3 => {
+                let mut r = row().key("viewer-stage-row").w_full().grow(1.0).min_h(0.0);
+                if position == 2 {
+                    if let Some(strip) = strip {
+                        r = r.child(strip);
+                    }
+                    r.child(stage)
+                } else {
+                    r = r.child(stage);
+                    if let Some(strip) = strip {
+                        r = r.child(strip);
+                    }
+                    r
+                }
+            }
+            _ => {
+                let mut v = col().w_full().grow(1.0).min_h(0.0).child(stage.w_full());
+                if let Some(strip) = strip {
+                    v = v.child(strip);
+                }
+                v
+            }
+        }
     } else if s.records.borrow().is_empty() {
         col()
             .key("empty-state")
@@ -6608,13 +6969,14 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             );
         }
     if s.show_status_bar.get() {
-        let status_detail = settings_extra_value(s, "status_bar_fields").parse::<usize>().unwrap_or(0) == 1;
-        let status_right = sel.as_ref().map(|r| {
-            if status_detail {
-                format!("{}  ★{}  {}×{}", r.name, r.rating.unwrap_or(0), r.width.unwrap_or(0), r.height.unwrap_or(0))
-            } else {
-                r.name.clone()
+        let status_mode = settings_extra_value(s, "status_bar_fields").parse::<usize>().unwrap_or(0);
+        let status_right = sel.as_ref().map(|r| match status_mode {
+            1 => format!("{}  ★{}  {}×{}", r.name, r.rating.unwrap_or(0), r.width.unwrap_or(0), r.height.unwrap_or(0)),
+            2 => {
+                let text = status_field_text(s, r);
+                if text.is_empty() { r.name.clone() } else { text }
             }
+            _ => r.name.clone(),
         }).unwrap_or_else(|| "未找到文件".to_string());
         main_col = main_col.child(
             row()
@@ -6649,7 +7011,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         shell = shell.child(info);
     }
     let dlg = s.dialog.get();
-    if (1..=7).contains(&dlg) || dlg == 16 || dlg == 17 {
+    if (1..=7).contains(&dlg) || dlg == 16 || dlg == 17 || dlg == 18 || dlg == 19 {
         col()
             .key("lap-root")
             .w_full()
@@ -11104,6 +11466,12 @@ fn main() {
             settings_ext_app_edit: TextEdit::new(String::new()),
             settings_backup_edit: TextEdit::new("/tmp/lap-rune-backup".to_string()),
             settings_restore_edit: TextEdit::new("/tmp/lap-rune-backup".to_string()),
+            status_name_cache: RefCell::new(std::collections::HashMap::new()),
+            batch_prefix_edit: TextEdit::new(String::new()),
+            batch_suffix_edit: TextEdit::new(String::new()),
+            batch_numbering: Cell::new(false),
+            batch_policy_index: Cell::new(0),
+            batch_preview: RefCell::new(Vec::new()),
             hover_file: Cell::new(None),
             grid_layout_cache: RefCell::new(None),
             viewer_wheel_accum: Cell::new(0.0),
