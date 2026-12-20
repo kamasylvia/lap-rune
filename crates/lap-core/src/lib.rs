@@ -125,6 +125,9 @@ pub struct FileFilter {
     pub album_id: Option<i64>,
     #[serde(default)]
     pub folder_id: Option<i64>,
+    /// Folder subtree filter (folder itself + descendants), used by `show_subfolder_files`.
+    #[serde(default)]
+    pub folder_ids: Option<Vec<i64>>,
     #[serde(default)]
     pub taken_date: Option<String>,
     #[serde(default)]
@@ -524,6 +527,15 @@ impl FileQueryBackend for SqliteFileQuery {
             if has_folders {
                 clauses.push("a.folder_id = ?".to_string());
                 params.push(Box::new(folder_id));
+            } else {
+                clauses.push("0".to_string());
+            }
+        }
+        if let Some(ids) = &f.folder_ids {
+            if has_folders && !ids.is_empty() {
+                let marks = (0..ids.len()).map(|_| "?").collect::<Vec<_>>().join(",");
+                clauses.push(format!("a.folder_id IN ({marks})"));
+                for id in ids { params.push(Box::new(*id)); }
             } else {
                 clauses.push("0".to_string());
             }
@@ -1585,6 +1597,8 @@ pub struct SidebarFolderRow {
     pub name: String,
     pub depth: usize,
     pub count: i64,
+    pub created_at: Option<i64>,
+    pub modified_at: Option<i64>,
 }
 
 /// Lap-like nested folder rows for one album: path depth relative to album root, direct file counts,
@@ -1596,14 +1610,14 @@ pub fn sidebar_folder_rows(db_path: &std::path::Path, album_id: i64, max_depth: 
         .unwrap_or_default();
     let base = base.trim_end_matches('/').to_string();
     let mut stmt = conn.prepare(
-        "SELECT f.id, f.name, f.path, (SELECT COUNT(*) FROM afiles a WHERE a.folder_id = f.id) \
+        "SELECT f.id, f.name, f.path, (SELECT COUNT(*) FROM afiles a WHERE a.folder_id = f.id), f.created_at, f.modified_at \
          FROM afolders f WHERE f.album_id = ?1 ORDER BY f.path COLLATE NOCASE",
     ).map_err(|e| e.to_string())?;
-    let rows = stmt.query_map([album_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))
+    let rows = stmt.query_map([album_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<i64>>(5)?)))
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, name, path, count) = row.map_err(|e| e.to_string())?;
+        let (id, name, path, count, created_at, modified_at) = row.map_err(|e| e.to_string())?;
         let rel = if !base.is_empty() && path.starts_with(&base) {
             path[base.len()..].trim_matches('/')
         } else {
@@ -1611,11 +1625,33 @@ pub fn sidebar_folder_rows(db_path: &std::path::Path, album_id: i64, max_depth: 
         };
         let depth = rel.split('/').filter(|s| !s.is_empty()).count().saturating_sub(1);
         if depth <= max_depth {
-            out.push(SidebarFolderRow { id, name, depth, count });
+            out.push(SidebarFolderRow { id, name, depth, count, created_at, modified_at });
             if limit > 0 && out.len() >= limit { break; }
         }
     }
     Ok(out)
+}
+
+/// Folder subtree for `show_subfolder_files`: the folder itself plus every folder of the same
+/// album whose path is under it (path prefix). Read-only.
+pub fn folder_subtree_ids(db_path: &std::path::Path, album_id: i64, folder_id: i64) -> Result<Vec<i64>, String> {
+    let conn = read_only_conn(db_path)?;
+    let base: Option<String> = conn.query_row("SELECT path FROM afolders WHERE id = ?1", [folder_id], |r| r.get(0)).ok();
+    let Some(base) = base else { return Ok(vec![folder_id]); };
+    let base = base.trim_end_matches('/').to_string();
+    let prefix = format!("{base}/");
+    let mut stmt = conn.prepare("SELECT id, path FROM afolders WHERE album_id = ?1").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([album_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let (id, path) = row.map_err(|e| e.to_string())?;
+        let path = path.trim_end_matches('/');
+        if id == folder_id || path == base || path.starts_with(&prefix) {
+            ids.push(id);
+        }
+    }
+    if !ids.contains(&folder_id) { ids.push(folder_id); }
+    Ok(ids)
 }
 
 /// Folder tree read backend (R2 navigation pane).

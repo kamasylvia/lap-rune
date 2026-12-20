@@ -2469,7 +2469,12 @@ fn apply_filters(s: &AppState) {
         _ => {}
     }
     if let Some(folder_id) = s.folder_selected.get() {
-        filter.folder_id = Some(folder_id);
+        if settings_extra_value(s, "show_subfolder_files") == "true" {
+            let ids = lap_core::folder_subtree_ids(s.db_path.borrow().as_path(), 1, folder_id).unwrap_or_else(|_| vec![folder_id]);
+            filter.folder_ids = Some(ids);
+        } else {
+            filter.folder_id = Some(folder_id);
+        }
     }
     match s.date_index.get() % 3 {
         1 => filter.date_from = Some(1_704_067_200), // 2024-01-01 UTC
@@ -3527,6 +3532,63 @@ fn reveal_selected(s: &mut AppState) {
     *s.external_open_status.borrow_mut() = result;
 }
 
+/// Sort the nested folder rows sibling-wise like Lap `sortFolderTree`:
+/// 0 name asc, 1 name desc, 2 time asc, 3 time desc (`modified_at ?? created_at`).
+fn sort_folder_rows(rows: Vec<lap_core::SidebarFolderRow>, mode: usize) -> Vec<lap_core::SidebarFolderRow> {
+    if rows.len() < 2 {
+        return rows;
+    }
+    let mut nodes: Vec<(lap_core::SidebarFolderRow, Vec<usize>)> = Vec::with_capacity(rows.len());
+    let mut roots: Vec<usize> = Vec::new();
+    let mut path: Vec<usize> = Vec::new();
+    for row in rows {
+        let depth = row.depth;
+        path.truncate(depth);
+        let idx = nodes.len();
+        let parent = if depth == 0 { None } else { path.last().copied() };
+        nodes.push((row, Vec::new()));
+        if let Some(parent) = parent {
+            nodes[parent].1.push(idx);
+        } else {
+            roots.push(idx);
+        }
+        path.push(idx);
+    }
+    fn cmp(a: &lap_core::SidebarFolderRow, b: &lap_core::SidebarFolderRow, mode: usize) -> std::cmp::Ordering {
+        let by_name = || a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name));
+        let t = |r: &lap_core::SidebarFolderRow| r.modified_at.or(r.created_at).unwrap_or(0);
+        match mode % 4 {
+            1 => by_name().reverse(),
+            2 => t(a).cmp(&t(b)).then_with(by_name),
+            3 => t(b).cmp(&t(a)).then_with(by_name),
+            _ => by_name(),
+        }
+    }
+    fn sort_lists(idx: usize, nodes: &mut Vec<(lap_core::SidebarFolderRow, Vec<usize>)>, mode: usize) {
+        let mut children = std::mem::take(&mut nodes[idx].1);
+        children.sort_by(|&a, &b| cmp(&nodes[a].0, &nodes[b].0, mode));
+        for &c in &children {
+            sort_lists(c, nodes, mode);
+        }
+        nodes[idx].1 = children;
+    }
+    roots.sort_by(|&a, &b| cmp(&nodes[a].0, &nodes[b].0, mode));
+    for &r in &roots {
+        sort_lists(r, &mut nodes, mode);
+    }
+    fn emit(idx: usize, nodes: &[(lap_core::SidebarFolderRow, Vec<usize>)], out: &mut Vec<lap_core::SidebarFolderRow>) {
+        out.push(nodes[idx].0.clone());
+        for &c in &nodes[idx].1 {
+            emit(c, nodes, out);
+        }
+    }
+    let mut out = Vec::with_capacity(nodes.len());
+    for &r in &roots {
+        emit(r, &nodes, &mut out);
+    }
+    out
+}
+
 fn settings_extra_value(s: &AppState, key: &str) -> String {
     s.settings_values.borrow().get(key).cloned().unwrap_or_else(|| {
         SETTINGS_EXTRA_DEFAULTS.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_string()).unwrap_or_default()
@@ -3554,6 +3616,10 @@ fn settings_cycle_row(s: &AppState, label: &'static str, key: &'static str, opti
         if matches!(key, "raw_pair_display_source") {
             apply_filters(st);
         }
+        if key == "folder_sort" {
+            let rows = lap_core::sidebar_folder_rows(st.db_path.borrow().as_path(), 1, 2, 36).unwrap_or_default();
+            st.folder_rows = Rc::new(sort_folder_rows(rows, next));
+        }
     }))
 }
 
@@ -3564,7 +3630,7 @@ fn settings_toggle_row(s: &AppState, label: &'static str, key: &'static str, suf
         st.settings_values.borrow_mut().insert(key.to_string(), next.to_string());
         *st.dialog_result.borrow_mut() = format!("{label}: {} 已保存", if next { "开" } else { "关" });
         let _ = save_ui_state(st);
-        if key == "group_raw_pairs" {
+        if matches!(key, "group_raw_pairs" | "show_subfolder_files") {
             apply_filters(st);
         }
     }))
@@ -4305,7 +4371,7 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(settings_cycle_row(s, "状态栏字段", "status_bar_fields", &["默认（文件数+名称）"], ""))
                         .child(settings_cycle_row(s, "删除行为", "file_delete_behavior", &["移到回收站", "永久删除"], "（对话框仍提供两种确认）"))
                         .child(ui_label("导航排序", 11.0, 700.0, ui_muted()))
-                        .child(settings_cycle_row(s, "文件夹排序", "folder_sort", &["名称升序", "名称降序", "日期升序", "日期降序"], "（已存储，树排序固定）"))
+                        .child(settings_cycle_row(s, "文件夹排序", "folder_sort", &["名称升序", "名称降序", "日期升序", "日期降序"], ""))
                         .child(settings_cycle_row(s, "日历排序", "calendar_sort", &["拍摄升序", "拍摄降序", "创建升序", "创建降序", "修改升序", "修改降序"], ""))
                         .child(settings_cycle_row(s, "标签排序", "tag_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
                         .child(settings_cycle_row(s, "人物排序", "person_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
@@ -4619,8 +4685,16 @@ fn lap_dialog(s: &AppState) -> El {
                                     Err(e) => format!("链接错误: {e}"),
                                 };
                             })))
+                        .child(row().gap(8.0)
+                            .child(lap_pill("about-license", "许可 GPL-3.0".to_string(), false, |st: &mut AppState, _| {
+                                let program = std::env::var("LAP_RUNE_OPEN_PROGRAM").unwrap_or_else(|_| "open".to_string());
+                                *st.external_open_status.borrow_mut() = match lap_core::spawn_external_open(&program, Path::new("https://github.com/kamasylvia/lap-rune/blob/main/LICENSE")) {
+                                    Ok(()) => format!("链接已打开: https://github.com/kamasylvia/lap-rune/blob/main/LICENSE ({program})"),
+                                    Err(e) => format!("链接错误: {e}"),
+                                };
+                            })))
                         .child(ui_label(format!("链接状态: {}", s.external_open_status.borrow()), 10.0, 400.0, ui_muted()))
-                        .child(ui_label("许可与构建时间：待关于页链接迁移", 10.5, 400.0, ui_muted()));
+                        .child(ui_label(format!("许可: GPL-3.0 · 构建配置: {}（构建时间戳未写入，commit 见上）", if cfg!(debug_assertions) { "debug" } else { "release" }), 10.5, 400.0, ui_muted()));
                 }
             }
             ("设置", body)
@@ -10495,6 +10569,7 @@ fn main() {
         .unwrap_or(1.0);
     FONT_SCALE_BITS.store(font_scale_default.to_bits(), std::sync::atomic::Ordering::Relaxed);
     apply_theme_accent(&settings_values_init);
+    let folder_sort_mode = settings_values_init.get("folder_sort").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) % 4;
     let settings_db_init = initial_db_dir.clone().unwrap_or_else(|| cli.db_path.display().to_string());
     let settings_cache_init = initial_cache_dir.clone()
         .or_else(|| cli.cache_root.as_ref().map(|p| p.display().to_string()))
@@ -10706,7 +10781,7 @@ fn main() {
             viewer_open: Cell::new(false),
             viewer_fullscreen: Cell::new(false),
             original_cache: Rc::new(RefCell::new(std::collections::HashMap::new())),
-            folder_rows: Rc::new(lap_core::sidebar_folder_rows(&cli.db_path, 1, 2, 36).unwrap_or_default()),
+            folder_rows: Rc::new(sort_folder_rows(lap_core::sidebar_folder_rows(&cli.db_path, 1, 2, 36).unwrap_or_default(), folder_sort_mode)),
             folder_collapsed: Rc::new(RefCell::new(std::collections::HashSet::new())),
             folder_selected: Cell::new(None),
             folder_search_edit: TextEdit::new(String::new()),
