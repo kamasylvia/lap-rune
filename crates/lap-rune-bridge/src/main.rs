@@ -8607,7 +8607,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     canvas = canvas.child(p);
                 }
                 if !is_video_record {
-                    let aux = row().key("viewer-aux-controls").gap(8.0).center_y()
+                    let aux = row().key("viewer-aux-controls").gap(8.0).center_y().px(8.0).py(2.0).radius(8.0).fill(viewer_bg(s))
                         .child(ui_label(if motion_available && s.viewer_motion_active.get() { "Motion Photo" } else { "Live Photo" }, 10.5, 500.0, ui_muted()))
                         .child(lap_pill("viewer-aux-still", "静图".to_string(), false, |st: &mut AppState, _| {
                             st.viewer_motion_active.set(false);
@@ -8750,7 +8750,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     format!("AF 对焦区 {} 个 · {af_source_label}", af_areas.len())
                 };
                 canvas = canvas.child(
-                    row().key("viewer-overlays").gap(12.0).center_y()
+                    row().key("viewer-overlays").gap(12.0).center_y().px(8.0).py(2.0).radius(8.0).fill(viewer_bg(s))
                         .child(hist_row)
                         .child(
                             row().key("histogram-summary").role("histogram-summary")
@@ -8764,7 +8764,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                         ),
                 );
                 if motion_available || live_video_id.is_some() {
-                    let mut aux = row().key("viewer-aux-controls").gap(8.0).center_y();
+                    let mut aux = row().key("viewer-aux-controls").gap(8.0).center_y().px(8.0).py(2.0).radius(8.0).fill(viewer_bg(s));
                     if motion_available {
                         aux = aux.child(ui_label("Motion Photo", 10.5, 500.0, ui_muted()));
                         aux = aux.child(lap_pill("viewer-motion-play", "▶ 动态照片".to_string(), false, |st: &mut AppState, _| {
