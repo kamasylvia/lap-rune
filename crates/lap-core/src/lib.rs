@@ -530,6 +530,29 @@ fn cell_string(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<S
 static FS_MUTATION_DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LIVE_FS_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FS_SANDBOX_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Unit tests pin their own temp root instead of using the process-wide
+/// allow-live escape hatch; the guard still enforces confinement.
+#[cfg(test)]
+pub(crate) fn set_test_fs_sandbox_root(root: &std::path::Path) {
+    TEST_FS_SANDBOX_ROOT.with(|slot| *slot.borrow_mut() = Some(root.to_path_buf()));
+}
+
+#[cfg(test)]
+fn test_fs_sandbox_root() -> Option<PathBuf> {
+    TEST_FS_SANDBOX_ROOT.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(not(test))]
+fn test_fs_sandbox_root() -> Option<PathBuf> {
+    None
+}
+
 /// Interactive desktop windows opt in once at startup; sandbox env still wins.
 pub fn set_live_fs_allowed(allowed: bool) {
     LIVE_FS_ALLOWED.store(allowed, std::sync::atomic::Ordering::SeqCst);
@@ -547,6 +570,8 @@ pub fn fs_mutation_guard(path: &std::path::Path) -> Result<(), String> {
     let root = if let Some(root) = std::env::var_os("LAP_RUNE_FS_SANDBOX_ROOT") {
         let root = PathBuf::from(root);
         std::fs::canonicalize(&root).map_err(|e| format!("FS sandbox root {} invalid: {e}", root.display()))?
+    } else if let Some(root) = test_fs_sandbox_root() {
+        std::fs::canonicalize(&root).map_err(|e| format!("FS test sandbox root {} invalid: {e}", root.display()))?
     } else if LIVE_FS_ALLOWED.load(std::sync::atomic::Ordering::SeqCst)
         || std::env::var("LAP_RUNE_ALLOW_LIVE_FS").ok().as_deref() == Some("1")
     {
@@ -2414,7 +2439,16 @@ pub fn apply_batch_rename(
         std::fs::rename(&from, &target)
             .map_err(|e| format!("rename {} -> {}: {}", from.display(), target.display(), e))?;
         if let Some(from_sidecar) = XmpSidecar::read_path(&from) {
-            let to_sidecar = XmpSidecar::path_for(&target);
+            // Preserve the source sidecar's naming style: file-specific
+            // `a.jpg.xmp` stays file-specific, legacy stem-only `a.xmp` stays
+            // stem-only for the renamed image.
+            let to_sidecar = if from_sidecar == from.with_extension("xmp")
+                && from_sidecar != XmpSidecar::path_for(&from)
+            {
+                target.with_extension("xmp")
+            } else {
+                XmpSidecar::path_for(&target)
+            };
             std::fs::rename(&from_sidecar, &to_sidecar).map_err(|e| {
                 let _ = std::fs::rename(&target, &from);
                 format!("rename sidecar {}: {}", from_sidecar.display(), e)
@@ -7279,6 +7313,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        set_test_fs_sandbox_root(&dir);
         let db_path = dir.join("probe.db");
         let _ = std::fs::remove_file(&db_path);
         {
@@ -8049,6 +8084,9 @@ mod tests {
 
     #[test]
     fn external_open_spawn_harmless_program() {
+        #[cfg(windows)]
+        spawn_external_open("cmd", std::path::Path::new("/c exit")).unwrap();
+        #[cfg(not(windows))]
         spawn_external_open("/usr/bin/true", std::path::Path::new("/tmp")).unwrap();
     }
 
@@ -8057,6 +8095,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lap-rune-xmp-edge-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        set_test_fs_sandbox_root(&dir);
         let arw = dir.join("PAIR.ARW");
         let jpg = dir.join("PAIR.JPG");
         std::fs::write(&arw, b"arw").unwrap();
@@ -8116,6 +8155,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lap-rune-thumb-gen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        set_test_fs_sandbox_root(&dir);
         let source = dir.join("photo.jpg");
         let img = image::DynamicImage::new_rgb8(1200, 800);
         img.save_with_format(&source, image::ImageFormat::Jpeg).unwrap();
