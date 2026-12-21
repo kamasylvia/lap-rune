@@ -128,6 +128,9 @@ pub struct FileFilter {
     /// Folder subtree filter (folder itself + descendants), used by `show_subfolder_files`.
     #[serde(default)]
     pub folder_ids: Option<Vec<i64>>,
+    /// Lap filter panel file type: 1 images (incl. RAW), 2 RAW only, 3 videos; `None`/0 = all.
+    #[serde(default)]
+    pub file_kind: Option<i64>,
     #[serde(default)]
     pub taken_date: Option<String>,
     #[serde(default)]
@@ -605,6 +608,12 @@ impl FileQueryBackend for SqliteFileQuery {
                 clauses.push("0".to_string());
             }
         }
+        match f.file_kind {
+            Some(1) => clauses.push("a.file_type IS NOT 2".to_string()),
+            Some(2) => clauses.push("a.file_type = 3".to_string()),
+            Some(3) => clauses.push("a.file_type = 2".to_string()),
+            _ => {}
+        }
         if let Some(day) = &f.taken_date {
             clauses.push("strftime('%Y-%m-%d', a.taken_date, 'unixepoch') = ?".to_string());
             params.push(Box::new(day.clone()));
@@ -619,12 +628,28 @@ impl FileQueryBackend for SqliteFileQuery {
             }
         }
         let where_clause = if clauses.is_empty() { String::new() } else { format!("WHERE {}", clauses.join(" AND ")) };
+        let size_expr = col_or("size", "0");
+        let created_expr = col_or("created_at", "0");
+        let modified_expr = col_or("modified_at", "0");
+        let duration_expr = col_or("duration", "0");
         let order = match query.sort.as_deref().unwrap_or("name") {
             "date" | "date_desc" => "a.taken_date DESC, a.id".to_string(),
             "date_asc" => "a.taken_date ASC, a.id".to_string(),
             "rating" => format!("{rating_expr} DESC, a.id"),
             "name_desc" => "a.name COLLATE NOCASE DESC, a.id DESC".to_string(),
             "id" => "a.id".to_string(),
+            "id_desc" => "a.id DESC".to_string(),
+            "size_desc" => format!("{size_expr} DESC, a.id"),
+            "size_asc" => format!("{size_expr} ASC, a.id"),
+            "created_desc" => format!("{created_expr} DESC, a.id"),
+            "created_asc" => format!("{created_expr} ASC, a.id"),
+            "modified_desc" => format!("{modified_expr} DESC, a.id"),
+            "modified_asc" => format!("{modified_expr} ASC, a.id"),
+            "dimension_desc" => "(a.width * a.height) DESC, a.id".to_string(),
+            "dimension_asc" => "(a.width * a.height) ASC, a.id".to_string(),
+            "duration_desc" => format!("{duration_expr} DESC, a.id"),
+            "duration_asc" => format!("{duration_expr} ASC, a.id"),
+            "random" => "RANDOM()".to_string(),
             _ => "a.name COLLATE NOCASE, a.id".to_string(),
         };
         params.push(Box::new(query.limit));
@@ -2312,6 +2337,17 @@ pub enum ImportMode {
     Move,
 }
 
+/// What to do when the destination already holds different bytes under the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportConflictPolicy {
+    /// Skip the source (reported as `skipped_duplicate`, source untouched).
+    Skip,
+    /// Replace the existing destination file.
+    Overwrite,
+    /// Write the source under a ` (n)` suffix, leaving the existing file untouched.
+    KeepBoth,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportOutcome {
     pub source: String,
@@ -2348,6 +2384,16 @@ pub fn import_and_organize(
     dest_root: &std::path::Path,
     mode: ImportMode,
 ) -> Result<Vec<ImportOutcome>, String> {
+    import_and_organize_with(sources, dest_root, mode, ImportConflictPolicy::KeepBoth)
+}
+
+/// `import_and_organize` with an explicit name-collision policy (Lap conflict choices).
+pub fn import_and_organize_with(
+    sources: &[PathBuf],
+    dest_root: &std::path::Path,
+    mode: ImportMode,
+    conflict: ImportConflictPolicy,
+) -> Result<Vec<ImportOutcome>, String> {
     fs_mutation_guard(dest_root)?;
     let mut outcomes = Vec::with_capacity(sources.len());
     for src in sources {
@@ -2378,7 +2424,14 @@ pub fn import_and_organize(
                 .map_err(|e| format!("read {}: {}", target.display(), e))?;
             if existing == src_bytes {
                 skipped_duplicate = true;
-            } else {
+            } else if conflict == ImportConflictPolicy::Skip {
+                outcomes.push(ImportOutcome {
+                    source: src.to_string_lossy().into_owned(),
+                    dest: target.to_string_lossy().into_owned(),
+                    skipped_duplicate: true,
+                });
+                continue;
+            } else if conflict == ImportConflictPolicy::KeepBoth {
                 let stem = target
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())

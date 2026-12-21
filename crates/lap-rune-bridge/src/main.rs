@@ -1727,6 +1727,9 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(ev.key, Key::Escape) {
         // Close the topmost layer first: dialog over viewer, then viewer, then selection/menu.
+        if s.sort_menu_open.replace(false) | s.filter_panel_open.replace(false) {
+            return true;
+        }
         if s.dialog.get() != 0 {
             s.dialog.set(0);
             s.dialog_permanent_armed.set(false);
@@ -2254,6 +2257,15 @@ struct AppState {
     op_path: Rc<PathBuf>,
     import_dest: Rc<PathBuf>,
     import_move: Cell<bool>,
+    /// Import name-collision policy (0 跳过 / 1 覆盖 / 2 保留两者), toolbar sort menu + filter panel
+    /// overlays, filter panel criteria and the debounced grid-size slider save.
+    import_conflict: Cell<u8>,
+    sort_menu_open: Cell<bool>,
+    filter_panel_open: Cell<bool>,
+    file_kind: Cell<usize>,
+    rating_min: Cell<i64>,
+    fav_only: Cell<bool>,
+    grid_size_save_at: Cell<f64>,
     trash_dir: Rc<PathBuf>,
     meta_rating: Cell<i64>,
     meta_title_edit: TextEdit,
@@ -2481,6 +2493,15 @@ fn apply_filters(s: &AppState) {
         2 => filter.favorites_only = true,
         _ => {}
     }
+    if s.rating_min.get() > 0 {
+        filter.min_rating = Some(s.rating_min.get());
+    }
+    if s.fav_only.get() {
+        filter.favorites_only = true;
+    }
+    if s.file_kind.get() > 0 {
+        filter.file_kind = Some(s.file_kind.get() as i64);
+    }
     if let Some(folder_id) = s.folder_selected.get() {
         if settings_extra_value(s, "show_subfolder_files") == "true" {
             let ids = lap_core::folder_subtree_ids(s.db_path.borrow().as_path(), 1, folder_id).unwrap_or_else(|_| vec![folder_id]);
@@ -2508,13 +2529,7 @@ fn apply_filters(s: &AppState) {
     if let Some(day) = s.calendar_day.borrow().as_ref() {
         filter.taken_date = Some(day.clone());
     }
-    let sort = match s.sort_index.get() % 5 {
-        1 => "name_desc",
-        2 => "date_desc",
-        3 => "date_asc",
-        4 => "rating",
-        _ => "name",
-    };
+    let sort = sort_sql_for(s.sort_index.get() as usize);
     let q = FilesQuery {
         offset: 0,
         limit: 10_000,
@@ -2635,11 +2650,12 @@ fn run_import_dialog(state: &mut AppState) {
     } else {
         lap_core::ImportMode::Copy
     };
-    let result = lap_core::import_and_organize(
-        &sources,
-        dest,
-        mode,
-    );
+    let conflict = match state.import_conflict.get() % 3 {
+        0 => lap_core::ImportConflictPolicy::Skip,
+        1 => lap_core::ImportConflictPolicy::Overwrite,
+        _ => lap_core::ImportConflictPolicy::KeepBoth,
+    };
+    let result = lap_core::import_and_organize_with(&sources, dest, mode, conflict);
     *state.dialog_result.borrow_mut() = match result {
         Ok(outcomes) => {
             let imported = outcomes.iter().filter(|o| !o.skipped_duplicate).count();
@@ -2666,7 +2682,10 @@ fn open_metadata_dialog(state: &mut AppState) {
         let rating = if db_rating > 0 { db_rating } else { state.records.borrow().get(state.selected_file.get()).and_then(|r| r.rating).unwrap_or(0) };
         state.meta_rating.set(rating);
         if let Ok(Some(path)) = lap_core::original_file_path(&db, file_id) {
-            if let Ok(Some(fields)) = lap_core::XmpSidecar::read_fields(&path) {
+            // SET-57 `importXmpSidecars`: sidecar creator/rights prefill only when enabled.
+            if settings_extra_value(state, "import_xmp_sidecars") == "true"
+                && let Ok(Some(fields)) = lap_core::XmpSidecar::read_fields(&path)
+            {
                 if let Some(creator) = fields.creator.filter(|v| !v.trim().is_empty()) {
                     state.meta_creator_edit.text = creator;
                 }
@@ -2777,6 +2796,141 @@ fn run_delete_dialog(state: &mut AppState, permanent: bool) {
     state.dialog_permanent_armed.set(false);
     state.dialog_force_permanent.set(false);
     state.dialog.set(0);
+}
+
+/// Lap `toolbar.filter.sort_type_options` dimensions; `sort_index` = 100 + dim*2 + dir (dir 1 = descending).
+const SORT_DIM_LABELS: [&str; 10] = ["拍摄日期", "创建日期", "修改日期", "名称", "大小", "尺寸", "时长", "随机", "添加顺序", "评分"];
+const SORT_MENU_PRIMARY: [usize; 3] = [0, 3, 4];
+const SORT_MENU_MORE: [usize; 7] = [1, 2, 5, 6, 7, 8, 9];
+
+fn sort_dim_of(index: usize) -> usize {
+    if index >= 100 { (index - 100) / 2 } else { 3 }
+}
+
+fn sort_dir_of(index: usize) -> usize {
+    if index >= 100 { (index - 100) % 2 } else { 0 }
+}
+
+fn sort_sql_for(index: usize) -> &'static str {
+    match (sort_dim_of(index), sort_dir_of(index)) {
+        (0, 1) => "date_desc",
+        (0, _) => "date_asc",
+        (1, 1) => "created_desc",
+        (1, _) => "created_asc",
+        (2, 1) => "modified_desc",
+        (2, _) => "modified_asc",
+        (3, 1) => "name_desc",
+        (3, _) => "name",
+        (4, 1) => "size_desc",
+        (4, _) => "size_asc",
+        (5, 1) => "dimension_desc",
+        (5, _) => "dimension_asc",
+        (6, 1) => "duration_desc",
+        (6, _) => "duration_asc",
+        (7, _) => "random",
+        (8, 1) => "id_desc",
+        (8, _) => "id",
+        _ => "rating",
+    }
+}
+
+fn lap_sort_menu(s: &AppState) -> El {
+    let index = s.sort_index.get() as usize;
+    let (dim, dir) = (sort_dim_of(index), sort_dir_of(index));
+    let mut menu = col().key("sort-menu").role("menu").absolute(560.0, 58.0).w(200.0).px(8.0).py(8.0).gap(2.0).radius(12.0)
+        .fill(ui_side()).border(1.0, ui_accent()).shadow(10.0, 24.0, ui_shadow())
+        .child(ui_label("排序字段", 10.5, 700.0, ui_muted()));
+    let section = |dims: &[usize], menu: El| {
+        let mut menu = menu;
+        for &d in dims {
+            let label: &'static str = SORT_DIM_LABELS[d];
+            let active = d == dim;
+            menu = menu.child(
+                row().key(format!("sort-dim-{d}")).role("button").w_full().h(26.0).px(8.0).center_y().radius(6.0)
+                    .fill(if active { ui_control() } else { ui_side() }).hover(ui_control())
+                    .on_press(move |st: &mut AppState, _tx: &mut Tx| {
+                        st.sort_index.set((100 + d * 2 + sort_dir_of(st.sort_index.get() as usize)) as u8);
+                        st.sort_menu_open.set(false);
+                        apply_filters(st);
+                        let _ = save_ui_state(st);
+                    })
+                    .child(ui_label(if active { "✓ " } else { "   " }, 11.0, 500.0, ui_accent()))
+                    .child(ui_label(label, 11.5, 500.0, ui_text())),
+            );
+        }
+        menu
+    };
+    menu = section(&SORT_MENU_PRIMARY, menu);
+    menu = menu.child(ui_label("更多", 10.5, 700.0, ui_muted()));
+    menu = section(&SORT_MENU_MORE, menu);
+    menu.child(ui_label("方向", 10.5, 700.0, ui_muted()))
+        .child(row().gap(6.0)
+            .child(lap_pill("sort-dir-asc", "↑ 升序".to_string(), dir == 0, |st: &mut AppState, _tx| {
+                st.sort_index.set((100 + sort_dim_of(st.sort_index.get() as usize) * 2) as u8);
+                apply_filters(st);
+                let _ = save_ui_state(st);
+            }))
+            .child(lap_pill("sort-dir-desc", "↓ 降序".to_string(), dir == 1, |st: &mut AppState, _tx| {
+                st.sort_index.set((100 + sort_dim_of(st.sort_index.get() as usize) * 2 + 1) as u8);
+                apply_filters(st);
+                let _ = save_ui_state(st);
+            })))
+}
+
+fn lap_filter_panel(s: &AppState) -> El {
+    let kind = s.file_kind.get();
+    let rating = s.rating_min.get();
+    let fav = s.fav_only.get();
+    col().key("filter-panel").role("panel").absolute(700.0, 58.0).w(250.0).px(10.0).py(8.0).gap(8.0).radius(12.0)
+        .fill(ui_side()).border(1.0, ui_accent()).shadow(10.0, 24.0, ui_shadow())
+        .child(ui_label("文件类型", 10.5, 700.0, ui_muted()))
+        .child(row().gap(6.0)
+            .child(lap_pill("filter-kind-0", "全部".to_string(), kind == 0, |st: &mut AppState, _| { st.file_kind.set(0); apply_filters(st); }))
+            .child(lap_pill("filter-kind-1", "图像".to_string(), kind == 1, |st: &mut AppState, _| { st.file_kind.set(1); apply_filters(st); }))
+            .child(lap_pill("filter-kind-2", "仅 RAW".to_string(), kind == 2, |st: &mut AppState, _| { st.file_kind.set(2); apply_filters(st); }))
+            .child(lap_pill("filter-kind-3", "视频".to_string(), kind == 3, |st: &mut AppState, _| { st.file_kind.set(3); apply_filters(st); })))
+        .child(ui_label("最低评分", 10.5, 700.0, ui_muted()))
+        .child(row().gap(6.0)
+            .child(lap_pill("filter-rating-0", "不限".to_string(), rating == 0, |st: &mut AppState, _| { st.rating_min.set(0); apply_filters(st); }))
+            .child(lap_pill("filter-rating-1", "★1+".to_string(), rating == 1, |st: &mut AppState, _| { st.rating_min.set(1); apply_filters(st); }))
+            .child(lap_pill("filter-rating-3", "★3+".to_string(), rating == 3, |st: &mut AppState, _| { st.rating_min.set(3); apply_filters(st); }))
+            .child(lap_pill("filter-rating-5", "★5".to_string(), rating == 5, |st: &mut AppState, _| { st.rating_min.set(5); apply_filters(st); })))
+        .child(row().gap(6.0)
+            .child(lap_pill("filter-fav", "♥ 仅收藏".to_string(), fav, |st: &mut AppState, _| { st.fav_only.set(!st.fav_only.get()); apply_filters(st); }))
+            .child(lap_pill("filter-clear", "清除筛选".to_string(), false, |st: &mut AppState, _| {
+                st.file_kind.set(0);
+                st.rating_min.set(0);
+                st.fav_only.set(false);
+                st.flag_index.set(0);
+                st.date_index.set(0);
+                st.tag_filter_edit.text.clear();
+                st.collection_filter_edit.text.clear();
+                st.folder_selected.set(None);
+                st.calendar_day.replace(None);
+                apply_filters(st);
+            })))
+}
+
+fn context_ids(st: &AppState, cid: i64) -> Vec<i64> {
+    if st.multi_selected.borrow().contains(&cid) { lap_bulk_ids(st) } else { vec![cid] }
+}
+
+/// ⌘C / ⌥⌘C semantics for an explicit id list (context menu and keyboard share it).
+fn copy_ids_to_clipboard(s: &mut AppState, tx: &mut Tx, ids: &[i64], copy_path: bool) {
+    if ids.is_empty() {
+        *s.external_open_status.borrow_mut() = if copy_path { "CopyPath: 未选择文件".to_string() } else { "Copy: 未选择文件".to_string() };
+        return;
+    }
+    if copy_path {
+        let db = s.db_path.borrow().clone();
+        let text = ids.iter().filter_map(|id| lap_core::original_file_path(&db, *id).ok().flatten())
+            .map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");
+        tx.copy(text);
+        *s.external_open_status.borrow_mut() = format!("CopyPath: 已复制 {} 个路径", ids.len());
+    } else {
+        *s.clipboard_file_ids.borrow_mut() = ids.to_vec();
+        *s.external_open_status.borrow_mut() = format!("Copy: 已复制 {} 个文件", ids.len());
+    }
 }
 
 /// Lap `statusBarFields` keys (label shown in the picker). Order = status bar order.
@@ -4560,7 +4714,8 @@ fn lap_dialog(s: &AppState) -> El {
                 .child(
                     row().gap(8.0)
                         .child(lap_pill("import-copy", "复制".to_string(), !s.import_move.get(), |st: &mut AppState, _| st.import_move.set(false)))
-                        .child(lap_pill("import-move", "移动".to_string(), s.import_move.get(), |st: &mut AppState, _| st.import_move.set(true))),
+                        .child(lap_pill("import-move", "移动".to_string(), s.import_move.get(), |st: &mut AppState, _| st.import_move.set(true)))
+                        .child(lap_pill("import-conflict", format!("冲突: {}", ["跳过", "覆盖", "保留两者"][s.import_conflict.get() as usize % 3]), s.import_conflict.get() != 2, |st: &mut AppState, _| st.import_conflict.set((st.import_conflict.get() + 1) % 3))),
                 ),
         ),
         2 => (
@@ -4884,7 +5039,7 @@ fn lap_dialog(s: &AppState) -> El {
                 4 => {
                     body = body
                         .child(ui_label("XMP 附属文件", 11.0, 700.0, ui_muted()))
-                        .child(settings_toggle_row(s, "导入 XMP 附属文件", "import_xmp_sidecars", "（导入管线使用侧车）"))
+                        .child(settings_toggle_row(s, "导入 XMP 附属文件", "import_xmp_sidecars", "（关闭后编辑元数据不预填侧车作者/版权）"))
                         .child(settings_row("XMP 自动写回", lap_pill("settings-xmp", if s.xmp_auto_writeback.get() { "开".to_string() } else { "关".to_string() }, s.xmp_auto_writeback.get(), |st: &mut AppState, _| {
                             st.xmp_auto_writeback.set(!st.xmp_auto_writeback.get());
                             *st.dialog_result.borrow_mut() = format!("XMP 自动写回: {} 已保存", if st.xmp_auto_writeback.get() { "开" } else { "关" });
@@ -6025,7 +6180,34 @@ fn lap_context_menu(s: &AppState, cid: i64) -> El {
             }
             st.context_file.set(None);
         }))
-        .child(lap_context_item("context-delete", "移到回收站…", move |st: &mut AppState, _tx| {
+        .child(lap_context_item("context-copy", "复制", move |st: &mut AppState, tx: &mut Tx| {
+            let ids = context_ids(st, cid);
+            copy_ids_to_clipboard(st, tx, &ids, false);
+            st.context_file.set(None);
+        }))
+        .child(lap_context_item("context-copy-path", "复制路径", move |st: &mut AppState, tx: &mut Tx| {
+            let ids = context_ids(st, cid);
+            copy_ids_to_clipboard(st, tx, &ids, true);
+            st.context_file.set(None);
+        }))
+        .child(lap_context_item("context-move", "移动到", move |st: &mut AppState, _tx| {
+            let db = st.db_path.borrow().clone();
+            let ids = context_ids(st, cid);
+            *st.pending_import.borrow_mut() = ids.iter().filter_map(|id| lap_core::original_file_path(&db, *id).ok().flatten()).collect();
+            st.import_move.set(true);
+            st.context_file.set(None);
+            st.dialog.set(1);
+        }))
+        .child(lap_context_item("context-external", "用外部应用打开", move |st: &mut AppState, _tx| {
+            st.context_file.set(None);
+            external_open_selected(st);
+        }))
+        .child(lap_context_item("context-refresh", "刷新信息", move |st: &mut AppState, _tx| {
+            st.context_file.set(None);
+            apply_filters(st);
+            *st.external_open_status.borrow_mut() = format!("Refresh: 已重新加载 {} 个文件", st.records.borrow().len());
+        }))
+        .child(lap_context_item("context-delete", "移到回收站", move |st: &mut AppState, _tx| {
             st.selected_file.set(idx);
             st.dialog_force_permanent.set(false);
             st.dialog.set(3);
@@ -6247,7 +6429,6 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     );
 
     // Main top bar: breadcrumb + Lap-style filter pills + zoom/view glyphs.
-    let sort_labels = ["名称 ↑", "名称 ↓", "日期 ↓", "日期 ↑", "评分 ↓"];
     let flag_labels = ["标记", "已评级", "收藏"];
     let date_labels = ["日期", "2024+", "2024前"];
     let selected_folder_name = s
@@ -6259,6 +6440,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         None => format!("…  ›  {selected_name}"),
     };
     let filter_active = s.flag_index.get() > 0
+        || s.file_kind.get() > 0 || s.rating_min.get() > 0 || s.fav_only.get()
         || s.date_index.get() > 0
         || s.folder_selected.get().is_some()
         || !s.tag_filter_edit.text.trim().is_empty()
@@ -6412,10 +6594,15 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             apply_filters(state);
             let _ = save_ui_state(state);
         }))
-        .child(lap_pill("sort-control", format!("↕ {} ⌄", sort_labels[s.sort_index.get() as usize % 5]), false, |state: &mut AppState, _tx| {
-            state.sort_index.set((state.sort_index.get() + 1) % 5);
-            apply_filters(state);
-            let _ = save_ui_state(state);
+        .child(lap_pill("filter-panel-toggle", format!("⚙ 筛选{} ⌄", if filter_active { " •" } else { "" }), s.filter_panel_open.get() || filter_active, |state: &mut AppState, _tx| {
+            let next = !state.filter_panel_open.get();
+            state.filter_panel_open.set(next);
+            if next { state.sort_menu_open.set(false); }
+        }))
+        .child(lap_pill("sort-control", format!("↕ {} {} ⌄", SORT_DIM_LABELS[sort_dim_of(s.sort_index.get() as usize)], if sort_dir_of(s.sort_index.get() as usize) == 1 { "↓" } else { "↑" }), s.sort_menu_open.get(), |state: &mut AppState, _tx| {
+            let next = !state.sort_menu_open.get();
+            state.sort_menu_open.set(next);
+            if next { state.filter_panel_open.set(false); }
         }))
         .child(lap_pill("folder-filter", format!("▱ {} ⌄", selected_folder_name.as_deref().unwrap_or("文件夹")), selected_folder_name.is_some(), |state: &mut AppState, _tx| {
             let ids: Vec<i64> = state.folder_rows.iter().map(|r| r.id).collect();
@@ -6434,6 +6621,16 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .child(lap_icon_btn("grid-larger", "+", false, |state: &mut AppState, _tx| {
             state.grid_size.set((state.grid_size.get() + 30.0).min(330.0));
         }))
+        // Lap grid size slider (`grid.sizePosition`): drag maps 150..=330 pt; saved 400 ms after the last move.
+        .child(row().key("grid-size-slider").role("slider").w(110.0).h(16.0).gap(1.0).center_y()
+            .on_drag(|state: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
+                let f = (drag.x / drag.w.max(1.0)).clamp(0.0, 1.0);
+                state.grid_size.set(150.0 + f * 180.0);
+                state.grid_size_save_at.set(state.clock_now.get() + 0.4);
+                tx.wake_after(Duration::from_millis(450));
+            })
+            .child(rune::el().key("grid-size-slider-fill").w((((s.grid_size.get() - 150.0) / 180.0).clamp(0.0, 1.0) * 110.0).max(2.0)).h(6.0).radius(3.0).fill(ui_accent()))
+            .child(rune::el().key("grid-size-slider-knob").w(12.0).h(12.0).radius(6.0).fill(ui_text()).absolute((((s.grid_size.get() - 150.0) / 180.0).clamp(0.0, 1.0)) * 98.0, 2.0)))
         .child(lap_icon_btn("view-grid", "▦", s.view_mode.get() == 0, |state: &mut AppState, _tx| {
             state.view_mode.set(0);
             state.list_view.set(false);
@@ -6968,6 +7165,12 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .child(ui_label(format!("{} · {}×{} · {}", rec.name, rec.width.unwrap_or(0), rec.height.unwrap_or(0), rec.file_type.map(|t| if t == 2 { "视频" } else { "图像" }).unwrap_or("文件")), 11.0, 500.0, ui_text())),
             );
         }
+    if s.sort_menu_open.get() && !viewer_open && s.dialog.get() == 0 {
+        main_col = main_col.child(lap_sort_menu(s));
+    }
+    if s.filter_panel_open.get() && !viewer_open && s.dialog.get() == 0 {
+        main_col = main_col.child(lap_filter_panel(s));
+    }
     if s.show_status_bar.get() {
         let status_mode = settings_extra_value(s, "status_bar_fields").parse::<usize>().unwrap_or(0);
         let status_right = sel.as_ref().map(|r| match status_mode {
@@ -8314,6 +8517,10 @@ fn slide_transition_fx(s: &AppState, box_w: f32) -> Option<(f32, f32)> {
 
 fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
     s.clock_now.set(clock);
+    if s.grid_size_save_at.get() > 0.0 && clock >= s.grid_size_save_at.get() {
+        s.grid_size_save_at.set(0.0);
+        let _ = save_ui_state(s);
+    }
     if clock - s.slide_anim_at.get() < SLIDE_ANIM_S {
         tx.wake_after(Duration::from_millis(16));
         return true;
@@ -11114,6 +11321,12 @@ fn main() {
     let saved_nav = saved_usize(&initial_settings_body, "sidebar").unwrap_or(0);
     let saved_filter = saved_usize(&initial_settings_body, "filter").unwrap_or(0);
     let saved_sort = saved_usize(&initial_settings_body, "sort").unwrap_or(0);
+    // Lap sort encoding (100 + dimension*2 + direction); 0..=4 are the legacy 5-way cycle.
+    let sort_index_init: usize = if saved_sort < 100 {
+        100 + match saved_sort { 1 => 7, 2 => 1, 3 => 0, 4 => 18, _ => 6 }
+    } else {
+        saved_sort
+    };
     let saved_flag = saved_usize(&initial_settings_body, "flag").unwrap_or(0);
     let saved_date = saved_usize(&initial_settings_body, "date").unwrap_or(0);
     let saved_tag_filter = saved_value(&initial_settings_body, "tag_filter").unwrap_or("").to_string();
@@ -11360,7 +11573,7 @@ fn main() {
             selected_nav: Cell::new(saved_nav),
             selected_file: Cell::new(saved_selected),
             filter_index: Cell::new(saved_filter as u8),
-            sort_index: Cell::new(saved_sort as u8),
+            sort_index: Cell::new(sort_index_init as u8),
             flag_index: Cell::new(saved_flag as u8),
             date_index: Cell::new(saved_date as u8),
             tag_filter_edit: TextEdit::new(saved_tag_filter),
@@ -11428,6 +11641,13 @@ fn main() {
                     .unwrap_or_else(|| PathBuf::from("/tmp/lap-rune-import")),
             ),
             import_move: Cell::new(cli.import_move),
+            import_conflict: Cell::new(2),
+            sort_menu_open: Cell::new(false),
+            filter_panel_open: Cell::new(false),
+            file_kind: Cell::new(0),
+            rating_min: Cell::new(0),
+            fav_only: Cell::new(false),
+            grid_size_save_at: Cell::new(0.0),
             trash_dir: Rc::new(
                 cli.trash_dir
                     .clone()
