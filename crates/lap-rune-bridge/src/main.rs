@@ -2272,6 +2272,12 @@ struct AppState {
     meta_description_edit: TextEdit,
     meta_creator_edit: TextEdit,
     meta_copyright_edit: TextEdit,
+    /// DLG-15 taken-date edit (`YYYY:MM:DD HH:MM:SS`, empty = keep).
+    meta_taken_edit: TextEdit,
+    /// DLG-18 library manager forms.
+    lib_name_edit: TextEdit,
+    lib_path_edit: TextEdit,
+    lib_edit_id: Cell<i64>,
     xmp_auto_writeback: Cell<bool>,
     db_storage_dir: RefCell<Option<String>>,
     thumbnail_cache_dir: RefCell<Option<String>>,
@@ -2681,6 +2687,7 @@ fn open_metadata_dialog(state: &mut AppState) {
         state.meta_description_edit.text = db_description;
         state.meta_creator_edit.text = settings_extra_value(state, "default_creator");
         state.meta_copyright_edit.text = settings_extra_value(state, "default_copyright");
+        state.meta_taken_edit.text = state.records.borrow().get(state.selected_file.get()).and_then(|r| r.taken_date).and_then(format_taken_date).unwrap_or_default();
         let rating = if db_rating > 0 { db_rating } else { state.records.borrow().get(state.selected_file.get()).and_then(|r| r.rating).unwrap_or(0) };
         state.meta_rating.set(rating);
         if let Ok(Some(path)) = lap_core::original_file_path(&db, file_id) {
@@ -2700,6 +2707,23 @@ fn open_metadata_dialog(state: &mut AppState) {
     }
     *state.dialog_result.borrow_mut() = String::new();
     state.dialog.set(2);
+}
+
+/// `YYYY:MM:DD HH:MM:SS` (EXIF layout) for a unix timestamp, or `None` when absent.
+fn format_taken_date(secs: i64) -> Option<String> {
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    Some(format!("{y:04}:{m:02}:{d:02} {:02}:{:02}:{:02}", rem / 3600, (rem % 3600) / 60, rem % 60))
+}
+
+/// Reload the configured library list from `--library-file` (DLG-18 manager + switch dialog).
+fn reload_library_entries(st: &mut AppState) -> Result<(), String> {
+    let Some(path) = st.library_file.as_ref().as_ref() else {
+        return Err("未配置图库文件（启动时传 --library-file）".to_string());
+    };
+    let entries = lap_core::LibraryStore::list(path)?;
+    *st.library_entries.borrow_mut() = entries;
+    Ok(())
 }
 
 fn run_metadata_dialog(state: &mut AppState) {
@@ -2725,6 +2749,17 @@ fn run_metadata_dialog(state: &mut AppState) {
     ) {
         Ok(updated) => {
             let mut xmp_note = String::new();
+            let taken_text = state.meta_taken_edit.text.trim().to_string();
+            if !taken_text.is_empty() {
+                xmp_note = match lap_core::parse_exif_datetime(&taken_text) {
+                    Some(secs) => match lap_core::set_file_taken_date(state.db_path.borrow().as_path(), file_id, Some(secs)) {
+                        Ok(true) => " · 拍摄时间已更新".to_string(),
+                        Ok(false) => " · 拍摄时间未更新（记录不存在）".to_string(),
+                        Err(error) => format!(" · 拍摄时间错误: {error}"),
+                    },
+                    None => " · 拍摄时间格式无效（需 YYYY:MM:DD HH:MM:SS）".to_string(),
+                };
+            }
             if state.xmp_auto_writeback.get() {
                 let image = state.op_path.as_ref().clone();
                 let mut fields = lap_core::XmpSidecar::read_fields(&image).ok().flatten().unwrap_or_default();
@@ -2732,10 +2767,10 @@ fn run_metadata_dialog(state: &mut AppState) {
                 fields.description = Some(state.meta_description_edit.text.clone());
                 fields.creator = Some(state.meta_creator_edit.text.clone()).filter(|v| !v.trim().is_empty());
                 fields.rights = Some(state.meta_copyright_edit.text.clone()).filter(|v| !v.trim().is_empty());
-                xmp_note = match lap_core::XmpSidecar::write_fields(&image, &fields) {
+                xmp_note.push_str(&match lap_core::XmpSidecar::write_fields(&image, &fields) {
                     Ok(path) => format!(" xmp={path}"),
                     Err(error) => format!(" xmp_error={error}"),
-                };
+                });
             }
             *state.dialog_result.borrow_mut() = format!("metadata ok file={file_id} updated={updated}{xmp_note}");
             apply_filters(state);
@@ -4202,6 +4237,30 @@ fn add_selected_to_collection(s: &mut AppState) {
     }
 }
 
+/// Configured library file path (None when started without `--library-file`).
+fn library_file_of(st: &AppState) -> Option<PathBuf> {
+    st.library_file.as_ref().clone()
+}
+
+/// Swap a library's `order` with its neighbour so the switch list keeps the chosen order.
+fn swap_library_order(st: &mut AppState, id: i64, other: Option<(i64, i64)>, order: i64) {
+    let Some((other_id, other_order)) = other else { return };
+    if other_order == order {
+        // Equal orders: give the moved entry a distinct slot first.
+        if let Some(file) = library_file_of(st) {
+            let _ = lap_core::LibraryStore::reorder(&file, id, order + if other_order >= order { 1 } else { -1 });
+        }
+    }
+    *st.dialog_result.borrow_mut() = match library_file_of(st) {
+        None => "未配置图库文件".to_string(),
+        Some(file) => match lap_core::LibraryStore::reorder(&file, id, other_order).and_then(|_| lap_core::LibraryStore::reorder(&file, other_id, order)) {
+            Ok(true) => { let _ = reload_library_entries(st); "已调整图库顺序".to_string() }
+            Ok(false) => "图库不存在".to_string(),
+            Err(error) => format!("图库错误: {error}"),
+        },
+    };
+}
+
 /// Files a refresh covers: the multi-selection, else the current record, else every visible record.
 fn refresh_info_ids(s: &AppState) -> Vec<i64> {
     let mut ids = lap_bulk_ids(s);
@@ -4771,6 +4830,11 @@ fn lap_dialog(s: &AppState) -> El {
                     row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
                         .child(text_input(&s.meta_copyright_edit, TextStyle::new(12.0, 400.0)).w_full().label("输入版权").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_copyright_edit)),
                 )
+                .child(ui_label("拍摄时间（YYYY:MM:DD HH:MM:SS，留空保持不变）", 11.0, 500.0, ui_muted()))
+                .child(
+                    row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_taken_edit, TextStyle::new(12.0, 400.0)).w_full().label("输入拍摄时间").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_taken_edit).key("meta-taken-input").role("dialog-field")),
+                )
                 .child(ui_label("描述", 11.0, 500.0, ui_muted()))
                 .child(
                     row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
@@ -4831,7 +4895,15 @@ fn lap_dialog(s: &AppState) -> El {
                         );
                     }
                     list
-                }),
+                })
+                .child(lap_pill("library-manage", "管理图库".to_string(), false, |st: &mut AppState, _| {
+                    st.lib_edit_id.set(0);
+                    st.lib_name_edit.text.clear();
+                    st.lib_path_edit.text.clear();
+                    *st.dialog_result.borrow_mut() = String::new();
+                    let _ = reload_library_entries(st);
+                    st.dialog.set(22);
+                })),
         ),
         4 => {
             let models = lap_core::ai_model_status(&s.model_dir);
@@ -5403,6 +5475,92 @@ fn lap_dialog(s: &AppState) -> El {
                     .child(ui_label(if s.refresh_job.borrow().is_some() { "正在刷新…" } else { "" }, 11.0, 400.0, ui_muted())),
             )
         }
+        22 => {
+            let entries = s.library_entries.borrow().clone();
+            let has_file = s.library_file.as_ref().is_some();
+            let mut list = col().w_full().gap(4.0);
+            if !has_file {
+                list = list.child(ui_label("未配置图库文件（启动时传 --library-file），无法管理。", 11.5, 400.0, ui_muted()));
+            } else if entries.is_empty() {
+                list = list.child(ui_label("还没有图库：填写名称与路径后点「添加」。", 11.5, 400.0, ui_muted()));
+            }
+            for (idx, entry) in entries.iter().enumerate() {
+                let id = entry.id;
+                let order = entry.order;
+                let prev = idx.checked_sub(1).map(|i| entries[i].clone());
+                let next = entries.get(idx + 1).cloned();
+                let hidden = entry.hidden;
+                let (name, path) = (entry.name.clone(), entry.path.clone());
+                list = list.child(
+                    row().key(format!("lib-row-{id}")).w_full().min_h(34.0).px(8.0).gap(6.0).center_y().radius(8.0).fill(ui_control())
+                        .child(col().grow(1.0).gap(2.0)
+                            .child(ui_label(format!("{}{}", name, if hidden { "  （已隐藏）" } else { "" }), 12.0, 600.0, ui_text()))
+                            .child(ui_label(path.clone(), 10.0, 400.0, ui_muted())))
+                        .child(lap_pill(format!("lib-up-{id}"), "↑".to_string(), false, move |st: &mut AppState, _| {
+                            swap_library_order(st, id, prev.as_ref().map(|p| (p.id, p.order)), order);
+                        }))
+                        .child(lap_pill(format!("lib-down-{id}"), "↓".to_string(), false, move |st: &mut AppState, _| {
+                            swap_library_order(st, id, next.as_ref().map(|n| (n.id, n.order)), order);
+                        }))
+                        .child(lap_pill(format!("lib-hide-{id}"), if hidden { "显示".to_string() } else { "隐藏".to_string() }, hidden, move |st: &mut AppState, _| {
+                            *st.dialog_result.borrow_mut() = match library_file_of(st).ok_or_else(|| "未配置图库文件".to_string()).and_then(|p| lap_core::LibraryStore::set_hidden(&p, id, !hidden)) {
+                                Ok(true) => { let _ = reload_library_entries(st); if hidden { "已显示图库" } else { "已隐藏图库" }.to_string() }
+                                Ok(false) => "图库不存在".to_string(),
+                                Err(error) => format!("图库错误: {error}"),
+                            };
+                        }))
+                        .child(lap_pill(format!("lib-edit-{id}"), "编辑".to_string(), s.lib_edit_id.get() == id, move |st: &mut AppState, _| {
+                            st.lib_edit_id.set(id);
+                            st.lib_name_edit.text = name.clone();
+                            st.lib_path_edit.text = path.clone();
+                            *st.dialog_result.borrow_mut() = "编辑下方名称/路径后点「保存」".to_string();
+                        }))
+                        .child(lap_pill(format!("lib-remove-{id}"), "移除".to_string(), false, move |st: &mut AppState, _| {
+                            *st.dialog_result.borrow_mut() = match library_file_of(st).ok_or_else(|| "未配置图库文件".to_string()).and_then(|p| lap_core::LibraryStore::remove(&p, id)) {
+                                Ok(true) => { let _ = reload_library_entries(st); "已移除图库（文件未删除）".to_string() }
+                                Ok(false) => "图库不存在".to_string(),
+                                Err(error) => format!("图库错误: {error}"),
+                            };
+                            if st.lib_edit_id.get() == id { st.lib_edit_id.set(0); }
+                        })),
+                );
+            }
+            let editing = s.lib_edit_id.get();
+            (
+                "管理图库",
+                col().gap(10.0)
+                    .child(ui_label(format!("已配置 {} 个图库（添加 / 编辑 / 隐藏 / 排序 / 移除；移除不删除文件）", entries.len()), 11.0, 500.0, ui_muted()))
+                    .child(col().w_full().h(240.0).gap(4.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+                    .child(ui_label(if editing == 0 { "添加图库" } else { "编辑图库" }, 11.0, 700.0, ui_muted()))
+                    .child(row().w_full().gap(8.0).center_y()
+                        .child(row().grow(1.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                            .child(text_input(&s.lib_name_edit, TextStyle::new(12.0, 400.0)).w_full().label("图库名称").color(ui_text()).on_edit(|st: &mut AppState| &mut st.lib_name_edit).key("lib-name-input").role("dialog-field")))
+                        .child(row().grow(2.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                            .child(text_input(&s.lib_path_edit, TextStyle::new(12.0, 400.0)).w_full().label("图库路径（目录或 .db 文件）").color(ui_text()).on_edit(|st: &mut AppState| &mut st.lib_path_edit).key("lib-path-input").role("dialog-field"))))
+                    .child(row().w_full().gap(8.0).center_y()
+                        .child(lap_pill("lib-save", if editing == 0 { "添加".to_string() } else { "保存".to_string() }, false, |st: &mut AppState, _| {
+                            let name = st.lib_name_edit.text.trim().to_string();
+                            let path = st.lib_path_edit.text.trim().to_string();
+                            let id = st.lib_edit_id.get();
+                            *st.dialog_result.borrow_mut() = match library_file_of(st) {
+                                None => "未配置图库文件".to_string(),
+                                Some(file) => {
+                                    let result = if id == 0 { lap_core::LibraryStore::add(&file, &name, &path).map(|_| ()) } else { lap_core::LibraryStore::edit(&file, id, &name, &path).map(|_| ()) };
+                                    match result {
+                                        Ok(()) => { let _ = reload_library_entries(st); st.lib_edit_id.set(0); st.lib_name_edit.text.clear(); st.lib_path_edit.text.clear(); if id == 0 { "已添加图库" } else { "已保存图库" }.to_string() }
+                                        Err(error) => format!("图库错误: {error}"),
+                                    }
+                                }
+                            };
+                        }))
+                        .child(lap_pill("lib-save-cancel", "取消编辑".to_string(), false, |st: &mut AppState, _| {
+                            st.lib_edit_id.set(0);
+                            st.lib_name_edit.text.clear();
+                            st.lib_path_edit.text.clear();
+                            *st.dialog_result.borrow_mut() = String::new();
+                        }))),
+            )
+        }
         19 => {
             let mut list = col().w_full().gap(4.0);
             let preview = s.batch_preview.borrow();
@@ -5542,6 +5700,7 @@ fn lap_dialog(s: &AppState) -> El {
             apply_filters(st);
         }),
         21 => lap_dialog_button("dialog-confirm", "开始刷新", true, |st: &mut AppState, _| start_refresh_info(st)),
+        22 => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| { let _ = reload_library_entries(st); st.dialog.set(7); }),
         16 => lap_dialog_button("dialog-confirm", "清理", true, |st: &mut AppState, _| {
             let db = st.db_path.borrow().clone();
             let root = state_cache_root(st);
@@ -6082,6 +6241,29 @@ fn lap_screen_view(s: &AppState) -> El {
                         })
                         .child(ui_label("◉", 13.0, 400.0, ui_accent()))
                         .child(ui_label(if name.trim().is_empty() { "未知镜头".to_string() } else { name.clone() }, 12.0, 500.0, ui_text()))
+                        .child(rune::el().grow(1.0))
+                        .child(ui_label(format!("{count} 个文件"), 10.5, 400.0, ui_muted())),
+                );
+            }
+            // Lap `Location.vue`: grouped location strings (geo_name, else admin1 + cc) filter the grid.
+            let mut locations = lap_core::location_info(&db).unwrap_or_default();
+            sort_name_count(&mut locations, settings_extra_value(s, "location_sort").parse::<usize>().unwrap_or(0));
+            list = list.child(ui_label(format!("地点  {}", locations.len()), 11.0, 700.0, ui_muted()));
+            for (idx, (name, count)) in locations.iter().take(40).enumerate() {
+                let location = name.clone();
+                list = list.child(
+                    row().key(format!("location-card-{idx}")).role("button").w_full().h(40.0).px(12.0).gap(10.0).center_y().radius(9.0).fill(ui_tile())
+                        .on_press(move |st: &mut AppState, _tx: &mut Tx| {
+                            let db = st.db_path.borrow().clone();
+                            if let Ok(ids) = lap_core::location_file_ids(&db, &location) {
+                                st.custom_filter_ids.replace(Some(ids));
+                                st.calendar_day.replace(None);
+                                st.screen_mode.set(0);
+                                apply_filters(st);
+                            }
+                        })
+                        .child(ui_label("⌖", 13.0, 400.0, ui_accent()))
+                        .child(ui_label(if name.trim().is_empty() { "未知地点".to_string() } else { name.clone() }, 12.0, 500.0, ui_text()))
                         .child(rune::el().grow(1.0))
                         .child(ui_label(format!("{count} 个文件"), 10.5, 400.0, ui_muted())),
                 );
@@ -7335,7 +7517,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         shell = shell.child(info);
     }
     let dlg = s.dialog.get();
-    if (1..=7).contains(&dlg) || (16..=21).contains(&dlg) {
+    if (1..=7).contains(&dlg) || (16..=22).contains(&dlg) {
         col()
             .key("lap-root")
             .w_full()
@@ -11789,6 +11971,10 @@ fn main() {
             meta_description_edit: TextEdit::new(cli.meta_description.clone().unwrap_or_default()),
             meta_creator_edit: TextEdit::new(String::new()),
             meta_copyright_edit: TextEdit::new(String::new()),
+            meta_taken_edit: TextEdit::new(String::new()),
+            lib_name_edit: TextEdit::new(String::new()),
+            lib_path_edit: TextEdit::new(String::new()),
+            lib_edit_id: Cell::new(0),
             xmp_auto_writeback: Cell::new(xmp_default),
             db_storage_dir: RefCell::new(initial_db_dir),
             thumbnail_cache_dir: RefCell::new(initial_cache_dir),

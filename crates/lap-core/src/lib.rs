@@ -4195,6 +4195,25 @@ pub fn location_info(db_path: &std::path::Path) -> Result<Vec<(String, u64)>, St
     grouped_text_counts(&conn, "afiles", "COALESCE(NULLIF(geo_name,''), geo_admin1 || ', ' || geo_cc)")
 }
 
+/// File ids whose grouped location string (see [`location_info`]) equals `location`.
+pub fn location_file_ids(db_path: &std::path::Path, location: &str) -> Result<Vec<i64>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn
+        .prepare("SELECT id FROM afiles WHERE COALESCE(NULLIF(geo_name,''), geo_admin1 || ', ' || geo_cc) = ?1 ORDER BY name, id")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([location], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// DLG-15: set (`Some` unix seconds) or clear (`None`) a file's taken date.
+pub fn set_file_taken_date(db_path: &std::path::Path, file_id: i64, taken: Option<i64>) -> Result<bool, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    let changed = conn
+        .execute("UPDATE afiles SET taken_date = ?1 WHERE id = ?2", rusqlite::params![taken, file_id])
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
 pub fn fold_favorite(db_path: &std::path::Path, folder_id: i64) -> Result<bool, String> {
     let conn = read_only_conn(db_path)?;
     conn.query_row("SELECT COALESCE(is_favorite,0) != 0 FROM afolders WHERE id=?1", [folder_id], |r| r.get(0))
@@ -5054,7 +5073,7 @@ fn sha256_hex(path: &std::path::Path) -> Result<String, String> {
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn parse_exif_datetime(text: &str) -> Option<i64> {
+pub fn parse_exif_datetime(text: &str) -> Option<i64> {
     let (date, time) = text.split_once(' ')?;
     let date = date.replace('-', ":");
     let mut d = date.split(':');
