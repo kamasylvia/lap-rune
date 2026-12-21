@@ -2489,7 +2489,9 @@ struct AppState {
     playback: RefCell<lap_core::PlaybackState>,
     viewer_video: RefCell<Option<ViewerVideo>>,
     live_pairs: Rc<Vec<(i64, i64)>>,
-    map_images: Rc<Vec<Image>>,
+    map_images: RefCell<Rc<Vec<Image>>>,
+    map_tiles_loaded: Cell<bool>,
+    tile_cache_dir: Option<PathBuf>,
     map_vp: RefCell<Option<lap_core::MapViewport>>,
     map_markers: Rc<Vec<(f64, f64, Option<i64>)>>,
     map_offline_msg: Rc<str>,
@@ -2632,7 +2634,10 @@ struct AppState {
     histogram: Rc<[u32; 16]>,
     compare_mode: Cell<bool>,
     af_points: Rc<Vec<(f32, f32)>>,
+    af_areas: Rc<Vec<AfBox>>,
     af_source: Rc<str>,
+    af_record_cache: RefCell<std::collections::HashMap<i64, Option<Vec<AfBox>>>>,
+    hist_cache: RefCell<std::collections::HashMap<i64, [u32; 16]>>,
     settings_tab: Cell<u8>,
     font_scale: Cell<f32>,
     settings_values: RefCell<std::collections::HashMap<String, String>>,
@@ -4249,7 +4254,6 @@ fn ui_accent() -> rune::Color { rune::oklch(0.68, 0.16, f32::from_bits(ACCENT_HU
 fn ui_stage() -> rune::Color { if ui_light() { rune::oklch(0.90, 0.004, 270.0) } else { rune::oklch(0.095, 0.003, 270.0) } }
 fn ui_video_bg() -> rune::Color { if ui_light() { rune::oklch(0.84, 0.004, 270.0) } else { rune::oklch(0.06, 0.0, 0.0) } }
 fn ui_map_bg() -> rune::Color { if ui_light() { rune::oklch(0.89, 0.006, 250.0) } else { rune::oklch(0.11, 0.01, 240.0) } }
-fn ui_map_view_bg() -> rune::Color { if ui_light() { rune::oklch(0.91, 0.004, 270.0) } else { rune::oklch(0.10, 0.003, 270.0) } }
 fn ui_overlay() -> rune::Color { if ui_light() { rune::oklch(0.20, 0.004, 270.0) } else { rune::oklch(0.02, 0.0, 0.0) } }
 fn ui_shadow() -> rune::Color { if ui_light() { rune::oklch(0.55, 0.006, 270.0) } else { rune::oklch(0.02, 0.0, 0.0) } }
 fn ui_on_accent() -> rune::Color { rune::oklch(0.985, 0.002, 270.0) }
@@ -5510,6 +5514,60 @@ fn hdr_tone_map_pixels(path: &Path) -> Option<rune::Pixels> {
         rgba.push(255);
     }
     Some(rune::Pixels::from_rgba(width, height, rgba))
+}
+
+/// Normalized AF area box `(x, y, width, height)` in 0..1 image coordinates.
+type AfBox = (f32, f32, f32, f32);
+
+fn record_histogram(s: &AppState, record: &FileRecord) -> [u32; 16] {
+    if let Some(cached) = s.hist_cache.borrow().get(&record.id) {
+        return *cached;
+    }
+    let db = s.db_path.borrow().clone();
+    let computed = lap_core::original_file_path(&db, record.id)
+        .ok()
+        .flatten()
+        .and_then(|path| image::open(&path).ok())
+        .map(|img| {
+            let small = img.thumbnail(512, 512).into_rgb8();
+            lap_core::luminance_histogram(small.as_raw())
+        });
+    let value = computed.unwrap_or(*s.histogram);
+    s.hist_cache.borrow_mut().insert(record.id, value);
+    value
+}
+
+/// MakerNote AF areas for the selected record (normalized 0..1 boxes).
+/// Falls back to the startup fixture/env seam when the record has no AF tags,
+/// and to an explicit no-overlay fallback otherwise.
+fn record_af_areas(s: &AppState, record: &FileRecord) -> (Vec<AfBox>, String) {
+    if let Some(cached) = s.af_record_cache.borrow().get(&record.id) {
+        return match cached {
+            Some(areas) => (areas.clone(), "exif".to_string()),
+            None if &*s.af_source == "env-seam" => ((*s.af_areas).clone(), "env-seam".to_string()),
+            None => (Vec::new(), "exif-none/fallback".to_string()),
+        };
+    }
+    let db = s.db_path.borrow().clone();
+    let areas: Vec<AfBox> = lap_core::original_file_path(&db, record.id)
+        .ok()
+        .flatten()
+        .map(|path| lap_rune::t_af_area::read_af_areas(path.to_string_lossy().as_ref()))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|area| (area.x as f32, area.y as f32, area.width as f32, area.height as f32))
+        .collect();
+    let stored = if areas.is_empty() { None } else { Some(areas.clone()) };
+    s.af_record_cache.borrow_mut().insert(record.id, stored);
+    if areas.is_empty() {
+        if &*s.af_source == "env-seam" {
+            ((*s.af_areas).clone(), "env-seam".to_string())
+        } else {
+            (Vec::new(), "exif-none/fallback".to_string())
+        }
+    } else {
+        (areas, "exif".to_string())
+    }
 }
 
 fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f32) -> (El, String) {
@@ -7037,6 +7095,180 @@ fn calendar_weekday(y: i32, m: u32, d: u32) -> u32 {
     ((h + 6) % 7) as u32
 }
 
+fn map_visible_markers(s: &AppState, db: &Path) -> Vec<(f64, f64, Option<i64>)> {
+    let visible_ids: std::collections::HashSet<i64> =
+        s.records.borrow().iter().map(|record| record.id).collect();
+    let all = if s.map_markers.is_empty() {
+        lap_core::geo_markers(db, 5000).unwrap_or_default()
+    } else {
+        (*s.map_markers).clone()
+    };
+    all.into_iter()
+        .filter(|(_, _, file_id)| file_id.is_none_or(|id| visible_ids.contains(&id)))
+        .collect()
+}
+
+/// Cluster visible geotagged markers at the current map zoom, following the
+/// active filter selection (`s.records`). Returns pins in normalized 0..1
+/// stage coordinates with (count, file_id, cell key).
+fn map_cluster_pins(
+    s: &AppState,
+    markers: &[(f64, f64, Option<i64>)],
+) -> Vec<(f32, f32, usize, Option<i64>, String)> {
+    if markers.is_empty() {
+        return Vec::new();
+    }
+    let zoom = s.map_vp.borrow().as_ref().map(|vp| vp.zoom).unwrap_or(12);
+    let coords: Vec<(f64, f64)> = markers.iter().map(|(lat, lon, _)| (*lat, *lon)).collect();
+    let projected = lap_core::project_markers(&coords, zoom);
+    let min_x = projected.iter().map(|p| p.0).min().unwrap_or(0) as f32;
+    let max_x = projected.iter().map(|p| p.0).max().unwrap_or(0) as f32;
+    let min_y = projected.iter().map(|p| p.1).min().unwrap_or(0) as f32;
+    let max_y = projected.iter().map(|p| p.1).max().unwrap_or(0) as f32;
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    let clusters = lap_core::cluster_tiles(&projected, 2);
+    let mut pins = Vec::with_capacity(clusters.len());
+    for ((cx, cy), count) in clusters {
+        let rep_x = cx as f32 * 2.0 + 1.0;
+        let rep_y = cy as f32 * 2.0 + 1.0;
+        let nx = ((rep_x - min_x) / span_x).clamp(0.0, 1.0);
+        let ny = ((rep_y - min_y) / span_y).clamp(0.0, 1.0);
+        let file_id = if count == 1 {
+            projected
+                .iter()
+                .position(|(tx, ty)| tx / 2 == cx && ty / 2 == cy)
+                .and_then(|i| markers[i].2)
+        } else {
+            None
+        };
+        pins.push((nx, ny, count, file_id, format!("{cx}-{cy}")));
+    }
+    pins
+}
+
+/// Load cached map tiles lazily on first map render. Eager loading before the
+/// Rune event loop is running blocks `Image::wait()` and prevents the window
+/// from ever presenting when any cached tile exists.
+fn ensure_map_tiles(s: &AppState) {
+    if s.map_tiles_loaded.get() {
+        return;
+    }
+    s.map_tiles_loaded.set(true);
+    let Some(root) = s.tile_cache_dir.as_ref() else { return; };
+    let Some(vp) = s.map_vp.borrow().clone() else { return; };
+    let Ok(viewport) = vp.tiles(3, 3) else { return; };
+    let mut loaded = Vec::new();
+    for (tx, ty) in viewport {
+        let Ok(path) = lap_core::tile_cache_path(root, vp.zoom, tx, ty) else { continue; };
+        if let Ok(bytes) = std::fs::read(&path) {
+            let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+            let image = s.image_cache.load_scaled(bytes, 256.0, 2.0);
+            loaded.push(image);
+        }
+    }
+    *s.map_images.borrow_mut() = Rc::new(loaded);
+}
+
+fn lap_map_stage(s: &AppState, db: &Path, controls: bool) -> El {
+    ensure_map_tiles(s);
+    let map_images = s.map_images.borrow().clone();
+    let (zoom, (px, py)) = (s.map_zoom_ui.get(), s.map_pan_ui.get());
+    let loaded_tiles = map_images.len().min(9);
+    let mut stage = col().key("map-stage").w_full().grow(1.0).min_h(0.0).clip_rounded(0.0).fill(ui_map_bg());
+    if let Some(image) = map_images.first() {
+        let mut image_el = rune::el().key("map-image").role("img").w(900.0).h(650.0).pixels_fit(image.pixels(), SurfaceFit::Fit).scale(zoom);
+        if ui_light() {
+            image_el = image_el.opacity(0.82);
+        }
+        stage = stage.child(rune::el().absolute(px, py).child(image_el));
+    } else {
+        for row_i in 0..3 {
+            let mut tiles = row().gap(2.0);
+            for col_i in 0..3 {
+                let shade = 0.16 + ((row_i + col_i) % 2) as f32 * 0.03;
+                tiles = tiles.child(col().key(format!("map-tile-{row_i}-{col_i}")).role("map-tile-placeholder").w(260.0).h(200.0).center().fill(ui_map_tile(shade)).child(ui_label("离线瓦片", 10.0, 400.0, ui_muted())));
+            }
+            stage = stage.child(rune::el().absolute(px, py).child(tiles));
+        }
+    }
+    let markers = map_visible_markers(s, db);
+    let pins = map_cluster_pins(s, &markers);
+    let cluster_count = pins.iter().filter(|pin| pin.2 > 1).count();
+    for (idx, (nx, ny, count, file_id, cell)) in pins.iter().take(64).enumerate() {
+        let mx = 120.0 + nx * 620.0 + px * 0.2;
+        let my = 100.0 + ny * 360.0 + py * 0.2;
+        let (role, label) = if *count > 1 {
+            ("map-cluster", format!("{count}"))
+        } else {
+            ("map-pin", file_id.map(|id| format!("◉ {id}")).unwrap_or_else(|| "◉".to_string()))
+        };
+        stage = stage.child(
+            row()
+                .key(format!("{role}-{idx}-{cell}"))
+                .role(role)
+                .absolute(mx, my)
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(12.0)
+                .fill(ui_accent())
+                .border(1.0, ui_side())
+                .child(ui_label(label, 10.5, 600.0, ui_on_accent())),
+        );
+    }
+    if loaded_tiles < 9 {
+        let banner = if loaded_tiles == 0 {
+            "离线模式：瓦片不可用（0/9），显示离线占位".to_string()
+        } else {
+            format!("离线降级：{loaded_tiles}/9 瓦片已加载，缺失瓦片以占位显示")
+        };
+        stage = stage.child(
+            row()
+                .key("map-offline-banner")
+                .role("map-offline")
+                .absolute(14.0, 64.0)
+                .h(26.0)
+                .px(10.0)
+                .center_y()
+                .radius(8.0)
+                .fill(ui_side())
+                .border(1.0, ui_accent())
+                .child(ui_label(banner, 11.0, 500.0, ui_text())),
+        );
+    }
+    if controls {
+        stage = stage.child(
+            row().absolute(14.0, 14.0).gap(6.0).padding(6.0).radius(10.0).fill(ui_side()).border(1.0, ui_border())
+                .child(lap_icon_btn("map-zoom-out", "−", false, |st: &mut AppState, _tx| st.map_zoom_ui.set((st.map_zoom_ui.get() / 1.25).max(0.5))))
+                .child(lap_icon_btn("map-zoom-in", "＋", false, |st: &mut AppState, _tx| st.map_zoom_ui.set((st.map_zoom_ui.get() * 1.25).min(4.0))))
+                .child(lap_icon_btn("map-pan-left", "←", false, |st: &mut AppState, _tx| { let (x, y) = st.map_pan_ui.get(); st.map_pan_ui.set((x + 60.0, y)); }))
+                .child(lap_icon_btn("map-pan-right", "→", false, |st: &mut AppState, _tx| { let (x, y) = st.map_pan_ui.get(); st.map_pan_ui.set((x - 60.0, y)); }))
+                .child(ui_label(
+                    format!(
+                        "地图 {:.0}%  ·  {} 个标记  ·  {} 个聚类  ·  pan {:.0}/0{}",
+                        zoom * 100.0,
+                        markers.len(),
+                        cluster_count,
+                        px,
+                        if loaded_tiles == 0 {
+                            "  ·  离线模式(无瓦片)".to_string()
+                        } else if loaded_tiles < 9 {
+                            format!("  ·  离线 {loaded_tiles}/9")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    11.0,
+                    400.0,
+                    ui_text(),
+                )),
+        );
+    }
+    col().key("map-view").w_full().grow(1.0).min_h(0.0).fill(ui_main()).child(stage)
+}
+
 fn lap_screen_view(s: &AppState) -> El {
     let db = s.db_path.borrow().clone();
     match s.screen_mode.get() {
@@ -7261,57 +7493,7 @@ fn lap_screen_view(s: &AppState) -> El {
             }
             view
         }
-        5 => {
-            let (zoom, (px, py)) = (s.map_zoom_ui.get(), s.map_pan_ui.get());
-            let mut stage = col().key("map-stage").w_full().grow(1.0).min_h(0.0).clip_rounded(0.0).fill(ui_map_bg());
-            if let Some(image) = s.map_images.first() {
-                let mut image_el = rune::el().key("map-image").role("img").w(900.0).h(650.0).pixels_fit(image.pixels(), SurfaceFit::Fit).scale(zoom);
-                if ui_light() {
-                    image_el = image_el.opacity(0.82);
-                }
-                stage = stage.child(rune::el().absolute(px, py).child(image_el));
-            } else {
-                for row_i in 0..3 {
-                    let mut tiles = row().gap(2.0);
-                    for col_i in 0..3 {
-                        let shade = 0.16 + ((row_i + col_i) % 2) as f32 * 0.03;
-                        tiles = tiles.child(col().key(format!("map-tile-{row_i}-{col_i}")).w(260.0).h(200.0).center().fill(ui_map_tile(shade)).child(ui_label("离线瓦片", 10.0, 400.0, ui_muted())));
-                    }
-                    stage = stage.child(rune::el().absolute(px, py).child(tiles));
-                }
-            }
-            let markers: Vec<(f64, f64, Option<i64>)> = if s.map_markers.is_empty() {
-                lap_core::geo_markers(&db, 200).unwrap_or_default()
-            } else {
-                (*s.map_markers).clone()
-            };
-            if !markers.is_empty() {
-                let min_lat = markers.iter().map(|m| m.0).fold(f64::INFINITY, f64::min);
-                let max_lat = markers.iter().map(|m| m.0).fold(f64::NEG_INFINITY, f64::max);
-                let min_lng = markers.iter().map(|m| m.1).fold(f64::INFINITY, f64::min);
-                let max_lng = markers.iter().map(|m| m.1).fold(f64::NEG_INFINITY, f64::max);
-                for (idx, (lat, lng, file_id)) in markers.iter().take(24).enumerate() {
-                    let nx = if (max_lng - min_lng).abs() < 1e-9 { 0.5 } else { (lng - min_lng) / (max_lng - min_lng) };
-                    let ny = if (max_lat - min_lat).abs() < 1e-9 { 0.5 } else { (max_lat - lat) / (max_lat - min_lat) };
-                    let mx = 120.0 + nx as f32 * 620.0 + px * 0.2;
-                    let my = 100.0 + ny as f32 * 360.0 + py * 0.2;
-                    let label = file_id.map(|id| format!("◉ {id}")).unwrap_or_else(|| format!("◉ {lat:.2},{lng:.2}"));
-                    stage = stage.child(
-                        row().key(format!("map-pin-{idx}")).role("map-pin").absolute(mx, my).h(24.0).px(8.0).gap(4.0).center_y().radius(12.0).fill(ui_accent()).border(1.0, ui_side())
-                            .child(ui_label(label, 10.5, 600.0, ui_on_accent())),
-                    );
-                }
-            }
-            stage = stage.child(
-                row().absolute(14.0, 14.0).gap(6.0).padding(6.0).radius(10.0).fill(ui_side()).border(1.0, ui_border())
-                    .child(lap_icon_btn("map-zoom-out", "−", false, |st: &mut AppState, _tx| st.map_zoom_ui.set((st.map_zoom_ui.get() / 1.25).max(0.5))))
-                    .child(lap_icon_btn("map-zoom-in", "＋", false, |st: &mut AppState, _tx| st.map_zoom_ui.set((st.map_zoom_ui.get() * 1.25).min(4.0))))
-                    .child(lap_icon_btn("map-pan-left", "←", false, |st: &mut AppState, _tx| { let (x, y) = st.map_pan_ui.get(); st.map_pan_ui.set((x + 60.0, y)); }))
-                    .child(lap_icon_btn("map-pan-right", "→", false, |st: &mut AppState, _tx| { let (x, y) = st.map_pan_ui.get(); st.map_pan_ui.set((x - 60.0, y)); }))
-                    .child(ui_label(format!("地图 {:.0}%  ·  {} 个标记  ·  pan {:.0}/0{}", zoom * 100.0, markers.len(), px, if s.map_images.is_empty() { "  ·  离线模式(无瓦片)" } else { "" }), 11.0, 400.0, ui_text())),
-            );
-            col().key("map-view").w_full().grow(1.0).min_h(0.0).fill(ui_main()).child(stage)
-        }
+        5 => lap_map_stage(s, &db, true),
         7 => {
             let albums = lap_core::SqliteAlbumQuery::new(&db).list_albums().unwrap_or_default();
             let mut view = col().key("albums-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(10.0).fill(ui_main());
@@ -8447,10 +8629,17 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     let pane_w = (760.0 - 6.0 * (n - 1.0)) / n;
                     let mut panes = row().key("compare-view").role("compare-view").gap(6.0);
                     for (cidx, (ridx, rid)) in compare.iter().enumerate() {
+                        let pane_el = match s.records.borrow().get(*ridx).cloned() {
+                            Some(rec) => {
+                                let (pane_img, _label) = viewer_image_el(s, &rec, *ridx, pane_w, 520.0);
+                                pane_img
+                            }
+                            None => lap_thumb_el(s, *ridx, *rid, pane_w, 520.0, SurfaceFit::Fit),
+                        };
                         panes = panes.child(
                             col().key(format!("compare-pane-{cidx}")).role("compare-pane").w(pane_w).h(520.0).center()
                                 .child(
-                                    lap_thumb_el(s, *ridx, *rid, pane_w, 520.0, SurfaceFit::Fit)
+                                    pane_el
                                         .key(format!("compare-pane-img-{cidx}"))
                                         .scale(s.viewer_zoom.get())
                                         .rotate((s.viewer_rotate.get() as f32).to_radians()),
@@ -8495,7 +8684,8 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .scale(zoom)
                     .rotate(rad)
                     .absolute(pan.0 + slide_dx, pan.1);
-                let viewport = rune::el()
+                let (af_areas, af_source_label) = record_af_areas(s, record);
+                let mut viewport = rune::el()
                     .key("viewer-viewport")
                     .role("viewer-viewport")
                     .label(label.clone())
@@ -8503,7 +8693,66 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .h(box_h)
                     .clip_rounded(0.0)
                     .child(img);
+                if !af_areas.is_empty() {
+                    let iw = record.width.unwrap_or(1).max(1) as f32;
+                    let ih = record.height.unwrap_or(1).max(1) as f32;
+                    let fit = (box_w / iw).min(box_h / ih);
+                    let disp_w = iw * fit;
+                    let disp_h = ih * fit;
+                    let ox = (box_w - disp_w) / 2.0;
+                    let oy = (box_h - disp_h) / 2.0;
+                    let mut overlay = col().key("af-overlay").role("af-overlay").absolute(0.0, 0.0).w(box_w).h(box_h);
+                    for (i, (x, y, aw, ah)) in af_areas.iter().enumerate().take(64) {
+                        overlay = overlay.child(
+                            rune::el()
+                                .key(format!("af-area-{i}"))
+                                .role("af-area")
+                                .absolute(ox + x * disp_w, oy + y * disp_h)
+                                .w((aw * disp_w).max(10.0))
+                                .h((ah * disp_h).max(10.0))
+                                .border(2.0, ui_accent()),
+                        );
+                    }
+                    viewport = viewport.child(
+                        overlay.scale(zoom).rotate(rad).absolute(pan.0 + slide_dx, pan.1),
+                    );
+                }
                 canvas = canvas.child(viewport);
+                let hist = record_histogram(s, record);
+                let hist_sum: u32 = hist.iter().sum();
+                let hist_nonzero = hist.iter().filter(|&&c| c > 0).count();
+                let hist_max = hist.iter().copied().max().unwrap_or(1).max(1);
+                let mut hist_row = row().key("histogram").role("histogram").gap(2.0).center_y().h(34.0);
+                for (bin, count) in hist.iter().enumerate() {
+                    let bar_h = 3.0 + 26.0 * (*count as f32 / hist_max as f32);
+                    hist_row = hist_row.child(
+                        rune::el()
+                            .key(format!("hist-bin-{bin}"))
+                            .role("histogram-bin")
+                            .w(8.0)
+                            .h(bar_h)
+                            .fill(ui_accent()),
+                    );
+                }
+                let af_summary = if af_areas.is_empty() {
+                    "AF: 无自动对焦数据（fallback）".to_string()
+                } else {
+                    format!("AF 对焦区 {} 个 · {af_source_label}", af_areas.len())
+                };
+                canvas = canvas.child(
+                    row().key("viewer-overlays").gap(12.0).center_y()
+                        .child(hist_row)
+                        .child(
+                            row().key("histogram-summary").role("histogram-summary")
+                                .child(ui_label(format!("直方图 16 档 · 样本 {hist_sum} · 非空 {hist_nonzero} 档"), 10.0, 400.0, ui_muted())),
+                        )
+                        .child(
+                            row()
+                                .key(if af_areas.is_empty() { "af-overlay-fallback" } else { "af-overlay-label" })
+                                .role(if af_areas.is_empty() { "af-overlay-fallback" } else { "af-overlay-label" })
+                                .child(ui_label(af_summary, 10.0, 400.0, ui_muted())),
+                        ),
+                );
                 if motion_available || live_video_id.is_some() {
                     let mut aux = row().key("viewer-aux-controls").gap(8.0).center_y();
                     if motion_available {
@@ -8719,14 +8968,8 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         }
         col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list)
     } else if s.view_mode.get() == 2 {
-        let mut map = col().key("map-view").w_full().grow(1.0).min_h(0.0).fill(ui_map_view_bg()).center().gap(8.0);
-        if let Some(image) = s.map_images.first() {
-            let mut img = rune::el().w(640.0).h(420.0).role("img");
-            img = img.pixels_fit(image.pixels(), SurfaceFit::Fit);
-            map = map.child(img);
-        }
-        map = map.child(ui_label("地图视图", 13.0, 500.0, ui_text()));
-        col().w_full().grow(1.0).min_h(0.0).child(map)
+        let db = s.db_path.borrow().clone();
+        lap_map_stage(s, &db, true)
     } else {
         let scroll_gen = s.grid_scroll_gen.get();
         let scroll_key = if scroll_gen == 0 { "file-scroll".to_string() } else { format!("file-scroll-{scroll_gen}") };
@@ -10048,9 +10291,10 @@ fn legacy_text_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     for line in s.lines.lines() {
         column = column.child(text(line.to_string()));
     }
-    if !s.map_images.is_empty() {
+    let legacy_map_images = s.map_images.borrow().clone();
+    if !legacy_map_images.is_empty() {
         let mut tile_grid = col().gap(2.0);
-        for chunk in s.map_images.chunks(3) {
+        for chunk in legacy_map_images.chunks(3) {
             let mut tile_row = row().gap(2.0);
             for image in chunk {
                 let mut preview = rune::el().w(120.0).h(120.0).role("map-tile");
@@ -11359,141 +11603,23 @@ fn main() {
             }
             Err(error) => (Vec::new(), format!("LivePair unavailable: {error}")),
         };
-    let map_template = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
     let map_line = match (cli.map_lat, cli.map_lon) {
         (Some(lat), Some(lon)) => {
             let mut vp = lap_core::MapViewport::new(lat, lon, cli.map_zoom);
             vp.pan_by_tiles(cli.map_pan_x, cli.map_pan_y);
             apply_map_events(&mut vp, &cli.events);
-            let (lat, lon) = (vp.center_lat, vp.center_lng);
             let (x, y) = vp.center_tile();
-            match lap_core::tile_url(map_template, vp.zoom, x, y) {
-                Ok(url) if cli.tile_cache_dir.is_none() => {
-                    format!("Map: z{} tile {}/{} {}", vp.zoom, x, y, url)
-                }
-                Ok(_url) => {
-                    let root = cli.tile_cache_dir.clone().unwrap_or_default();
-                    let fetched = lap_core::fetch_tile_cached(
-                        map_template,
-                        &root,
-                        vp.zoom,
-                        x,
-                        y,
-                        |url| {
-                            let out = std::process::Command::new("/usr/bin/curl")
-                                .args([
-                                    "-fsSL",
-                                    "--max-time",
-                                    "20",
-                                    "-A",
-                                    "LapRune/0.5 (bridge POC)",
-                                    url,
-                                ])
-                                .output()
-                                .map_err(|e| format!("curl tile: {e}"))?;
-                            if out.status.success() {
-                                Ok(out.stdout)
-                            } else {
-                                Err(format!(
-                                    "curl tile failed: {}",
-                                    String::from_utf8_lossy(&out.stderr).trim()
-                                ))
-                            }
-                        },
-                    );
-                    match fetched {
-                        Ok(fetch) => {
-                            let cache = ImageCache::new(Arc::new(|| {}));
-                            let tile_bytes: Arc<[u8]> =
-                                Arc::from(fetch.bytes.clone().into_boxed_slice());
-                            let img = cache.load_scaled(tile_bytes, 256.0, 2.0);
-                            let _ = img.wait();
-                            let viewport = vp.tiles(3, 3).unwrap_or_default();
-                            let mut hits = 0usize;
-                            let mut misses = 0usize;
-                            let mut bytes_total = fetch.bytes.len();
-                            let mut errors = 0usize;
-                            let mut drawn = 1usize;
-                            for &(tx, ty) in viewport.iter().filter(|tile| **tile != (x, y)) {
-                                match lap_core::fetch_tile_cached(
-                                    map_template,
-                                    &root,
-                                    vp.zoom,
-                                    tx,
-                                    ty,
-                                    |url| {
-                                        let out = std::process::Command::new("/usr/bin/curl")
-                                            .args([
-                                                "-fsSL",
-                                                "--max-time",
-                                                "20",
-                                                "-A",
-                                                "LapRune/0.5 (bridge POC)",
-                                                url,
-                                            ])
-                                            .output()
-                                            .map_err(|e| format!("curl tile: {e}"))?;
-                                        if out.status.success() {
-                                            Ok(out.stdout)
-                                        } else {
-                                            Err(format!(
-                                                "curl tile failed: {}",
-                                                String::from_utf8_lossy(&out.stderr).trim()
-                                            ))
-                                        }
-                                    },
-                                ) {
-                                    Ok(other) => {
-                                        if other.cache_hit {
-                                            hits += 1;
-                                        } else {
-                                            misses += 1;
-                                        }
-                                        bytes_total += other.bytes.len();
-                                        let other_bytes: Arc<[u8]> =
-                                            Arc::from(other.bytes.clone().into_boxed_slice());
-                                        let other_img = cache.load_scaled(other_bytes, 256.0, 2.0);
-                                        let _ = other_img.wait();
-                                        drawn += 1;
-                                    }
-                                    Err(_) => errors += 1,
-                                }
-                            }
-                            if fetch.cache_hit {
-                                hits += 1;
-                            } else {
-                                misses += 1;
-                            }
-                            let clusters = lap_core::cluster_tiles(&viewport, 2).len();
-                            let marker_inputs: Vec<(f64, f64)> = if cli.markers.is_empty() {
-                                vec![(lat, lon)]
-                            } else {
-                                cli.markers.iter().map(|(a, b, _)| (*a, *b)).collect()
-                            };
-                            let projected = lap_core::project_markers(&marker_inputs, vp.zoom);
-                            let mclusters = lap_core::cluster_tiles(&projected, 2).len();
-                            format!(
-                                "Map: z{} tiles={} hit={} miss={} errors={} bytes={} center={}/{} drawn={} clusters={} markers={} mclusters={} path={} rendered=ok",
-                                vp.zoom,
-                                viewport.len().max(1),
-                                hits,
-                                misses,
-                                errors,
-                                bytes_total,
-                                x,
-                                y,
-                                drawn,
-                                clusters,
-                                projected.len(),
-                                mclusters,
-                                fetch.path.display()
-                            )
-                        }
-                        Err(error) => format!("Map unavailable: {error}"),
-                    }
-                }
-                Err(error) => format!("Map unavailable: {error}"),
-            }
+            format!(
+                "Map: z{} center tile {}/{} markers={} tile_cache={}",
+                vp.zoom,
+                x,
+                y,
+                cli.markers.len(),
+                cli.tile_cache_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "none".to_string())
+            )
         }
         _ => "Map: (no coordinate)".to_string(),
     };
@@ -12910,29 +13036,13 @@ fn main() {
     let state_lines: Rc<str> = Rc::from(lines);
     let state_job_status = job_status.clone();
     let state_images: Rc<Vec<Image>> = Rc::new(images);
-    let mut map_images: Vec<Image> = Vec::new();
     let map_viewport = cli.map_lat.zip(cli.map_lon).map(|(lat, lon)| {
         let mut vp = lap_core::MapViewport::new(lat, lon, cli.map_zoom);
         vp.pan_by_tiles(cli.map_pan_x, cli.map_pan_y);
         apply_map_events(&mut vp, &cli.events);
         vp
     });
-    if let (Some(root), Some(vp)) = (&cli.tile_cache_dir, &map_viewport)
-        && let Ok(viewport) = vp.tiles(3, 3)
-    {
-        for (tx, ty) in viewport {
-            let Ok(path) = lap_core::tile_cache_path(root, vp.zoom, tx, ty) else {
-                continue;
-            };
-            if let Ok(bytes) = std::fs::read(&path) {
-                let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
-                let image = image_cache.load_scaled(bytes, 256.0, 2.0);
-                let _ = image.wait();
-                map_images.push(image);
-            }
-        }
-    }
-    let state_map_images: Rc<Vec<Image>> = Rc::new(map_images);
+    let state_map_images: Rc<Vec<Image>> = Rc::new(Vec::new());
     // Active viewer video is created per selected record in `sync_viewer_video`; no
     // process-wide temp clip or startup poster asset is created here.
     let state_video: Option<Player> = None;
@@ -12942,16 +13052,19 @@ fn main() {
         .unwrap_or([0u32; 16]);
     let state_histogram = Rc::new(histogram);
     let env_af = std::env::var("LAP_RUNE_AF_POINT").ok();
-    let (af_points, af_source): (Vec<(f32, f32)>, &str) = if let Some(spec) = env_af.as_deref() {
-        (
-            spec.split(';')
-                .filter_map(|pair| {
-                    let (x, y) = pair.split_once(',')?;
-                    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
-                })
-                .collect(),
-            "env-seam",
-        )
+    let (af_points, af_areas, af_source): (Vec<(f32, f32)>, Vec<AfBox>, &str) = if let Some(spec) = env_af.as_deref() {
+        let points: Vec<(f32, f32)> = spec
+            .split(';')
+            .filter_map(|pair| {
+                let (x, y) = pair.split_once(',')?;
+                Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+            })
+            .collect();
+        let areas = points
+            .iter()
+            .map(|(x, y)| (*x - 0.02, *y - 0.02, 0.04, 0.04))
+            .collect();
+        (points, areas, "env-seam")
     } else {
         let areas = lap_rune::t_af_area::read_af_areas(
             cli.thumb_path.to_string_lossy().as_ref(),
@@ -12960,25 +13073,20 @@ fn main() {
             .iter()
             .map(|area| ((area.x + area.width / 2.0) as f32, (area.y + area.height / 2.0) as f32))
             .collect::<Vec<_>>();
+        let boxes = areas
+            .iter()
+            .map(|area| (area.x as f32, area.y as f32, area.width as f32, area.height as f32))
+            .collect::<Vec<_>>();
         let source = if points.is_empty() { "exif-none/fallback" } else { "exif" };
-        (points, source)
+        (points, boxes, source)
     };
     let af_points: Rc<Vec<(f32, f32)>> = Rc::new(af_points);
+    let af_areas: Rc<Vec<AfBox>> = Rc::new(af_areas);
     let af_source: Rc<str> = Rc::from(af_source);
     let video_muted_init = state_video.as_ref().is_none_or(|v| v.muted());
     let video_volume_init = state_video.as_ref().map_or(1.0, |v| v.volume());
     let state_map_markers: Rc<Vec<(f64, f64, Option<i64>)>> = Rc::new(cli.markers.clone());
-    let map_offline_msg: Rc<str> = Rc::from(if map_viewport.is_some()
-        && cli.tile_cache_dir.is_some()
-        && state_map_images.len() < 9
-    {
-        format!(
-            "Map offline: {}/9 tiles unavailable",
-            9usize.saturating_sub(state_map_images.len())
-        )
-    } else {
-        String::new()
-    });
+    let map_offline_msg: Rc<str> = Rc::from(String::new());
     let state_live_pairs: Rc<Vec<(i64, i64)>> = Rc::new(
         live_pairs
             .iter()
@@ -13268,7 +13376,9 @@ fn main() {
             playback: RefCell::new(lap_core::PlaybackState::new(clip_duration_ms)),
             viewer_video: RefCell::new(None),
             live_pairs: state_live_pairs.clone(),
-            map_images: state_map_images.clone(),
+            map_images: RefCell::new(state_map_images.clone()),
+            map_tiles_loaded: Cell::new(false),
+            tile_cache_dir: cli.tile_cache_dir.clone(),
             map_vp: RefCell::new(map_viewport.clone()),
             map_markers: state_map_markers.clone(),
             map_offline_msg: map_offline_msg.clone(),
@@ -13404,7 +13514,10 @@ fn main() {
             histogram: state_histogram.clone(),
             compare_mode: Cell::new(saved_compare),
             af_points: af_points.clone(),
+            af_areas: af_areas.clone(),
             af_source: af_source.clone(),
+            af_record_cache: RefCell::new(std::collections::HashMap::new()),
+            hist_cache: RefCell::new(std::collections::HashMap::new()),
             settings_tab: Cell::new(settings_tab_default),
             font_scale: Cell::new(font_scale_default),
             settings_values: RefCell::new(settings_values_init.clone()),

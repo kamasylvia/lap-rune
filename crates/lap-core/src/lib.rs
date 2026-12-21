@@ -4729,7 +4729,10 @@ pub fn set_file_favorite(db_path: &std::path::Path, file_id: i64, fav: bool) -> 
 
 pub fn set_file_culling_flag(db_path: &std::path::Path, file_id: i64, flag: Option<i64>) -> Result<bool, String> {
     let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
-    let changed = conn.execute("UPDATE afiles SET culling_flag=?1 WHERE id=?2", rusqlite::params![flag, file_id]).map_err(|e| e.to_string())?;
+    // Lap's schema declares `culling_flag INTEGER NOT NULL DEFAULT 0`, so the
+    // unreviewed state is 0 rather than NULL (writing NULL failed the constraint).
+    let value = flag.unwrap_or(0);
+    let changed = conn.execute("UPDATE afiles SET culling_flag=?1 WHERE id=?2", rusqlite::params![value, file_id]).map_err(|e| e.to_string())?;
     Ok(changed > 0)
 }
 
@@ -7766,7 +7769,8 @@ mod tests {
         )
         .unwrap();
         assert!(!first[0].skipped_duplicate);
-        assert!(first[0].dest.contains("/1970/") || first[0].dest.contains("/202"));
+        let dest_norm = first[0].dest.replace('\\', "/");
+        assert!(dest_norm.contains("/1970/") || dest_norm.contains("/202"), "{dest_norm}");
         assert!(std::path::Path::new(&first[0].dest).exists());
         assert!(f1.exists());
         let again = import_and_organize(std::slice::from_ref(&f1), &import_dest, ImportMode::Copy).unwrap();
@@ -7936,12 +7940,12 @@ mod tests {
         let sub_path: String = conn_f
             .query_row("SELECT path FROM afolders WHERE id=?1", [sub_id], |r| r.get(0))
             .unwrap();
-        assert!(sub_path.ends_with("Family/Sub"));
+        assert!(sub_path.replace('\\', "/").ends_with("Family/Sub"), "{sub_path}");
         drop(conn_f);
         let moved_parent = fld_root.join("moved");
         std::fs::create_dir_all(&moved_parent).unwrap();
         let moved = FolderOps::move_to(&folder_db, fid, 2, &moved_parent.to_string_lossy()).unwrap();
-        assert!(moved.ends_with("moved/Family"));
+        assert!(moved.replace('\\', "/").ends_with("moved/Family"), "{moved}");
         assert!(moved_parent.join("Family/Sub").is_dir());
         {
             let conn_t = rusqlite::Connection::open(&folder_db).unwrap();
@@ -8085,7 +8089,7 @@ mod tests {
     #[test]
     fn external_open_spawn_harmless_program() {
         #[cfg(windows)]
-        spawn_external_open("cmd", std::path::Path::new("/c exit")).unwrap();
+        spawn_external_open("cmd", std::path::Path::new("/?")).unwrap();
         #[cfg(not(windows))]
         spawn_external_open("/usr/bin/true", std::path::Path::new("/tmp")).unwrap();
     }
