@@ -1806,6 +1806,30 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    if ev.is_command('v') && !s.viewer_open.get() && s.dialog.get() == 0 && s.clipboard_file_ids.borrow().is_empty() {
+        // DND-03: nothing copied inside the app → paste file paths from the OS clipboard text (one per line).
+        tx.read_clipboard(|st: &mut AppState, content: &rune::ClipboardContent, _tx: &mut Tx| {
+            let sources: Vec<PathBuf> = content.text().lines().map(|l| l.trim().trim_start_matches("file://")).filter(|l| !l.is_empty()).map(PathBuf::from).filter(|p| p.is_file()).collect();
+            let db = st.db_path.borrow().clone();
+            let album = st.sidebar.borrow().lines().nth(st.selected_nav.get()).and_then(album_id_from_sidebar_line).unwrap_or(1);
+            let dest = match st.folder_selected.get() {
+                Some(fid) => lap_core::folder_path(&db, fid).unwrap_or_default(),
+                None => lap_core::album_root_path(&db, album).unwrap_or_default(),
+            };
+            let status = if sources.is_empty() {
+                "Paste: 剪贴板中没有可粘贴的文件路径".to_string()
+            } else {
+                match lap_core::import_and_organize(&sources, std::path::Path::new(&dest), lap_core::ImportMode::Copy) {
+                    Ok(outcomes) => format!("Paste: 已从剪贴板粘贴 {} 个文件 → {dest}", outcomes.iter().filter(|o| !o.skipped_duplicate).count()),
+                    Err(error) => format!("Paste error: {error}"),
+                }
+            };
+            *st.external_open_status.borrow_mut() = status.clone();
+            *st.search_status.borrow_mut() = status;
+            apply_filters(st);
+        });
+        return true;
+    }
     if ev.is_command('v') && !s.viewer_open.get() && s.dialog.get() == 0 {
         let ids = s.clipboard_file_ids.borrow().clone();
         let db = s.db_path.borrow().clone();
@@ -2331,6 +2355,11 @@ struct AppState {
     batch_preview: RefCell<Vec<(i64, String, String, bool)>>,
     /// DLG-14 refresh job: re-reads on-disk metadata off the UI thread.
     refresh_job: RefCell<Option<std::thread::JoinHandle<Result<lap_core::RefreshInfoOutcome, String>>>>,
+    /// CACHE-04 directory-thumbnail generation job (Lap 生成目录缩略图).
+    dir_thumb_job: RefCell<Option<std::thread::JoinHandle<Result<lap_core::DirThumbStats, String>>>>,
+    /// CACHE-05/06 computed on dialog open: diagnostics text and cache stats text.
+    diag_text: RefCell<String>,
+    cache_stats_text: RefCell<String>,
     hover_file: Cell<Option<i64>>,
     grid_layout_cache: RefCell<Option<(u64, GridLayout)>>,
     viewer_wheel_accum: Cell<f32>,
@@ -4352,6 +4381,147 @@ fn refresh_info_ids(s: &AppState) -> Vec<i64> {
 }
 
 /// DLG-14: start the off-thread metadata refresh for [`refresh_info_ids`].
+#[derive(Clone, Copy)]
+enum CacheCategory {
+    Thumbs,
+    Previews,
+}
+
+fn cache_root_of(st: &AppState) -> PathBuf {
+    state_cache_root(st).unwrap_or_else(|| std::env::temp_dir().join("lap-rune-cache"))
+}
+
+/// (files, bytes) under `root` recursively.
+fn dir_file_stats(root: &std::path::Path) -> (u64, u64) {
+    let (mut files, mut bytes) = (0u64, 0u64);
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let (f, b) = dir_file_stats(&path);
+                files += f;
+                bytes += b;
+            } else if let Ok(meta) = entry.metadata() {
+                files += 1;
+                bytes += meta.len();
+            }
+        }
+    }
+    (files, bytes)
+}
+
+fn preview_files() -> Vec<PathBuf> {
+    std::env::temp_dir()
+        .read_dir()
+        .map(|entries| entries.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("lap-rune-preview-"))).collect())
+        .unwrap_or_default()
+}
+
+/// CACHE-05: open the cache management dialog with fresh per-category stats.
+fn open_cache_dialog(st: &mut AppState) {
+    let root = cache_root_of(st);
+    let (tf, tb) = dir_file_stats(&root);
+    let previews = preview_files();
+    let pb: u64 = previews.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+    let dir_thumbs = root.join("dir-thumbs");
+    let (df, db) = dir_file_stats(&dir_thumbs);
+    *st.cache_stats_text.borrow_mut() = format!(
+        "缩略图缓存 {} · {} 个文件 · {}\n目录缩略图 {} · {} 个文件 · {}\n预览缓存（临时目录）· {} 个文件 · {}",
+        root.display(),
+        tf.saturating_sub(df),
+        human_bytes(tb.saturating_sub(db) as i64),
+        dir_thumbs.display(),
+        df,
+        human_bytes(db as i64),
+        previews.len(),
+        human_bytes(pb as i64),
+    );
+    st.dialog.set(25);
+}
+
+fn clear_cache_category(st: &mut AppState, category: CacheCategory) {
+    let mut removed = 0usize;
+    match category {
+        CacheCategory::Thumbs => {
+            fn remove_files(dir: &std::path::Path, removed: &mut usize) {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            remove_files(&path, removed);
+                        } else if std::fs::remove_file(&path).is_ok() {
+                            *removed += 1;
+                        }
+                    }
+                }
+            }
+            let root = cache_root_of(st);
+            if lap_core::fs_mutation_guard(&root).is_ok() {
+                remove_files(&root, &mut removed);
+            }
+        }
+        CacheCategory::Previews => {
+            // App-generated temp preview files (`lap-rune-preview-*`) live in the OS temp dir, outside the
+            // library sandbox, so they are removed without the library guard.
+            for path in preview_files() {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    *st.external_open_status.borrow_mut() = format!("缓存清理: 已删除 {removed} 个文件");
+    rebuild_thumb_paths(st, None);
+    open_cache_dialog(st);
+}
+
+/// CACHE-06: open the read-only diagnostics dialog (version/commit, DB health, cache, models).
+fn open_diagnostics_dialog(st: &mut AppState) {
+    let db = st.db_path.borrow().clone();
+    let health = lap_core::database_health(&db);
+    let root = cache_root_of(st);
+    let (cf, cb) = dir_file_stats(&root);
+    let models = lap_core::ai_model_status(&st.model_dir);
+    let present = models.iter().filter(|(_, size)| size.is_some()).count();
+    let text = format!(
+        "版本 0.5.0-r0 · commit {} · 构建 {}\n数据库 {} · quick_check {} · user_version {} · 文件 {} · {}\n缓存 {} · {} 个文件 · {}\n模型 {}/{} 已就绪 · ffmpeg {}",
+        app_commit_short(),
+        if cfg!(debug_assertions) { "debug" } else { "release" },
+        db.display(),
+        health.as_ref().map(|h| h.quick_check.as_str()).unwrap_or("不可读"),
+        health.as_ref().map(|h| h.user_version).unwrap_or(0),
+        health.as_ref().map(|h| h.files).unwrap_or(0),
+        human_bytes(health.as_ref().map(|h| h.bytes).unwrap_or(0) as i64),
+        root.display(),
+        cf,
+        human_bytes(cb as i64),
+        present,
+        models.len(),
+        if resource_ffmpeg(false).is_file() { "已就绪" } else { "缺失" },
+    );
+    *st.diag_text.borrow_mut() = text;
+    st.dialog.set(24);
+}
+
+/// CACHE-04: generate directory thumbnails (Lap 生成目录缩略图) for the selected folder / album root.
+fn start_dir_thumbs(st: &mut AppState) {
+    if st.dir_thumb_job.borrow().is_some() {
+        *st.external_open_status.borrow_mut() = "目录缩略图: 正在生成…".to_string();
+        return;
+    }
+    let db = st.db_path.borrow().clone();
+    let dir = match st.folder_selected.get() {
+        Some(fid) => lap_core::folder_path(&db, fid).unwrap_or_default(),
+        None => lap_core::album_root_path(&db, 1).unwrap_or_default(),
+    };
+    let output = cache_root_of(st).join("dir-thumbs");
+    let (dir, output) = (PathBuf::from(dir), output);
+    *st.external_open_status.borrow_mut() = "目录缩略图: 正在生成…".to_string();
+    *st.dir_thumb_job.borrow_mut() = Some(std::thread::spawn(move || {
+        lap_core::generate_directory_thumbnails(&dir, &output, 256, None)
+    }));
+}
+
 fn start_refresh_info(state: &mut AppState) {
     if state.refresh_job.borrow().is_some() {
         return;
@@ -5505,6 +5675,14 @@ fn lap_dialog(s: &AppState) -> El {
                                 st.multi_selected.borrow_mut().clear();
                                 *st.dialog_result.borrow_mut() = String::new();
                                 st.dialog.set(21);
+                            }))
+                            .child(lap_pill("settings-cache-manage", "缓存管理".to_string(), false, |st: &mut AppState, _| open_cache_dialog(st)))
+                            .child(lap_pill("settings-diagnostics", "诊断".to_string(), false, |st: &mut AppState, _| open_diagnostics_dialog(st))))
+                        .child(ui_label("目录缩略图（Lap 生成目录缩略图：选中文件夹或相册根，输出到缓存 dir-thumbs，256 px）", 11.0, 700.0, ui_muted()))
+                        .child(row().w_full().gap(6.0).center_y()
+                            .child(lap_pill("settings-dir-thumbs", "生成目录缩略图".to_string(), false, |st: &mut AppState, tx: &mut Tx| {
+                                start_dir_thumbs(st);
+                                tx.wake_after(Duration::from_millis(300));
                             })))
                         .child(ui_label("数据备份 / 恢复（目录操作，沙箱内执行）", 11.0, 700.0, ui_muted()))
                         .child(row().w_full().gap(6.0).center_y()
@@ -5694,6 +5872,28 @@ fn lap_dialog(s: &AppState) -> El {
                     .child(ui_label(if s.refresh_job.borrow().is_some() { "正在刷新…" } else { "" }, 11.0, 400.0, ui_muted())),
             )
         }
+        24 => (
+            "诊断",
+            col().gap(8.0)
+                .child(ui_label("只读诊断（Lap 诊断页）", 11.0, 400.0, ui_muted()))
+                .child(col().w_full().gap(4.0).px(10.0).py(8.0).radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                    .child(ui_label(s.diag_text.borrow().clone(), 11.0, 400.0, ui_text())))
+                .child(lap_pill("diag-copy", "复制诊断信息".to_string(), false, |st: &mut AppState, tx: &mut Tx| {
+                    tx.copy(st.diag_text.borrow().clone());
+                    *st.dialog_result.borrow_mut() = "诊断信息已复制".to_string();
+                })),
+        ),
+        25 => (
+            "缓存管理",
+            col().gap(8.0)
+                .child(ui_label("按类别查看并清理缓存；清理后网格缩略图按需重新生成。", 11.0, 400.0, ui_muted()))
+                .child(col().w_full().gap(4.0).px(10.0).py(8.0).radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                    .child(ui_label(s.cache_stats_text.borrow().clone(), 11.0, 400.0, ui_text())))
+                .child(row().w_full().gap(6.0).center_y()
+                    .child(lap_pill("cache-clear-thumbs", "清理缩略图缓存".to_string(), false, |st: &mut AppState, _| clear_cache_category(st, CacheCategory::Thumbs)))
+                    .child(lap_pill("cache-clear-previews", "清理预览缓存".to_string(), false, |st: &mut AppState, _| clear_cache_category(st, CacheCategory::Previews))))
+                .child(lap_pill("cache-refresh-stats", "刷新统计".to_string(), false, |st: &mut AppState, _| open_cache_dialog(st))),
+        ),
         23 => {
             let groups = s.dedup_groups.borrow().clone();
             let similar = s.similar_groups.borrow().clone();
@@ -5990,6 +6190,7 @@ fn lap_dialog(s: &AppState) -> El {
         21 => lap_dialog_button("dialog-confirm", "开始刷新", true, |st: &mut AppState, _| start_refresh_info(st)),
         22 => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| { let _ = reload_library_entries(st); st.dialog.set(7); }),
         23 => lap_dialog_button("dedup-rescan", "重新扫描", true, |st: &mut AppState, _| open_dedup_dialog(st)),
+        24 | 25 => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| st.dialog.set(0)),
         16 => lap_dialog_button("dialog-confirm", "清理", true, |st: &mut AppState, _| {
             let db = st.db_path.borrow().clone();
             let root = state_cache_root(st);
@@ -7958,7 +8159,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         shell = shell.child(info);
     }
     let dlg = s.dialog.get();
-    if (1..=7).contains(&dlg) || (16..=23).contains(&dlg) {
+    if (1..=7).contains(&dlg) || (16..=25).contains(&dlg) {
         col()
             .key("lap-root")
             .w_full()
@@ -9269,6 +9470,17 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
             Err(error) => format!("刷新错误: {error}"),
         };
         apply_filters(s);
+        return true;
+    }
+    let dir_thumb_done = s.dir_thumb_job.borrow().as_ref().is_some_and(|h| h.is_finished());
+    if dir_thumb_done && let Some(handle) = s.dir_thumb_job.borrow_mut().take() {
+        let result = handle.join().unwrap_or_else(|_| Err("目录缩略图线程异常退出".to_string()));
+        let note = match result {
+            Ok(o) => format!("目录缩略图: 访问 {} · 生成 {} · 跳过 {}", o.visited, o.written, o.skipped),
+            Err(error) => format!("目录缩略图错误: {error}"),
+        };
+        *s.external_open_status.borrow_mut() = note.clone();
+        *s.search_status.borrow_mut() = note;
         return true;
     }
     if s.grid_size_save_at.get() > 0.0 && clock >= s.grid_size_save_at.get() {
@@ -12458,6 +12670,9 @@ fn main() {
             batch_policy_index: Cell::new(0),
             batch_preview: RefCell::new(Vec::new()),
             refresh_job: RefCell::new(None),
+            dir_thumb_job: RefCell::new(None),
+            diag_text: RefCell::new(String::new()),
+            cache_stats_text: RefCell::new(String::new()),
             hover_file: Cell::new(None),
             grid_layout_cache: RefCell::new(None),
             viewer_wheel_accum: Cell::new(0.0),
