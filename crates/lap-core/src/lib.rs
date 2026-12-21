@@ -4308,6 +4308,94 @@ pub fn set_file_camera(db_path: &std::path::Path, file_id: i64, model: &str, len
     Ok(changed > 0)
 }
 
+/// DLG-03 editable text columns (Lap `editableMetadataFields` subset backed by this schema).
+pub const FILE_TEXT_FIELDS: [&str; 7] = ["e_headline", "comments", "e_sublocation", "e_city", "e_state", "e_country", "e_country_code"];
+
+/// DLG-03: current values of [`FILE_TEXT_FIELDS`] (missing columns read as empty).
+pub fn file_text_fields(db_path: &std::path::Path, file_id: i64) -> Result<Vec<(String, String)>, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    let cols = table_columns(&conn, "afiles");
+    let mut out = Vec::new();
+    for col in FILE_TEXT_FIELDS {
+        if !cols.iter().any(|c| c == col) {
+            out.push((col.to_string(), String::new()));
+            continue;
+        }
+        let value: Option<String> = conn
+            .query_row(&format!("SELECT COALESCE({col}, '') FROM afiles WHERE id = ?1"), [file_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        out.push((col.to_string(), value.unwrap_or_default()));
+    }
+    Ok(out)
+}
+
+/// DLG-03: write editable text fields; columns absent in this schema version are skipped (Lap `IPTC_LOCATION_COLUMNS` guard).
+pub fn set_file_text_fields(db_path: &std::path::Path, file_id: i64, fields: &[(String, String)]) -> Result<usize, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    let cols = table_columns(&conn, "afiles");
+    let mut updated = 0;
+    for (col, value) in fields {
+        if !cols.iter().any(|c| c == col) {
+            continue;
+        }
+        let changed = conn
+            .execute(&format!("UPDATE afiles SET {col} = NULLIF(?1, '') WHERE id = ?2"), rusqlite::params![value, file_id])
+            .map_err(|e| e.to_string())?;
+        updated += changed.min(1);
+    }
+    Ok(updated)
+}
+
+/// AI-07: (files with embeddings, total files, faces with embeddings, total faces).
+pub fn embedding_counts(db_path: &std::path::Path) -> Result<(i64, i64, i64, i64), String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    let cols = table_columns(&conn, "afiles");
+    let has_embeds = cols.iter().any(|c| c == "embeds");
+    let files_total: i64 = conn.query_row("SELECT COUNT(*) FROM afiles", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let files_with: i64 = if has_embeds {
+        conn.query_row("SELECT COUNT(*) FROM afiles WHERE embeds IS NOT NULL", [], |r| r.get(0)).map_err(|e| e.to_string())?
+    } else {
+        0
+    };
+    let faces_total: i64 = conn.query_row("SELECT COUNT(*) FROM faces", [], |r| r.get(0)).unwrap_or(0);
+    let faces_with: i64 = conn.query_row("SELECT COUNT(*) FROM faces WHERE embedding IS NOT NULL", [], |r| r.get(0)).unwrap_or(0);
+    Ok((files_with, files_total, faces_with, faces_total))
+}
+
+/// AI-07: files missing semantic embeddings (id + absolute path), oldest first, capped at `limit`.
+pub fn files_without_embeddings(db_path: &std::path::Path, limit: usize) -> Result<Vec<(i64, std::path::PathBuf)>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn
+        .prepare("SELECT a.id, f.path, a.name FROM afiles a JOIN afolders f ON f.id = a.folder_id WHERE a.embeds IS NULL ORDER BY a.id LIMIT ?1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+        .map_err(|e| e.to_string())?;
+    rows.map(|row| row.map(|(id, dir, name)| (id, std::path::PathBuf::from(dir).join(name))).map_err(|e| e.to_string()))
+        .collect()
+}
+
+/// AI-07: image files for the face-index job (`file_type` 2 = video excluded), oldest first, capped at `limit`.
+pub fn image_file_items(db_path: &std::path::Path, limit: usize) -> Result<Vec<(i64, std::path::PathBuf)>, String> {
+    let conn = read_only_conn(db_path)?;
+    let mut stmt = conn
+        .prepare("SELECT a.id, f.path, a.name FROM afiles a JOIN afolders f ON f.id = a.folder_id WHERE COALESCE(a.file_type, 0) != 2 ORDER BY a.id LIMIT ?1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+        .map_err(|e| e.to_string())?;
+    rows.map(|row| row.map(|(id, dir, name)| (id, std::path::PathBuf::from(dir).join(name))).map_err(|e| e.to_string()))
+        .collect()
+}
+
 /// DLG-15: set (`Some` unix seconds) or clear (`None`) a file's taken date.
 pub fn set_file_taken_date(db_path: &std::path::Path, file_id: i64, taken: Option<i64>) -> Result<bool, String> {
     let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;

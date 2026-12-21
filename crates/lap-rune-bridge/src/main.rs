@@ -2308,6 +2308,15 @@ struct AppState {
     lib_edit_id: Cell<i64>,
     /// SHELL-10 name for the next saved smart album.
     smart_album_name_edit: TextEdit,
+    /// DLG-03 extended text fields in `FILE_TEXT_FIELDS` order (headline/comments/location).
+    meta_fields_edit: Vec<TextEdit>,
+    /// AI-07 job center: running background job handle + stats text.
+    ai_job: RefCell<Option<jobs::JobHandle>>,
+    ai_stats_text: RefCell<String>,
+    /// CACHE-02 migration: target path form, cancel flag, worker handle.
+    cache_migrate_target_edit: TextEdit,
+    cache_migrate_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cache_migrate_job: RefCell<Option<std::thread::JoinHandle<Result<lap_core::CacheMigrationOutcome, String>>>>,
     /// DLG-15 editable capture fields (DB only).
     meta_camera_edit: TextEdit,
     meta_lens_edit: TextEdit,
@@ -2762,9 +2771,14 @@ fn open_metadata_dialog(state: &mut AppState) {
         state.meta_description_edit.text = db_description;
         state.meta_creator_edit.text = settings_extra_value(state, "default_creator");
         state.meta_copyright_edit.text = settings_extra_value(state, "default_copyright");
-        if let Some(r) = state.records.borrow().get(state.selected_file.get()) {
+        if let Some(r) = state.records.borrow().get(state.selected_file.get()).cloned() {
             state.meta_camera_edit.text = r.e_model.clone().unwrap_or_default();
             state.meta_lens_edit.text = r.e_lens_model.clone().unwrap_or_default();
+            if let Ok(values) = lap_core::file_text_fields(state.db_path.borrow().as_path(), r.id) {
+                for (edit, (_, value)) in state.meta_fields_edit.iter_mut().zip(values.iter()) {
+                    edit.text = value.clone();
+                }
+            }
         }
         state.meta_taken_edit.text = state.records.borrow().get(state.selected_file.get()).and_then(|r| r.taken_date).and_then(format_taken_date).unwrap_or_default();
         let rating = if db_rating > 0 { db_rating } else { state.records.borrow().get(state.selected_file.get()).and_then(|r| r.rating).unwrap_or(0) };
@@ -2849,6 +2863,18 @@ fn run_metadata_dialog(state: &mut AppState) {
                     Ok(false) => " · 相机/镜头未更新（记录不存在）".to_string(),
                     Err(error) => format!(" · 相机/镜头错误: {error}"),
                 });
+            }
+            {
+                let fields: Vec<(String, String)> = lap_core::FILE_TEXT_FIELDS
+                    .iter()
+                    .zip(state.meta_fields_edit.iter().map(|e| e.text.clone()))
+                    .map(|(c, v)| (c.to_string(), v))
+                    .collect();
+                match lap_core::set_file_text_fields(state.db_path.borrow().as_path(), file_id, &fields) {
+                    Ok(n) if n > 0 => xmp_note.push_str(&format!(" · 扩展字段已更新 {n} 项")),
+                    Ok(_) => xmp_note.push_str(" · 扩展字段列缺失（旧库，已跳过）"),
+                    Err(error) => xmp_note.push_str(&format!(" · 扩展字段错误: {error}")),
+                }
             }
             if state.xmp_auto_writeback.get() {
                 let image = state.op_path.as_ref().clone();
@@ -4565,6 +4591,97 @@ fn save_current_smart_album(st: &mut AppState) {
     *st.dialog_result.borrow_mut() = format!("已保存智能相册「{name}」");
 }
 
+/// AI-07: job center dialog (counts + start/cancel for embed & face jobs).
+fn open_ai_job_dialog(st: &mut AppState) {
+    let db = st.db_path.borrow().clone();
+    let (with_emb, total, faces_with, faces_total) = lap_core::embedding_counts(&db).unwrap_or((0, 0, 0, 0));
+    let models = lap_core::ai_model_status(&st.model_dir);
+    let present = models.iter().filter(|(_, size)| size.is_some()).count();
+    let running = st.ai_job.borrow().as_ref().map(|h| h.summary()).unwrap_or_else(|| "无运行任务".to_string());
+    *st.ai_stats_text.borrow_mut() = format!(
+        "语义嵌入 {with_emb}/{total} 个文件 · 人脸嵌入 {faces_with}/{faces_total} 张脸\n模型 {present}/{} · ffmpeg {}\n运行中: {running}",
+        models.len(),
+        if resource_ffmpeg(false).is_file() { "已就绪" } else { "缺失" },
+    );
+    *st.dialog_result.borrow_mut() = String::new();
+    st.dialog.set(26);
+}
+
+fn start_ai_job(st: &mut AppState, kind: jobs::JobKind) {
+    if st.ai_job.borrow().is_some() {
+        *st.dialog_result.borrow_mut() = "AI 任务错误: 已有任务在运行".to_string();
+        return;
+    }
+    let db = st.db_path.borrow().clone();
+    let items = match kind {
+        jobs::JobKind::AiEmbed => lap_core::files_without_embeddings(&db, 500),
+        jobs::JobKind::FaceIndex => lap_core::image_file_items(&db, 500),
+    };
+    let items = match items {
+        Ok(v) if !v.is_empty() => v,
+        Ok(_) => {
+            *st.dialog_result.borrow_mut() = "没有待处理的图片文件".to_string();
+            return;
+        }
+        Err(error) => {
+            *st.dialog_result.borrow_mut() = format!("AI 任务错误: {error}");
+            return;
+        }
+    };
+    let handle = jobs::spawn(jobs::JobSpec {
+        kind,
+        db_path: db,
+        items,
+        cancel_after: None,
+        vision_model: resource_models_dir().join("vision_model.onnx"),
+        det_model: resource_models_dir().join("det_500m.onnx"),
+        emb_model: resource_models_dir().join("w600k_mbf.onnx"),
+    });
+    *st.dialog_result.borrow_mut() = format!("AI 任务已启动: {}", handle.summary());
+    *st.ai_job.borrow_mut() = Some(handle);
+}
+
+/// CACHE-02: cache migration dialog (preview + cancellable migrate).
+fn open_cache_migration_dialog(st: &mut AppState) {
+    let root = cache_root_of(st);
+    if st.cache_migrate_target_edit.text.trim().is_empty() {
+        st.cache_migrate_target_edit.text = format!("{}-migrated", root.display());
+    }
+    *st.dialog_result.borrow_mut() = String::new();
+    st.dialog.set(27);
+}
+
+fn cache_migrate_paths(st: &AppState) -> (PathBuf, PathBuf) {
+    let source = cache_root_of(st);
+    let typed = st.cache_migrate_target_edit.text.trim().to_string();
+    let target = if typed.is_empty() { PathBuf::from(format!("{}-migrated", source.display())) } else { PathBuf::from(typed) };
+    (source, target)
+}
+
+fn preview_cache_migration(st: &mut AppState) {
+    let (source, target) = cache_migrate_paths(st);
+    if source == target || source.starts_with(&target) || target.starts_with(&source) {
+        *st.dialog_result.borrow_mut() = "缓存迁移预览: 目标与源重叠，已拒绝".to_string();
+        return;
+    }
+    let (files, bytes) = lap_core::cache_migration_count(&source);
+    *st.dialog_result.borrow_mut() = format!("缓存迁移预览: {} 个文件 · {} → {}", files, human_bytes(bytes as i64), target.display());
+}
+
+fn start_cache_migration(st: &mut AppState) {
+    if st.cache_migrate_job.borrow().is_some() {
+        *st.dialog_result.borrow_mut() = "缓存迁移错误: 已有迁移在运行".to_string();
+        return;
+    }
+    let (source, target) = cache_migrate_paths(st);
+    st.cache_migrate_cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+    let cancel = st.cache_migrate_cancel.clone();
+    *st.dialog_result.borrow_mut() = format!("缓存迁移已启动: {} → {}", source.display(), target.display());
+    *st.cache_migrate_job.borrow_mut() = Some(std::thread::spawn(move || {
+        lap_core::migrate_cache_dir(&source, &target, false, move || cancel.load(std::sync::atomic::Ordering::SeqCst))
+    }));
+}
+
 fn start_refresh_info(state: &mut AppState) {
     if state.refresh_job.borrow().is_some() {
         return;
@@ -5266,6 +5383,33 @@ fn lap_dialog(s: &AppState) -> El {
                     .child(row().w(200.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
                         .child(text_input(&s.meta_lens_edit, TextStyle::new(12.0, 400.0)).w_full().label("输入镜头型号").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_lens_edit).key("meta-lens-input").role("dialog-field")))
                 )
+                .child(row().w_full().gap(8.0).center_y()
+                    .child(ui_label("标题行", 11.0, 500.0, ui_muted()))
+                    .child(row().w(220.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_fields_edit[0], TextStyle::new(12.0, 400.0)).w_full().label("输入标题行").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_fields_edit[0]).key("meta-headline-input").role("dialog-field")))
+                    .child(ui_label("备注", 11.0, 500.0, ui_muted()))
+                    .child(row().w(220.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_fields_edit[1], TextStyle::new(12.0, 400.0)).w_full().label("输入备注").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_fields_edit[1]).key("meta-comments-input").role("dialog-field")))
+                )
+                .child(row().w_full().gap(8.0).center_y()
+                    .child(ui_label("子地点", 11.0, 500.0, ui_muted()))
+                    .child(row().w(140.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_fields_edit[2], TextStyle::new(12.0, 400.0)).w_full().label("输入子地点").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_fields_edit[2]).key("meta-subloc-input").role("dialog-field")))
+                    .child(ui_label("城市", 11.0, 500.0, ui_muted()))
+                    .child(row().w(140.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_fields_edit[3], TextStyle::new(12.0, 400.0)).w_full().label("输入城市").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_fields_edit[3]).key("meta-city-input").role("dialog-field")))
+                    .child(ui_label("省份", 11.0, 500.0, ui_muted()))
+                    .child(row().w(140.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_fields_edit[4], TextStyle::new(12.0, 400.0)).w_full().label("输入省份").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_fields_edit[4]).key("meta-state-input").role("dialog-field")))
+                )
+                .child(row().w_full().gap(8.0).center_y()
+                    .child(ui_label("国家", 11.0, 500.0, ui_muted()))
+                    .child(row().w(180.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_fields_edit[5], TextStyle::new(12.0, 400.0)).w_full().label("输入国家").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_fields_edit[5]).key("meta-country-input").role("dialog-field")))
+                    .child(ui_label("国家代码", 11.0, 500.0, ui_muted()))
+                    .child(row().w(180.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_fields_edit[6], TextStyle::new(12.0, 400.0)).w_full().label("输入国家代码").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_fields_edit[6]).key("meta-cc-input").role("dialog-field")))
+                )
                 .child(ui_label("描述", 11.0, 500.0, ui_muted()))
                 .child(
                     row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
@@ -5665,6 +5809,7 @@ fn lap_dialog(s: &AppState) -> El {
                             }
                             list
                         })
+                        .child(settings_row_el("AI 任务（语义嵌入 / 人脸索引后台作业）", lap_pill("settings-ai-jobs", "AI 任务".to_string(), false, |st: &mut AppState, _| open_ai_job_dialog(st))))
                         .child(settings_row_el("人脸聚类（按阈值分组已嵌入的人脸）", lap_pill("face-cluster-run", "运行聚类".to_string(), false, |st: &mut AppState, _| {
                             let db = st.db_path.borrow().clone();
                             let idx = settings_extra_value(st, "face_cluster_threshold").parse::<usize>().unwrap_or(2).min(lap_core::FACE_CLUSTER_EPSILONS.len() - 1);
@@ -5758,7 +5903,8 @@ fn lap_dialog(s: &AppState) -> El {
                                 st.dialog.set(21);
                             }))
                             .child(lap_pill("settings-cache-manage", "缓存管理".to_string(), false, |st: &mut AppState, _| open_cache_dialog(st)))
-                            .child(lap_pill("settings-diagnostics", "诊断".to_string(), false, |st: &mut AppState, _| open_diagnostics_dialog(st))))
+                            .child(lap_pill("settings-diagnostics", "诊断".to_string(), false, |st: &mut AppState, _| open_diagnostics_dialog(st)))
+                            .child(lap_pill("settings-cache-migrate", "缓存迁移".to_string(), false, |st: &mut AppState, _| open_cache_migration_dialog(st))))
                         .child(ui_label("目录缩略图（Lap 生成目录缩略图：选中文件夹或相册根，输出到缓存 dir-thumbs，256 px）", 11.0, 700.0, ui_muted()))
                         .child(row().w_full().gap(6.0).center_y()
                             .child(lap_pill("settings-dir-thumbs", "生成目录缩略图".to_string(), false, |st: &mut AppState, tx: &mut Tx| {
@@ -5974,6 +6120,35 @@ fn lap_dialog(s: &AppState) -> El {
                     .child(lap_pill("cache-clear-thumbs", "清理缩略图缓存".to_string(), false, |st: &mut AppState, _| clear_cache_category(st, CacheCategory::Thumbs)))
                     .child(lap_pill("cache-clear-previews", "清理预览缓存".to_string(), false, |st: &mut AppState, _| clear_cache_category(st, CacheCategory::Previews))))
                 .child(lap_pill("cache-refresh-stats", "刷新统计".to_string(), false, |st: &mut AppState, _| open_cache_dialog(st))),
+        ),
+        26 => (
+            "AI 任务",
+            col().gap(8.0)
+                .child(ui_label("后台作业中心（Lap AI 索引）：语义嵌入 / 人脸检测，可取消", 11.0, 400.0, ui_muted()))
+                .child(row().w_full().h(96.0).px(10.0).py(8.0).radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                    .child(ui_label(s.ai_stats_text.borrow().clone(), 11.0, 400.0, ui_text())))
+                .child(row().w_full().gap(8.0).center_y()
+                    .child(lap_pill("ai-job-embed", "开始语义嵌入".to_string(), false, |st: &mut AppState, _| start_ai_job(st, jobs::JobKind::AiEmbed)))
+                    .child(lap_pill("ai-job-face", "开始人脸索引".to_string(), false, |st: &mut AppState, _| start_ai_job(st, jobs::JobKind::FaceIndex)))
+                    .child(lap_pill("ai-job-cancel", "取消任务".to_string(), false, |st: &mut AppState, _| {
+                        if let Some(h) = st.ai_job.borrow().as_ref() { h.cancel(); }
+                        *st.dialog_result.borrow_mut() = "AI 任务: 已请求取消".to_string();
+                    }))),
+        ),
+        27 => (
+            "缓存迁移",
+            col().gap(8.0)
+                .child(ui_label(format!("源缓存: {}", cache_root_of(s).display()), 11.0, 400.0, ui_muted()))
+                .child(ui_label("目标路径（留空则使用 <源>-migrated）", 11.0, 400.0, ui_muted()))
+                .child(row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                    .child(text_input(&s.cache_migrate_target_edit, TextStyle::new(12.0, 400.0)).w_full().label("迁移目标路径").color(ui_text()).on_edit(|st: &mut AppState| &mut st.cache_migrate_target_edit).key("cache-migrate-target").role("dialog-field")))
+                .child(row().w_full().gap(8.0).center_y()
+                    .child(lap_pill("cache-migrate-preview", "预览".to_string(), false, |st: &mut AppState, _| preview_cache_migration(st)))
+                    .child(lap_pill("cache-migrate-start", "开始迁移".to_string(), false, |st: &mut AppState, tx: &mut Tx| { start_cache_migration(st); tx.wake_after(Duration::from_millis(300)); }))
+                    .child(lap_pill("cache-migrate-cancel", "取消迁移".to_string(), false, |st: &mut AppState, _| {
+                        st.cache_migrate_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        *st.dialog_result.borrow_mut() = "缓存迁移: 已请求取消".to_string();
+                    }))),
         ),
         23 => {
             let groups = s.dedup_groups.borrow().clone();
@@ -6271,7 +6446,7 @@ fn lap_dialog(s: &AppState) -> El {
         21 => lap_dialog_button("dialog-confirm", "开始刷新", true, |st: &mut AppState, _| start_refresh_info(st)),
         22 => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| { let _ = reload_library_entries(st); st.dialog.set(7); }),
         23 => lap_dialog_button("dedup-rescan", "重新扫描", true, |st: &mut AppState, _| open_dedup_dialog(st)),
-        24 | 25 => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| st.dialog.set(0)),
+        24..=27 => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| st.dialog.set(0)),
         16 => lap_dialog_button("dialog-confirm", "清理", true, |st: &mut AppState, _| {
             let db = st.db_path.borrow().clone();
             let root = state_cache_root(st);
@@ -8263,7 +8438,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         shell = shell.child(info);
     }
     let dlg = s.dialog.get();
-    if (1..=7).contains(&dlg) || (16..=25).contains(&dlg) {
+    if (1..=7).contains(&dlg) || (16..=27).contains(&dlg) {
         col()
             .key("lap-root")
             .w_full()
@@ -9585,6 +9760,29 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
         };
         *s.external_open_status.borrow_mut() = note.clone();
         *s.search_status.borrow_mut() = note;
+        return true;
+    }
+    // AI-07: mirror the running AI job into the dialog/result lines; keep the handle until finished.
+    let ai_running = s.ai_job.borrow().as_ref().cloned();
+    if let Some(handle) = ai_running {
+        let summary = handle.summary();
+        *s.dialog_result.borrow_mut() = format!("AI 任务: {summary}");
+        if handle.is_finished() {
+            *s.external_open_status.borrow_mut() = format!("AI 任务完成: {summary}");
+            s.ai_job.borrow_mut().take();
+        }
+        return true;
+    }
+    let migrate_finished = s.cache_migrate_job.borrow().as_ref().is_some_and(|job| job.is_finished());
+    if migrate_finished {
+        let job = s.cache_migrate_job.borrow_mut().take().expect("finished job exists");
+        let note = match job.join() {
+            Ok(Ok(o)) => format!("缓存迁移完成: {} 个文件 · {} · 复制 {} · 取消 {}", o.files, human_bytes(o.bytes as i64), o.copied, o.cancelled),
+            Ok(Err(error)) => format!("缓存迁移错误: {error}"),
+            Err(_) => "缓存迁移线程异常退出".to_string(),
+        };
+        *s.dialog_result.borrow_mut() = note.clone();
+        *s.external_open_status.borrow_mut() = note;
         return true;
     }
     if s.grid_size_save_at.get() > 0.0 && clock >= s.grid_size_save_at.get() {
@@ -12733,6 +12931,12 @@ fn main() {
             lib_path_edit: TextEdit::new(String::new()),
             lib_edit_id: Cell::new(0),
             smart_album_name_edit: TextEdit::new(String::new()),
+            meta_fields_edit: lap_core::FILE_TEXT_FIELDS.iter().map(|_| TextEdit::new(String::new())).collect(),
+            ai_job: RefCell::new(None),
+            ai_stats_text: RefCell::new(String::new()),
+            cache_migrate_target_edit: TextEdit::new(String::new()),
+            cache_migrate_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cache_migrate_job: RefCell::new(None),
             meta_camera_edit: TextEdit::new(String::new()),
             meta_lens_edit: TextEdit::new(String::new()),
             folder_drag_id: Cell::new(None),
