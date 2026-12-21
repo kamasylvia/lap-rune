@@ -5519,6 +5519,33 @@ fn hdr_tone_map_pixels(path: &Path) -> Option<rune::Pixels> {
 /// Normalized AF area box `(x, y, width, height)` in 0..1 image coordinates.
 type AfBox = (f32, f32, f32, f32);
 
+/// Histogram from a 512px ffmpeg-scaled RGB frame. Keeps 50MP originals off the
+/// CPU heap (full decode spiked RSS ~150MB) and works for GPU-only ImageCache
+/// entries whose pixels are not readable on the CPU.
+fn ffmpeg_histogram(path: &Path) -> Option<[u32; 16]> {
+    let ffmpeg = resource_ffmpeg(false);
+    let out = std::process::Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-vf",
+            "scale=512:512:force_original_aspect_ratio=decrease",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    Some(lap_core::luminance_histogram(&out.stdout))
+}
+
 fn record_histogram(s: &AppState, record: &FileRecord) -> [u32; 16] {
     if let Some(cached) = s.hist_cache.borrow().get(&record.id) {
         return *cached;
@@ -5527,21 +5554,7 @@ fn record_histogram(s: &AppState, record: &FileRecord) -> [u32; 16] {
     let computed = lap_core::original_file_path(&db, record.id)
         .ok()
         .flatten()
-        .and_then(|path| {
-            if record.file_type == Some(2) {
-                return None;
-            }
-            // Reuse the viewer's scaled ImageCache decode (512 px target) instead of
-            // decoding the full original again: full 50MP decode spiked RSS ~150MB.
-            let image = s.image_cache.file_scaled_with_limits(&path, 512.0, 1.0, viewer_decode_limits());
-            image.pixels().with_rgba(|_, _, rgba| {
-                let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-                for px in rgba.chunks_exact(4) {
-                    rgb.extend_from_slice(&px[..3]);
-                }
-                lap_core::luminance_histogram(&rgb)
-            })
-        });
+        .and_then(|path| ffmpeg_histogram(&path));
     let value = computed.unwrap_or(*s.histogram);
     s.hist_cache.borrow_mut().insert(record.id, value);
     value
