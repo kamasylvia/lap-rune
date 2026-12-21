@@ -4293,6 +4293,21 @@ pub fn location_file_ids(db_path: &std::path::Path, location: &str) -> Result<Ve
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+/// DLG-15: write the editable capture fields (camera model, lens model) stored in the DB only.
+pub fn set_file_camera(db_path: &std::path::Path, file_id: i64, model: &str, lens: &str) -> Result<bool, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    let has_model = table_has_column(&conn, "afiles", "e_model")?;
+    let has_lens = table_has_column(&conn, "afiles", "e_lens_model")?;
+    let mut changed = 0usize;
+    if has_model {
+        changed += conn.execute("UPDATE afiles SET e_model = ?1 WHERE id = ?2", rusqlite::params![model, file_id]).map_err(|e| e.to_string())?;
+    }
+    if has_lens {
+        changed += conn.execute("UPDATE afiles SET e_lens_model = ?1 WHERE id = ?2", rusqlite::params![lens, file_id]).map_err(|e| e.to_string())?;
+    }
+    Ok(changed > 0)
+}
+
 /// DLG-15: set (`Some` unix seconds) or clear (`None`) a file's taken date.
 pub fn set_file_taken_date(db_path: &std::path::Path, file_id: i64, taken: Option<i64>) -> Result<bool, String> {
     let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;

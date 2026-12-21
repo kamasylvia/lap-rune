@@ -2282,6 +2282,12 @@ struct AppState {
     lib_name_edit: TextEdit,
     lib_path_edit: TextEdit,
     lib_edit_id: Cell<i64>,
+    /// DLG-15 editable capture fields (DB only).
+    meta_camera_edit: TextEdit,
+    meta_lens_edit: TextEdit,
+    /// RAIL-02 in-app folder-row drag (row id + pointer travel).
+    folder_drag_id: Cell<Option<i64>>,
+    folder_drag_dy: Cell<f32>,
     /// GRID-12: last filter query error (non-empty shows the grid error/retry panel).
     filter_error: RefCell<String>,
     /// DLG-09 dedup dialog data.
@@ -2501,10 +2507,29 @@ fn apply_filters(s: &AppState) {
         .lines()
         .nth(nav)
         .and_then(album_id_from_sidebar_line);
-    let query = s.search_edit.text.to_lowercase();
+    // SEARCH-06: limited Lap `SmartQueryParams` rule DSL — `rule: rating>=3 type=raw tag=旅行 folder=Alpha name~LTM flag` (AND only).
+    let (mut query, rule) = parse_rule_query(&s.search_edit.text);
     let selected_ids_ref = s.sidebar_filter_ids.borrow();
     let selected_ids = selected_ids_ref.get(nav).and_then(|ids| ids.as_ref());
     let mut filter = lap_core::FileFilter::default();
+    if let Some(conds) = &rule {
+        match apply_rule_query(s, &mut filter, conds) {
+            Ok(name_filter) => {
+                if let Some(name) = name_filter {
+                    query = name.to_lowercase();
+                }
+                let note = format!("规则: {} 个条件 (AND)", conds.len());
+                *s.external_open_status.borrow_mut() = note.clone();
+                *s.search_status.borrow_mut() = note;
+            }
+            Err(error) => {
+                let note = format!("规则错误: {error}");
+                filter.file_ids = Some(Vec::new());
+                *s.external_open_status.borrow_mut() = note.clone();
+                *s.search_status.borrow_mut() = note;
+            }
+        }
+    }
     match s.flag_index.get() % 3 {
         1 => filter.min_rating = Some(1),
         2 => filter.favorites_only = true,
@@ -2706,6 +2731,10 @@ fn open_metadata_dialog(state: &mut AppState) {
         state.meta_description_edit.text = db_description;
         state.meta_creator_edit.text = settings_extra_value(state, "default_creator");
         state.meta_copyright_edit.text = settings_extra_value(state, "default_copyright");
+        if let Some(r) = state.records.borrow().get(state.selected_file.get()) {
+            state.meta_camera_edit.text = r.e_model.clone().unwrap_or_default();
+            state.meta_lens_edit.text = r.e_lens_model.clone().unwrap_or_default();
+        }
         state.meta_taken_edit.text = state.records.borrow().get(state.selected_file.get()).and_then(|r| r.taken_date).and_then(format_taken_date).unwrap_or_default();
         let rating = if db_rating > 0 { db_rating } else { state.records.borrow().get(state.selected_file.get()).and_then(|r| r.rating).unwrap_or(0) };
         state.meta_rating.set(rating);
@@ -2778,6 +2807,17 @@ fn run_metadata_dialog(state: &mut AppState) {
                     },
                     None => " · 拍摄时间格式无效（需 YYYY:MM:DD HH:MM:SS）".to_string(),
                 };
+            }
+            if let Some(r) = state.records.borrow().get(state.selected_file.get())
+                && (r.e_model.as_deref().unwrap_or("") != state.meta_camera_edit.text || r.e_lens_model.as_deref().unwrap_or("") != state.meta_lens_edit.text)
+            {
+                let model = state.meta_camera_edit.text.clone();
+                let lens = state.meta_lens_edit.text.clone();
+                xmp_note.push_str(&match lap_core::set_file_camera(state.db_path.borrow().as_path(), file_id, &model, &lens) {
+                    Ok(true) => " · 相机/镜头已更新".to_string(),
+                    Ok(false) => " · 相机/镜头未更新（记录不存在）".to_string(),
+                    Err(error) => format!(" · 相机/镜头错误: {error}"),
+                });
             }
             if state.xmp_auto_writeback.get() {
                 let image = state.op_path.as_ref().clone();
@@ -4326,6 +4366,55 @@ fn start_refresh_info(state: &mut AppState) {
     *state.refresh_job.borrow_mut() = Some(std::thread::spawn(move || lap_core::refresh_file_info(&db, &ids)));
 }
 
+/// SEARCH-06: `rule: <cond> <cond> …` → rule conditions; anything else is a plain name search.
+fn parse_rule_query(text: &str) -> (String, Option<Vec<String>>) {
+    let trimmed = text.trim();
+    match trimmed.strip_prefix("rule:") {
+        Some(rule) => (String::new(), Some(rule.split_whitespace().map(str::to_string).collect())),
+        None => (trimmed.to_lowercase(), None),
+    }
+}
+
+/// SEARCH-06: map the rule conditions onto `FileFilter` (AND only); returns an optional `name~` substring.
+fn apply_rule_query(s: &AppState, filter: &mut lap_core::FileFilter, conds: &[String]) -> Result<Option<String>, String> {
+    let mut name_filter = None;
+    for cond in conds {
+        let cond = cond.as_str();
+        if cond == "flag" || cond == "favorite" {
+            filter.favorites_only = true;
+        } else if let Some(v) = cond.strip_prefix("rating>=") {
+            let n = v.parse::<i64>().map_err(|_| format!("rating 阈值无效: {v}"))?;
+            filter.min_rating = Some(filter.min_rating.unwrap_or(0).max(n));
+        } else if let Some(v) = cond.strip_prefix("rating=") {
+            filter.min_rating = Some(v.parse::<i64>().map_err(|_| format!("rating 阈值无效: {v}"))?);
+        } else if cond.starts_with("rating<=") || cond.starts_with("rating<") || cond.starts_with("rating>") {
+            return Err("rating 仅支持 >= 与 =（下限）".to_string());
+        } else if let Some(v) = cond.strip_prefix("type=") {
+            match v {
+                "image" | "images" => filter.file_kind = Some(1),
+                "raw" => filter.file_kind = Some(2),
+                "video" | "videos" => filter.file_kind = Some(3),
+                other => return Err(format!("type 无效: {other}（image/raw/video）")),
+            }
+        } else if let Some(v) = cond.strip_prefix("tag=") {
+            filter.tag = Some(v.to_string());
+        } else if let Some(v) = cond.strip_prefix("folder=") {
+            let ids: Vec<i64> = s.folder_rows.iter().filter(|r| r.name.eq_ignore_ascii_case(v)).map(|r| r.id).collect();
+            if ids.is_empty() {
+                return Err(format!("未找到文件夹: {v}"));
+            }
+            filter.folder_ids = Some(ids);
+        } else if let Some(v) = cond.strip_prefix("name~") {
+            name_filter = Some(v.to_string());
+        } else if cond.starts_with("name=") {
+            return Err("name 仅支持 name~子串".to_string());
+        } else {
+            return Err(format!("未知条件: {cond}"));
+        }
+    }
+    Ok(name_filter)
+}
+
 fn drag_out_item(state: &AppState, rec_id: i64) -> Option<rune::DragItem> {
     let multi = state.multi_selected.borrow();
     let ids: Vec<i64> = if multi.contains(&rec_id) && multi.len() > 1 {
@@ -4955,6 +5044,14 @@ fn lap_dialog(s: &AppState) -> El {
                 .child(
                     row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
                         .child(text_input(&s.meta_taken_edit, TextStyle::new(12.0, 400.0)).w_full().label("输入拍摄时间").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_taken_edit).key("meta-taken-input").role("dialog-field")),
+                )
+                .child(row().w_full().gap(8.0).center_y()
+                    .child(ui_label("相机型号", 11.0, 500.0, ui_muted()))
+                    .child(row().w(180.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_camera_edit, TextStyle::new(12.0, 400.0)).w_full().label("输入相机型号").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_camera_edit).key("meta-camera-input").role("dialog-field")))
+                    .child(ui_label("镜头型号", 11.0, 500.0, ui_muted()))
+                    .child(row().w(200.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                        .child(text_input(&s.meta_lens_edit, TextStyle::new(12.0, 400.0)).w_full().label("输入镜头型号").color(ui_text()).on_edit(|st: &mut AppState| &mut st.meta_lens_edit).key("meta-lens-input").role("dialog-field")))
                 )
                 .child(ui_label("描述", 11.0, 500.0, ui_muted()))
                 .child(
@@ -5622,6 +5719,15 @@ fn lap_dialog(s: &AppState) -> El {
                             st.dialog.set(0);
                             }
                         }))
+                        .child(lap_pill(format!("dedup-delete-{idx}"), "删除重复项".to_string(), false, {
+                            let members = members.clone();
+                            move |st: &mut AppState, _| {
+                                let extras: Vec<i64> = members.iter().skip(1).copied().collect();
+                                *st.multi_selected.borrow_mut() = extras.into_iter().collect();
+                                st.dialog_permanent_armed.set(false);
+                                st.dialog.set(3);
+                            }
+                        }))
                         .child(lap_pill(format!("dedup-show-{idx}"), "显示".to_string(), false, move |st: &mut AppState, _| {
                             st.custom_filter_ids.replace(Some(members.clone()));
                             st.calendar_day.replace(None);
@@ -5918,8 +6024,30 @@ fn lap_screen_title(mode: u8) -> &'static str {
 
 fn lap_search_view(s: &AppState) -> El {
     let db = s.db_path.borrow().clone();
-    let q = s.search_edit.text.trim().to_lowercase();
-    let ids = if q.is_empty() { Vec::new() } else { lap_core::search_file_ids(&db, &q).unwrap_or_default() };
+    // SEARCH-06: the limited `rule:` DSL applies here too (AND conditions mapped onto FileFilter).
+    let (mut q, rule) = parse_rule_query(&s.search_edit.text);
+    let mut rule_note: Option<String> = None;
+    let ids = if let Some(conds) = &rule {
+        let mut filter = lap_core::FileFilter::default();
+        match apply_rule_query(s, &mut filter, conds) {
+            Ok(name_filter) => {
+                if let Some(name) = name_filter { q = name.to_lowercase(); }
+                rule_note = Some(format!("规则: {} 个条件 (AND)", conds.len()));
+                let query = lap_core::FilesQuery {
+                    offset: 0,
+                    limit: 10_000,
+                    name_contains: if q.is_empty() { None } else { Some(q.clone()) },
+                    filter,
+                    sort: Some("id".to_string()),
+                };
+                SqliteFileQuery::new(&db).query_files(&query).map(|recs| recs.iter().map(|r| r.id).collect::<Vec<i64>>()).unwrap_or_default()
+            }
+            Err(error) => {
+                rule_note = Some(format!("规则错误: {error}"));
+                Vec::new()
+            }
+        }
+    } else if q.is_empty() { Vec::new() } else { lap_core::search_file_ids(&db, &q).unwrap_or_default() };
     let mut view = col().key("search-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(10.0).fill(ui_main());
     let mut bar = row().w_full().gap(8.0).center_y()
         .child(
@@ -6017,7 +6145,10 @@ fn lap_search_view(s: &AppState) -> El {
         bar = bar.child(ui_label(status, 11.0, 400.0, ui_muted()));
     }
     view = view.child(bar);
-    if q.is_empty() {
+    if let Some(note) = &rule_note {
+        view = view.child(ui_label(note.clone(), 12.0, 500.0, ui_accent()));
+    }
+    if q.is_empty() && rule.is_none() {
         return view.child(col().w_full().grow(1.0).center().gap(6.0)
             .child(ui_label("⌕", 32.0, 400.0, ui_muted()))
             .child(ui_label("搜索文件名、标题、描述或标签", 14.0, 500.0, ui_muted())));
@@ -6371,7 +6502,17 @@ fn lap_screen_view(s: &AppState) -> El {
                                 apply_filters(st);
                             }
                         })
-                        .child(ui_label("▣", 18.0, 400.0, ui_accent()))
+                        .child({
+                            // RAIL-01: album cover thumbnail when `albums.cover_file_id` is set (context 设为相册封面).
+                            let cover = lap_core::album_cover(&db, aid).ok().flatten()
+                                .and_then(|cid| lap_core::original_file_path(&db, cid).ok().flatten())
+                                .filter(|path| path.is_file())
+                                .map(|path| s.image_cache.file_scaled(&path, 72.0, 2.0));
+                            match cover {
+                                Some(image) => rune::el().key(format!("album-cover-{aid}")).role("img").size(36.0, 36.0).radius(6.0).clip_rounded(6.0).pixels_fit(image.pixels(), SurfaceFit::Fill),
+                                None => rune::el().size(36.0, 36.0).center().child(ui_label("▣", 18.0, 400.0, ui_accent())),
+                            }
+                        })
                         .child(col().grow(1.0).gap(2.0)
                             .child(ui_label(album.name.clone(), 13.0, 600.0, ui_text()))
                             .child(ui_label(album.path.clone(), 10.0, 400.0, ui_muted())))
@@ -6684,6 +6825,24 @@ fn lap_context_menu(s: &AppState, cid: i64) -> El {
             apply_filters(st);
             *st.external_open_status.borrow_mut() = format!("Refresh: 已重新加载 {} 个文件", st.records.borrow().len());
         }))
+        .child(lap_context_item("context-set-cover", "设为相册封面", move |st: &mut AppState, _tx| {
+            st.context_file.set(None);
+            let db = st.db_path.borrow().clone();
+            let record = st.records.borrow().get(st.selected_file.get()).map(|r| (r.id, r.folder_id, r.name.clone()));
+            let note = match record {
+                Some((fid, folder_id, name)) => match lap_core::folder_album_id(&db, folder_id) {
+                    Ok(album_id) => match lap_core::album_set_cover(&db, album_id, fid) {
+                        Ok(true) => format!("相册封面: 已设为 {name}"),
+                        Ok(false) => "相册封面: 相册不存在".to_string(),
+                        Err(error) => format!("相册封面错误: {error}"),
+                    },
+                    Err(error) => format!("相册封面错误: {error}"),
+                },
+                None => "相册封面: 未选择文件".to_string(),
+            };
+            *st.external_open_status.borrow_mut() = note;
+            refresh_ui_sidebar(st);
+        }))
         .child(lap_context_item("context-add-collection", "添加到合集", move |st: &mut AppState, _tx| {
             st.multi_selected.borrow_mut().clear();
             *st.dialog_result.borrow_mut() = String::new();
@@ -6827,7 +6986,49 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .radius(6.0)
                 .fill(if selected { ui_control() } else { ui_side() })
                 .hover(ui_control())
+                .on_drag(move |state: &mut AppState, drag: &mut rune::Drag, _tx: &mut Tx| {
+                    match drag.phase {
+                        rune::Phase::Down => {
+                            state.folder_drag_id.set(Some(fid));
+                            state.folder_drag_dy.set(0.0);
+                        }
+                        rune::Phase::Move => state.folder_drag_dy.set(drag.dy),
+                        rune::Phase::Up => {
+                            // RAIL-02: drop a folder row onto a neighbour = move it into that folder (Lap folder tree drag/drop).
+                            let dy = state.folder_drag_dy.get();
+                            if dy.abs() >= 12.0 {
+                                let offset = (dy / 25.0).round() as i64;
+                                let rows = state.folder_rows.as_ref().clone();
+                                if let Some(from) = rows.iter().position(|r| r.id == fid) {
+                                    let target = from as i64 + offset;
+                                    if target >= 0 && (target as usize) < rows.len() && target as usize != from {
+                                        let t = &rows[target as usize];
+                                        let db = state.db_path.borrow().clone();
+                                        let album = lap_core::folder_album_id(&db, t.id).unwrap_or(1);
+                                        let parent = lap_core::folder_path(&db, t.id).unwrap_or_default();
+                                        let note = match lap_core::fs_mutation_guard(std::path::Path::new(&parent)) {
+                                            Err(error) => format!("文件夹移动被拒绝: {error}"),
+                                            Ok(()) => match lap_core::FolderOps::move_to(&db, fid, album, &parent) {
+                                                Ok(path) => {
+                                                    refresh_ui_sidebar(state);
+                                                    apply_filters(state);
+                                                    format!("文件夹已移动 → {path}")
+                                                }
+                                                Err(error) => format!("文件夹移动错误: {error}"),
+                                            },
+                                        };
+                                        *state.external_open_status.borrow_mut() = note;
+                                    }
+                                }
+                            }
+                            state.folder_drag_id.set(None);
+                        }
+                    }
+                })
                 .on_press(move |state: &mut AppState, _tx: &mut Tx| {
+                    if state.folder_drag_dy.get().abs() >= 12.0 {
+                        return;
+                    }
                     state.folder_selected.set(Some(fid));
                     apply_filters(state);
                     let _ = save_ui_state(state);
@@ -12215,6 +12416,10 @@ fn main() {
             lib_name_edit: TextEdit::new(String::new()),
             lib_path_edit: TextEdit::new(String::new()),
             lib_edit_id: Cell::new(0),
+            meta_camera_edit: TextEdit::new(String::new()),
+            meta_lens_edit: TextEdit::new(String::new()),
+            folder_drag_id: Cell::new(None),
+            folder_drag_dy: Cell::new(0.0),
             filter_error: RefCell::new(String::new()),
             dedup_groups: RefCell::new(Vec::new()),
             similar_groups: RefCell::new(Vec::new()),
