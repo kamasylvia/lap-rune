@@ -17,7 +17,7 @@ mod ai;
 mod jobs;
 
 use std::cell::{Cell, RefCell};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1450,8 +1450,64 @@ fn setup(s: &mut AppState, waker: Waker) {
 }
 
 struct ViewerVideo {
-    source: PathBuf,
+    key: String,
     player: Player,
+}
+
+fn live_video_id_for(s: &AppState, image_id: i64) -> Option<i64> {
+    s.live_pairs
+        .iter()
+        .find(|(img_id, _)| *img_id == image_id)
+        .map(|(_, video_id)| *video_id)
+}
+
+fn motion_clip_path(record_id: i64, source: &Path) -> PathBuf {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in source.to_string_lossy().as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if let Ok(meta) = std::fs::metadata(source) {
+        hash ^= meta.len();
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    std::env::temp_dir().join(format!("lap-rune-motion-{record_id}-{hash:x}.mp4"))
+}
+
+fn motion_video_len(s: &AppState, record: &FileRecord) -> Option<u64> {
+    if record.file_type != Some(0) && record.file_type != Some(1) {
+        return None;
+    }
+    if let Some(cached) = s.motion_probe.borrow().get(&record.id).copied() {
+        return cached;
+    }
+    let db = s.db_path.borrow().clone();
+    let info = lap_core::original_file_path(&db, record.id)
+        .ok()
+        .flatten()
+        .and_then(|path| {
+            let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+            if ext != "jpg" && ext != "jpeg" {
+                return None;
+            }
+            let bytes = std::fs::read(&path).ok()?;
+            let info = MotionPhotoReader.motion_info(&bytes);
+            info.has_motion.then_some(info.video_len)
+        });
+    s.motion_probe.borrow_mut().insert(record.id, info);
+    info
+}
+
+fn clamp_viewer_pan(pan: (f32, f32), zoom: f32, rotate: i32, box_w: f32, box_h: f32) -> (f32, f32) {
+    let z = zoom.max(1.0);
+    let (rw, rh) = if rotate.rem_euclid(180) == 90 {
+        (box_h, box_w)
+    } else {
+        (box_w, box_h)
+    };
+    let max_x = ((rw * z - box_w) * 0.5).max(0.0);
+    let max_y = ((rh * z - box_h) * 0.5).max(0.0);
+    (pan.0.clamp(-max_x, max_x), pan.1.clamp(-max_y, max_y))
 }
 
 fn probe_video_duration_ms(path: &Path) -> u64 {
@@ -1496,23 +1552,49 @@ fn viewer_video_pause(s: &AppState) {
     }
 }
 
-/// Bind the active viewer's video player to the selected record's real file. Switching
-/// records creates a new Player for that file and resets playback; closing/switching to a
-/// still drops the previous player so no temp clip or wrong asset stays bound.
+/// Bind the active viewer's video player to the selected record: a real video file, an
+/// embedded Motion Photo clip extracted to a per-record temp path, or the paired Live Photo
+/// MOV. Switching sources creates a new Player and resets playback; closing/switching back
+/// to a still drops the previous player so no stale asset stays bound.
 fn sync_viewer_video(s: &AppState, record: Option<&FileRecord>) -> Option<Player> {
     if s.viewer_open.get()
         && let Some(rec) = record
-        && rec.file_type == Some(2)
     {
         let db = s.db_path.borrow().clone();
-        let source = lap_core::original_file_path(&db, rec.id)
-            .ok()
-            .flatten()
-            .filter(|p| p.is_file());
-        if let Some(source) = source {
+        let request: Option<(String, PathBuf)> = if rec.file_type == Some(2) {
+            lap_core::original_file_path(&db, rec.id)
+                .ok()
+                .flatten()
+                .filter(|p| p.is_file())
+                .map(|source| (format!("file:{}", source.display()), source))
+        } else if s.viewer_motion_active.get() && motion_video_len(s, rec).is_some() {
+            lap_core::original_file_path(&db, rec.id)
+                .ok()
+                .flatten()
+                .filter(|p| p.is_file())
+                .and_then(|source| {
+                    let clip = motion_clip_path(rec.id, &source);
+                    if !clip.is_file() {
+                        let bytes = std::fs::read(&source).ok()?;
+                        MotionPhotoReader.extract_to_file(&bytes, &clip).ok()?;
+                    }
+                    Some((format!("motion:{}", rec.id), clip))
+                })
+        } else if s.viewer_live_mode.get()
+            && let Some(video_id) = live_video_id_for(s, rec.id)
+        {
+            lap_core::original_file_path(&db, video_id)
+                .ok()
+                .flatten()
+                .filter(|p| p.is_file())
+                .map(|source| (format!("live:{}:{}", rec.id, video_id), source))
+        } else {
+            None
+        };
+        if let Some((key, source)) = request {
             let mut slot = s.viewer_video.borrow_mut();
-            let source_changed = slot.as_ref().is_none_or(|v| v.source != source);
-            if source_changed {
+            let changed = slot.as_ref().is_none_or(|v| v.key != key);
+            if changed {
                 let source_text = source.to_string_lossy().into_owned();
                 let player = Player::new(MediaSource::from(source_text.as_str()));
                 player.set_muted(s.video_muted.get());
@@ -1523,11 +1605,12 @@ fn sync_viewer_video(s: &AppState, record: Option<&FileRecord>) -> Option<Player
                 }
                 let duration_ms = probe_video_duration_ms(&source);
                 *s.playback.borrow_mut() = lap_core::PlaybackState::new(duration_ms);
-                *slot = Some(ViewerVideo { source, player });
+                *slot = Some(ViewerVideo { key, player });
             }
             return slot.as_ref().map(|v| v.player.clone());
         }
         *s.viewer_video.borrow_mut() = None;
+        *s.playback.borrow_mut() = lap_core::PlaybackState::new(0);
         return None;
     }
     if s.viewer_video.borrow().is_some() {
@@ -2465,6 +2548,13 @@ struct AppState {
     dialog_force_permanent: Cell<bool>,
     clipboard_file_ids: RefCell<Vec<i64>>,
     viewer_original_preview: Cell<bool>,
+    viewer_pan: Cell<(f32, f32)>,
+    viewer_pan_drag_start: Cell<(f32, f32)>,
+    viewer_motion_active: Cell<bool>,
+    viewer_live_mode: Cell<bool>,
+    viewer_record_id: Cell<i64>,
+    motion_probe: RefCell<std::collections::HashMap<i64, Option<u64>>>,
+    hdr_cache: RefCell<std::collections::HashMap<i64, Option<rune::Pixels>>>,
     settings_db_edit: TextEdit,
     settings_cache_edit: TextEdit,
     viewer_zoom: Cell<f32>,
@@ -5376,71 +5466,102 @@ fn lap_navigator(s: &AppState, index: usize, record: &FileRecord) -> El {
     panel
 }
 
+fn image_hdr_bits(path: &Path) -> Option<u8> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 32];
+    let read = file.read(&mut header).ok()?;
+    let (_, _, bits, _) = lap_core::png_header(&header[..read])?;
+    (bits > 8).then_some(bits)
+}
+
+fn viewer_decode_limits() -> rune::ImageLimits {
+    rune::ImageLimits::new()
+        .with_max_source_side(16_384)
+        .with_max_source_pixels(200_000_000)
+        .with_max_source_alloc(256 * 1024 * 1024)
+}
+
+fn hdr_tone_map_pixels(path: &Path) -> Option<rune::Pixels> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 32];
+    let read = file.read(&mut header).ok()?;
+    let (width, height, bits, _) = lap_core::png_header(&header[..read])?;
+    if bits <= 8 || width == 0 || height == 0 {
+        return None;
+    }
+    let ffmpeg = resource_ffmpeg(false);
+    let output = std::process::Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb48le", "pipe:1"])
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.len() < 6 {
+        return None;
+    }
+    let rgb = lap_core::tone_map_rgb48le(&output.stdout);
+    let pixels = width as usize * height as usize;
+    if rgb.len() != pixels * 3 {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    for px in rgb.chunks_exact(3) {
+        rgba.extend_from_slice(px);
+        rgba.push(255);
+    }
+    Some(rune::Pixels::from_rgba(width, height, rgba))
+}
+
 fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f32) -> (El, String) {
     let db = s.db_path.borrow().clone();
     let raw_source = settings_extra_value(s, "raw_preview_source").parse::<usize>().unwrap_or(0).min(2);
-    if raw_source == 0 && record.file_type != Some(2) && record.file_type != Some(3) && s.viewer_original_preview.get() {
-        return (lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit), "缩略图(嵌入预览)".to_string());
+    if record.file_type == Some(3) {
+        if !s.viewer_original_preview.get() || raw_source == 0 {
+            return (lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit), "缩略图(嵌入预览)".to_string());
+        }
+        // VIEW-13: real camera RAW (file_type 3) decodes through lap-rune's LibRaw proxy, cached per record.
+        if let Ok(Some(path)) = lap_core::original_file_path(&db, record.id) {
+            let mut cache = s.original_cache.borrow_mut();
+            let loaded = cache.entry(record.id + 20_000_000).or_insert_with(|| {
+                let bytes = lap_rune::t_libraw::get_raw_thumbnail(
+                    &path.to_string_lossy(),
+                    1600,
+                    lap_rune::t_raw_display::RawDisplayOptions::rendered_bright(),
+                )
+                .ok()
+                .flatten()?;
+                let bytes: std::sync::Arc<[u8]> = bytes.into();
+                Some(s.image_cache.load_scaled(bytes, 1600.0, 2.0))
+            });
+            if let Some(image) = loaded {
+                let mut e = rune::el().w(w).h(h).role("img");
+                e = e.pixels_fit(image.pixels(), SurfaceFit::Fit);
+                return (e, format!("RAW 解码预览(1600px) ← {}", path.display()));
+            }
+        }
+        return (lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit), "缩略图(RAW解码失败)".to_string());
     }
-    // VIEW-13: real camera RAW (file_type 3) decodes through lap-rune's LibRaw proxy, cached per record.
-    if record.file_type == Some(3)
+    if !s.viewer_original_preview.get() {
+        return (lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit), "缩略图(原图预览已关闭)".to_string());
+    }
+    if record.file_type != Some(2)
         && let Ok(Some(path)) = lap_core::original_file_path(&db, record.id)
     {
-        let mut cache = s.original_cache.borrow_mut();
-        let loaded = cache.entry(record.id + 20_000_000).or_insert_with(|| {
-            let bytes = lap_rune::t_libraw::get_raw_thumbnail(
-                &path.to_string_lossy(),
-                1600,
-                lap_rune::t_raw_display::RawDisplayOptions::rendered_bright(),
-            )
-            .ok()
-            .flatten()?;
-            let bytes: std::sync::Arc<[u8]> = bytes.into();
-            Some(s.image_cache.load_scaled(bytes, 1600.0, 2.0))
-        });
-        if let Some(image) = loaded {
-            let mut e = rune::el().w(w).h(h).role("img");
-            e = e.pixels_fit(image.pixels(), SurfaceFit::Fit);
-            return (e, format!("RAW 解码预览(1600px) ← {}", path.display()));
+        if let Some(bits) = image_hdr_bits(&path) {
+            let mut cache = s.hdr_cache.borrow_mut();
+            let loaded = cache.entry(record.id).or_insert_with(|| hdr_tone_map_pixels(&path));
+            if let Some(pixels) = loaded {
+                let mut e = rune::el().w(w).h(h).role("img");
+                e = e.pixels_fit(pixels, SurfaceFit::Fit);
+                return (e, format!("HDR {bits}-bit tone-map(原图) ← {}", path.display()));
+            }
         }
-    }
-    if let Ok(Some(path)) = lap_core::original_file_path(&db, record.id)
-        && record.file_type != Some(2)
-        && record.file_type != Some(3)
-        && s.viewer_original_preview.get()
-    {
-        let mut cache = s.original_cache.borrow_mut();
-        let cache_key = if raw_source == 2 { record.id + 10_000_000 } else { record.id };
-        let loaded = cache.entry(cache_key).or_insert_with(|| {
-            let mut hash: u64 = 0xcbf29ce484222325;
-            for b in path.to_string_lossy().as_bytes() {
-                hash ^= *b as u64;
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-            let suffix = if raw_source == 2 { "-bright" } else { "" };
-            let preview = std::env::temp_dir().join(format!("lap-rune-preview-{}-{hash:x}{suffix}.jpg", record.id));
-            if !preview.is_file() {
-                let ffmpeg = resource_ffmpeg(false).to_string_lossy().into_owned();
-                let vf = if raw_source == 2 { "scale=1600:-1:flags=fast_bilinear,eq=brightness=0.18:contrast=1.08" } else { "scale=1600:-1:flags=fast_bilinear" };
-                let _ = std::process::Command::new(ffmpeg)
-                    .args(["-y", "-loglevel", "error", "-i", &path.to_string_lossy(), "-vf", vf, "-frames:v", "1", "-q:v", "2", &preview.to_string_lossy()])
-                    .output();
-            }
-            if preview.is_file() {
-                return Some(s.image_cache.file_scaled(&preview, 800.0, 2.0));
-            }
-            None
-        });
-        if let Some(image) = loaded {
-            let label = if raw_source == 2 {
-                format!("提亮预览(1600px) ← {}", path.display())
-            } else {
-                format!("原图解码(1600px) ← {}", path.display())
-            };
-            let mut e = rune::el().w(w).h(h).role("img");
-            e = e.pixels_fit(image.pixels(), SurfaceFit::Fit);
-            return (e, label);
-        }
+        let image = s.image_cache.file_scaled_with_limits(&path, 1520.0, 2.0, viewer_decode_limits());
+        let mut e = rune::el().w(w).h(h).role("img");
+        e = e.pixels_fit(image.pixels(), SurfaceFit::Fit);
+        let source_side = record.width.unwrap_or(0).max(record.height.unwrap_or(0));
+        let px = if source_side > 0 { source_side.min(3040) } else { 3040 };
+        return (e, format!("原图解码({px}px) ← {}", path.display()));
     }
     let label = if s.viewer_original_preview.get() { "缩略图(原图解码失败)" } else { "缩略图(原图预览已关闭)" }.to_string();
     (lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit), label)
@@ -7603,6 +7724,12 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let sidebar_text = s.sidebar.borrow().clone();
     let selected_file = s.selected_file.get();
     let viewer_open = s.viewer_open.get();
+    if !viewer_open {
+        s.viewer_record_id.set(-1);
+        s.viewer_pan.set((0.0, 0.0));
+        s.viewer_motion_active.set(false);
+        s.viewer_live_mode.set(false);
+    }
     if !viewer_open && s.viewer_video.borrow().is_some() {
         *s.viewer_video.borrow_mut() = None;
         s.video_autoplay_id.set(0);
@@ -8162,6 +8289,23 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         lap_screen_view(s)
     } else if viewer_open {
         let selected_record = s.records.borrow().get(selected_file.min(s.records.borrow().len().saturating_sub(1))).cloned();
+        let current_record_id = selected_record.as_ref().map(|r| r.id).unwrap_or(-1);
+        if s.viewer_record_id.get() != current_record_id {
+            s.viewer_record_id.set(current_record_id);
+            s.viewer_pan.set((0.0, 0.0));
+            s.viewer_motion_active.set(false);
+            s.viewer_live_mode.set(false);
+            s.video_autoplay_id.set(0);
+        }
+        let is_video_record = selected_record.as_ref().is_some_and(|r| r.file_type == Some(2));
+        let motion_available = selected_record.as_ref().is_some_and(|r| motion_video_len(s, r).is_some());
+        let live_video_id = selected_record
+            .as_ref()
+            .filter(|r| r.file_type != Some(2))
+            .and_then(|r| live_video_id_for(s, r.id));
+        let show_video = is_video_record
+            || (motion_available && s.viewer_motion_active.get())
+            || (live_video_id.is_some() && s.viewer_live_mode.get());
         let video_player = sync_viewer_video(s, selected_record.as_ref());
         let mut canvas = col()
             .key("viewer-canvas")
@@ -8198,8 +8342,15 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         let mut caption_source = String::new();
         if let Some(record) = &selected_record {
             let idx = selected_file.min(s.thumb_paths.borrow().len().saturating_sub(1));
-            let mut source_label = String::new();
-            if record.file_type == Some(2) {
+            let source_label: String;
+            if show_video {
+                source_label = if is_video_record {
+                    format!("视频播放 ← {}", record.name)
+                } else if motion_available && s.viewer_motion_active.get() {
+                    format!("Motion Photo 动态片段 ← {}", record.name)
+                } else {
+                    format!("Live Photo 动态片段 ← {}", record.name)
+                };
                 // Lap `autoPlayVideo`: start once per record so Space can still pause it.
                 if settings_extra_value(s, "auto_play_video") != "false" && s.video_autoplay_id.get() != record.id {
                     s.video_autoplay_id.set(record.id);
@@ -8263,6 +8414,16 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     p = p.pixels_fit(poster.pixels(), SurfaceFit::Fit);
                     canvas = canvas.child(p);
                 }
+                if !is_video_record {
+                    let aux = row().key("viewer-aux-controls").gap(8.0).center_y()
+                        .child(ui_label(if motion_available && s.viewer_motion_active.get() { "Motion Photo" } else { "Live Photo" }, 10.5, 500.0, ui_muted()))
+                        .child(lap_pill("viewer-aux-still", "静图".to_string(), false, |st: &mut AppState, _| {
+                            st.viewer_motion_active.set(false);
+                            st.viewer_live_mode.set(false);
+                            st.video_autoplay_id.set(0);
+                        }));
+                    canvas = canvas.child(aux);
+                }
             } else {
                 let compare: Vec<(usize, i64)> = {
                     let multi = s.multi_selected.borrow();
@@ -8303,14 +8464,66 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 let (mut img, label) = viewer_image_el(s, record, idx, box_w, box_h);
                 // Viewer image intentionally has no drag_out: image drags inside the viewer don't
                 // have a valid AppKit dragging session source and intermittently panic in rune-objc.
-                // Grid tiles keep drag_out for OS export.
+                // Grid tiles keep drag_out for OS export. Pan is handled by the viewport's own
+                // on_drag and clamped to the scaled image bounds.
+                let zoom = s.viewer_zoom.get();
+                let rotate = s.viewer_rotate.get();
+                let pan = clamp_viewer_pan(s.viewer_pan.get(), zoom, rotate, box_w, box_h);
+                s.viewer_pan.set(pan);
+                let rad = (rotate as f32).to_radians();
+                img = img.label(label.clone()).on_drag(move |state: &mut AppState, drag: &mut rune::Drag, _tx: &mut Tx| {
+                    match drag.phase {
+                        rune::Phase::Down => {
+                            state.viewer_pan_drag_start.set(state.viewer_pan.get());
+                        }
+                        rune::Phase::Move => {
+                            let start = state.viewer_pan_drag_start.get();
+                            let next = (start.0 + drag.dx, start.1 + drag.dy);
+                            let clamped = clamp_viewer_pan(next, state.viewer_zoom.get(), state.viewer_rotate.get(), box_w, box_h);
+                            state.viewer_pan.set(clamped);
+                        }
+                        rune::Phase::Up => {}
+                    }
+                });
+                let slide_dx = if let Some((dx, alpha)) = slide_transition_fx(s, box_w) {
+                    img = img.group_opacity(alpha, alpha);
+                    dx
+                } else {
+                    0.0
+                };
                 img = img
-                    .scale(s.viewer_zoom.get())
-                    .rotate((s.viewer_rotate.get() as f32).to_radians());
-                if let Some((dx, alpha)) = slide_transition_fx(s, box_w) {
-                    img = img.group_opacity(alpha, alpha).transform_matrix([1.0, 0.0, 0.0, 1.0, dx, 0.0]);
+                    .scale(zoom)
+                    .rotate(rad)
+                    .absolute(pan.0 + slide_dx, pan.1);
+                let viewport = rune::el()
+                    .key("viewer-viewport")
+                    .role("viewer-viewport")
+                    .label(label.clone())
+                    .w(box_w)
+                    .h(box_h)
+                    .clip_rounded(0.0)
+                    .child(img);
+                canvas = canvas.child(viewport);
+                if motion_available || live_video_id.is_some() {
+                    let mut aux = row().key("viewer-aux-controls").gap(8.0).center_y();
+                    if motion_available {
+                        aux = aux.child(ui_label("Motion Photo", 10.5, 500.0, ui_muted()));
+                        aux = aux.child(lap_pill("viewer-motion-play", "▶ 动态照片".to_string(), false, |st: &mut AppState, _| {
+                            st.viewer_motion_active.set(true);
+                            st.viewer_live_mode.set(false);
+                            st.video_autoplay_id.set(0);
+                        }));
+                    }
+                    if live_video_id.is_some() {
+                        aux = aux.child(ui_label("Live Photo", 10.5, 500.0, ui_muted()));
+                        aux = aux.child(lap_pill("viewer-live-play", "▶ Live 视频".to_string(), false, |st: &mut AppState, _| {
+                            st.viewer_live_mode.set(true);
+                            st.viewer_motion_active.set(false);
+                            st.video_autoplay_id.set(0);
+                        }));
+                    }
+                    canvas = canvas.child(aux);
                 }
-                canvas = canvas.child(img);
                 source_label = label;
                 }
             }
@@ -8331,6 +8544,8 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             stage = stage.child(
                 row()
                     .key("viewer-caption-strip")
+                    .role("viewer-caption")
+                    .label(format!("{caption_primary} | {caption_source}"))
                     .w_full()
                     .px(14.0)
                     .py(6.0)
@@ -13112,6 +13327,13 @@ fn main() {
             dialog_force_permanent: Cell::new(false),
             clipboard_file_ids: RefCell::new(Vec::new()),
             viewer_original_preview: Cell::new(viewer_original_default),
+            viewer_pan: Cell::new((0.0, 0.0)),
+            viewer_pan_drag_start: Cell::new((0.0, 0.0)),
+            viewer_motion_active: Cell::new(false),
+            viewer_live_mode: Cell::new(false),
+            viewer_record_id: Cell::new(-1),
+            motion_probe: RefCell::new(std::collections::HashMap::new()),
+            hdr_cache: RefCell::new(std::collections::HashMap::new()),
             settings_db_edit: TextEdit::new(settings_db_init),
             settings_cache_edit: TextEdit::new(settings_cache_init),
             viewer_zoom: Cell::new(saved_zoom),
