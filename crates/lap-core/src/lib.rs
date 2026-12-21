@@ -4282,6 +4282,90 @@ pub fn original_file_path(db_path: &std::path::Path, file_id: i64) -> Result<Opt
     }
 }
 
+/// Outcome of [`refresh_file_info`]: ids visited, rows whose on-disk metadata changed, files missing on disk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RefreshInfoOutcome {
+    pub files: usize,
+    pub updated: usize,
+    pub missing: usize,
+}
+
+/// Lap `RefreshFileInfoDialog` backend: re-read on-disk metadata for known file ids
+/// (size, mtime, dimensions, EXIF make/model/taken date, sidecar rating) and update
+/// `afiles` rows that changed. Files missing on disk are counted, never removed.
+pub fn refresh_file_info(db_path: &std::path::Path, file_ids: &[i64]) -> Result<RefreshInfoOutcome, String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| format!("open writable {}: {e}", db_path.display()))?;
+    let mut outcome = RefreshInfoOutcome::default();
+    let now = now_unix_secs();
+    for &file_id in file_ids {
+        let row = conn.query_row(
+            "SELECT f.path, a.name FROM afiles a JOIN afolders f ON f.id = a.folder_id WHERE a.id = ?1",
+            [file_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        );
+        let Ok((dir, name)) = row else { continue };
+        let path = std::path::Path::new(&dir).join(&name);
+        outcome.files += 1;
+        let Ok(meta) = std::fs::metadata(&path) else {
+            outcome.missing += 1;
+            continue;
+        };
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_video = matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "avi" | "mkv" | "mts" | "m2ts");
+        let (width, height) = if is_video {
+            (None, None)
+        } else {
+            image::image_dimensions(&path).map(|(w, h)| (Some(w as i64), Some(h as i64))).unwrap_or((None, None))
+        };
+        let (e_make, e_model, _e_date_time, taken_date) = probe_exif_basic(&path, is_video);
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let size = meta.len() as i64;
+        let (old_size, old_modified, old_w, old_h, old_taken): (Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT size, modified_at, width, height, taken_date FROM afiles WHERE id = ?1",
+                [file_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(|e| format!("file {file_id}: {e}"))?;
+        if old_size == Some(size) && old_modified == Some(modified) && old_w == width && old_h == height && old_taken == taken_date {
+            continue;
+        }
+        let mut sets = vec!["size = ?1".to_string(), "modified_at = ?2".to_string(), "width = ?3".to_string(), "height = ?4".to_string(), "taken_date = ?5".to_string()];
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(size), Box::new(modified), Box::new(width), Box::new(height), Box::new(taken_date)];
+        let mut next = 6;
+        for (col, val) in [("e_make", e_make), ("e_model", e_model)] {
+            if has_column(&conn, "afiles", col) {
+                sets.push(format!("{col} = ?{next}"));
+                params.push(Box::new(val));
+                next += 1;
+            }
+        }
+        if has_column(&conn, "afiles", "last_scan_time") {
+            sets.push(format!("last_scan_time = ?{next}"));
+            params.push(Box::new(Some(now)));
+            next += 1;
+        }
+        sets.push(format!("id = ?{next}"));
+        params.push(Box::new(file_id));
+        let sql = format!("UPDATE afiles SET {} WHERE {}", sets[..sets.len() - 1].join(", "), sets[sets.len() - 1]);
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let changed = stmt
+            .execute(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())))
+            .map_err(|e| format!("file {file_id}: {e}"))?;
+        drop(stmt);
+        if changed == 0 {
+            return Err(format!("file {file_id}: update matched no row"));
+        }
+        outcome.updated += 1;
+    }
+    Ok(outcome)
+}
+
 pub fn set_file_favorite(db_path: &std::path::Path, file_id: i64, fav: bool) -> Result<bool, String> {
     let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
     let changed = conn.execute("UPDATE afiles SET is_favorite=?1 WHERE id=?2", rusqlite::params![fav as i64, file_id]).map_err(|e| e.to_string())?;
@@ -4989,6 +5073,40 @@ fn parse_exif_datetime(text: &str) -> Option<i64> {
     Some(days * 86400 + hh as i64 * 3600 + mm as i64 * 60 + ss as i64)
 }
 
+/// Make / model / raw EXIF date string / parsed taken date from the container EXIF
+/// (`None`s for videos or unreadable files).
+fn probe_exif_basic(path: &std::path::Path, is_video: bool) -> (Option<String>, Option<String>, Option<String>, Option<i64>) {
+    let mut e_make: Option<String> = None;
+    let mut e_model: Option<String> = None;
+    let mut e_date_time: Option<String> = None;
+    let mut taken_date: Option<i64> = None;
+    if is_video {
+        return (e_make, e_model, e_date_time, taken_date);
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return (e_make, e_model, e_date_time, taken_date);
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) else {
+        return (e_make, e_model, e_date_time, taken_date);
+    };
+    for field in exif_data.fields() {
+        let value = field.display_value().to_string();
+        match field.tag {
+            exif::Tag::Make => e_make = Some(value.trim_matches('"').to_string()),
+            exif::Tag::Model => e_model = Some(value.trim_matches('"').to_string()),
+            exif::Tag::DateTimeOriginal | exif::Tag::DateTime => {
+                if e_date_time.is_none() {
+                    e_date_time = Some(value.trim_matches('"').to_string());
+                    taken_date = parse_exif_datetime(e_date_time.as_deref().unwrap_or(""));
+                }
+            }
+            _ => {}
+        }
+    }
+    (e_make, e_model, e_date_time, taken_date)
+}
+
 fn sidecar_rating(image: &std::path::Path) -> Option<i64> {
     let body = std::fs::read_to_string(image.with_extension("xmp")).ok()?;
     let start = body.find("xmp:Rating=\"")? + "xmp:Rating=\"".len();
@@ -5213,31 +5331,7 @@ where
                 Err(_) => (None, None),
             }
         };
-        let mut e_make: Option<String> = None;
-        let mut e_model: Option<String> = None;
-        let mut e_date_time: Option<String> = None;
-        let mut taken_date: Option<i64> = None;
-        if !is_video {
-            if let Ok(file) = std::fs::File::open(&path) {
-                let mut reader = std::io::BufReader::new(file);
-                if let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) {
-                    for field in exif_data.fields() {
-                        let value = field.display_value().to_string();
-                        match field.tag {
-                            exif::Tag::Make => e_make = Some(value.trim_matches('"').to_string()),
-                            exif::Tag::Model => e_model = Some(value.trim_matches('"').to_string()),
-                            exif::Tag::DateTimeOriginal | exif::Tag::DateTime => {
-                                if e_date_time.is_none() {
-                                    e_date_time = Some(value.trim_matches('"').to_string());
-                                    taken_date = parse_exif_datetime(e_date_time.as_deref().unwrap_or(""));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
+        let (e_make, e_model, e_date_time, taken_date) = probe_exif_basic(&path, is_video);
         let rating = sidecar_rating(&path);
         let mut cols = vec!["folder_id", "name", "size"];
         let mut vals: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(folder_id), Box::new(name.clone()), Box::new(meta.len() as i64)];

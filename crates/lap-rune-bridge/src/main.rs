@@ -1908,7 +1908,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             "B" => {
-                s.view_background.set((s.view_background.get() + 1) % 5);
+                s.view_background.set((s.view_background.get() + 1) % 6);
                 let _ = save_ui_state(s);
                 return true;
             }
@@ -2039,7 +2039,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             "B" => {
-                s.view_background.set((s.view_background.get() + 1) % 5);
+                s.view_background.set((s.view_background.get() + 1) % 6);
                 let _ = save_ui_state(s);
                 return true;
             }
@@ -2308,6 +2308,8 @@ struct AppState {
     batch_numbering: Cell<bool>,
     batch_policy_index: Cell<u8>,
     batch_preview: RefCell<Vec<(i64, String, String, bool)>>,
+    /// DLG-14 refresh job: re-reads on-disk metadata off the UI thread.
+    refresh_job: RefCell<Option<std::thread::JoinHandle<Result<lap_core::RefreshInfoOutcome, String>>>>,
     hover_file: Cell<Option<i64>>,
     grid_layout_cache: RefCell<Option<(u64, GridLayout)>>,
     viewer_wheel_accum: Cell<f32>,
@@ -4164,6 +4166,12 @@ fn add_selected_to_collection(s: &mut AppState) {
     if ids.is_empty() { return; }
     let db = s.db_path.borrow().clone();
     let needle = s.collection_filter_edit.text.trim().to_string();
+    if needle.is_empty() {
+        // Lap `AddToCollectionDialog` (DLG-06): no collection typed -> dedicated picker dialog.
+        *s.dialog_result.borrow_mut() = String::new();
+        s.dialog.set(20);
+        return;
+    }
     let mut target: Option<(i64, String)> = None;
     for line in s.sidebar.borrow().lines() {
         if let Some(rest) = line.strip_prefix("Collection [")
@@ -4171,7 +4179,7 @@ fn add_selected_to_collection(s: &mut AppState) {
         {
             let name = tail.split(" — ").next().unwrap_or(tail).trim().to_string();
             if let Ok(cid) = id.trim().parse::<i64>()
-                && (needle.is_empty() || name == needle)
+                && name == needle
             {
                 target = Some((cid, name));
                 break;
@@ -4187,8 +4195,35 @@ fn add_selected_to_collection(s: &mut AppState) {
             *s.external_open_status.borrow_mut() = status.clone();
             *s.search_status.borrow_mut() = status;
         }
-        None => s.dialog.set(5),
+        None => {
+            *s.dialog_result.borrow_mut() = String::new();
+            s.dialog.set(20);
+        }
     }
+}
+
+/// Files a refresh covers: the multi-selection, else the current record, else every visible record.
+fn refresh_info_ids(s: &AppState) -> Vec<i64> {
+    let mut ids = lap_bulk_ids(s);
+    if ids.is_empty() {
+        ids = s.records.borrow().iter().map(|r| r.id).collect();
+    }
+    ids
+}
+
+/// DLG-14: start the off-thread metadata refresh for [`refresh_info_ids`].
+fn start_refresh_info(state: &mut AppState) {
+    if state.refresh_job.borrow().is_some() {
+        return;
+    }
+    let ids = refresh_info_ids(state);
+    if ids.is_empty() {
+        *state.dialog_result.borrow_mut() = "没有可刷新的文件".to_string();
+        return;
+    }
+    let db = state.db_path.borrow().clone();
+    *state.dialog_result.borrow_mut() = format!("正在刷新 {} 个文件…", ids.len());
+    *state.refresh_job.borrow_mut() = Some(std::thread::spawn(move || lap_core::refresh_file_info(&db, &ids)));
 }
 
 fn drag_out_item(state: &AppState, rec_id: i64) -> Option<rune::DragItem> {
@@ -5174,6 +5209,11 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(row().w_full().gap(6.0).center_y()
                             .child(lap_pill("settings-cache-clean", "清理未使用缓存".to_string(), false, |st: &mut AppState, _| {
                                 st.dialog.set(16);
+                            }))
+                            .child(lap_pill("settings-refresh-info", "刷新文件信息".to_string(), false, |st: &mut AppState, _| {
+                                st.multi_selected.borrow_mut().clear();
+                                *st.dialog_result.borrow_mut() = String::new();
+                                st.dialog.set(21);
                             })))
                         .child(ui_label("数据备份 / 恢复（目录操作，沙箱内执行）", 11.0, 700.0, ui_muted()))
                         .child(row().w_full().gap(6.0).center_y()
@@ -5296,6 +5336,71 @@ fn lap_dialog(s: &AppState) -> El {
                             *st.dialog_result.borrow_mut() = "状态栏字段: 已恢复默认".to_string();
                             let _ = save_ui_state(st);
                         }))),
+            )
+        }
+        20 => {
+            let ids = lap_bulk_ids(s);
+            let db = s.db_path.borrow().clone();
+            let selected_in: std::collections::HashMap<i64, u64> =
+                lap_core::collection_selection_counts(&db, &ids).unwrap_or_default().into_iter().collect();
+            let mut list = col().w_full().gap(4.0);
+            let collections = lap_core::collection_counts(&db).unwrap_or_default();
+            if collections.is_empty() {
+                list = list.child(ui_label("还没有合集：输入名称后点「新建并添加」。", 11.5, 400.0, ui_muted()));
+            }
+            for (cid, name, count) in collections {
+                let inside = selected_in.get(&cid).copied().unwrap_or(0);
+                let label: &'static str = if inside == 0 { "添加" } else if inside == ids.len() as u64 { "移除" } else { "补齐" };
+                list = list.child(
+                    row().key(format!("collection-row-{cid}")).w_full().h(30.0).px(8.0).center_y().gap(8.0).radius(8.0).fill(ui_control())
+                        .child(ui_label(format!("{name} · {count} 个文件{}", if inside > 0 { format!(" · 已含 {inside}") } else { String::new() }), 11.5, 400.0, ui_text()))
+                        .child(rune::el().grow(1.0))
+                        .child(lap_pill(format!("collection-toggle-{cid}"), label.to_string(), inside > 0, move |st: &mut AppState, _| {
+                            let ids = lap_bulk_ids(st);
+                            let db = st.db_path.borrow().clone();
+                            let removing = label == "移除";
+                            let result = if removing { lap_core::collection_remove_files(&db, cid, &ids) } else { lap_core::collection_add_files(&db, cid, &ids) };
+                            *st.dialog_result.borrow_mut() = match result {
+                                Ok(n) => format!("{}「{name}」: {n} 个文件", if removing { "已移出" } else { "已加入" }),
+                                Err(error) => format!("合集错误: {error}"),
+                            };
+                        })),
+                );
+            }
+            (
+                "添加到合集",
+                col().gap(10.0)
+                    .child(ui_label(format!("已选 {} 个文件（多选 ⌘A / ⇧点选；未多选时为当前文件）", ids.len()), 11.0, 500.0, ui_muted()))
+                    .child(list)
+                    .child(ui_label("新合集", 11.0, 500.0, ui_muted()))
+                    .child(
+                        row().w_full().gap(8.0).center_y()
+                            .child(row().grow(1.0).h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                                .child(text_input(&s.collection_name_edit, TextStyle::new(12.0, 400.0)).w_full().label("新合集名称").color(ui_text()).on_edit(|st: &mut AppState| &mut st.collection_name_edit).key("collection-name-input").role("dialog-field")))
+                            .child(lap_pill("collection-create-add", "新建并添加".to_string(), false, |st: &mut AppState, _| {
+                                let name = st.collection_name_edit.text.trim().to_string();
+                                let ids = lap_bulk_ids(st);
+                                let db = st.db_path.borrow().clone();
+                                *st.dialog_result.borrow_mut() = if name.is_empty() {
+                                    "请输入合集名称".to_string()
+                                } else {
+                                    match lap_core::collection_create(&db, &name).and_then(|cid| lap_core::collection_add_files(&db, cid, &ids).map(|n| (cid, n))) {
+                                        Ok((cid, n)) => format!("已新建合集「{name}」(id={cid}) 并加入 {n} 个文件"),
+                                        Err(error) => format!("合集错误: {error}"),
+                                    }
+                                };
+                            })),
+                    ),
+            )
+        }
+        21 => {
+            let ids = refresh_info_ids(s);
+            (
+                "刷新文件信息",
+                col().gap(10.0)
+                    .child(ui_label("重新读取磁盘上的文件元数据（大小、修改时间、尺寸、EXIF 相机/日期、侧车评分）并更新数据库；磁盘上已不存在的文件只计数，不删除。", 11.5, 400.0, ui_text()))
+                    .child(ui_label(format!("范围：{} 个文件（多选或当前文件；无选择时为当前列表全部）", ids.len()), 11.0, 500.0, ui_muted()))
+                    .child(ui_label(if s.refresh_job.borrow().is_some() { "正在刷新…" } else { "" }, 11.0, 400.0, ui_muted())),
             )
         }
         19 => {
@@ -5431,6 +5536,12 @@ fn lap_dialog(s: &AppState) -> El {
             st.dialog.set(4);
         }),
         19 => lap_dialog_button("dialog-confirm", "应用重命名", true, |st: &mut AppState, _| run_batch_rename(st)),
+        20 => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| {
+            st.dialog.set(0);
+            refresh_ui_sidebar(st);
+            apply_filters(st);
+        }),
+        21 => lap_dialog_button("dialog-confirm", "开始刷新", true, |st: &mut AppState, _| start_refresh_info(st)),
         16 => lap_dialog_button("dialog-confirm", "清理", true, |st: &mut AppState, _| {
             let db = st.db_path.borrow().clone();
             let root = state_cache_root(st);
@@ -6206,6 +6317,16 @@ fn lap_context_menu(s: &AppState, cid: i64) -> El {
             st.context_file.set(None);
             apply_filters(st);
             *st.external_open_status.borrow_mut() = format!("Refresh: 已重新加载 {} 个文件", st.records.borrow().len());
+        }))
+        .child(lap_context_item("context-add-collection", "添加到合集", move |st: &mut AppState, _tx| {
+            st.multi_selected.borrow_mut().clear();
+            *st.dialog_result.borrow_mut() = String::new();
+            st.dialog.set(20);
+        }))
+        .child(lap_context_item("context-refresh-info", "刷新文件信息", move |st: &mut AppState, _tx| {
+            st.multi_selected.borrow_mut().clear();
+            *st.dialog_result.borrow_mut() = String::new();
+            st.dialog.set(21);
         }))
         .child(lap_context_item("context-delete", "移到回收站", move |st: &mut AppState, _tx| {
             st.selected_file.set(idx);
@@ -7214,7 +7335,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         shell = shell.child(info);
     }
     let dlg = s.dialog.get();
-    if (1..=7).contains(&dlg) || dlg == 16 || dlg == 17 || dlg == 18 || dlg == 19 {
+    if (1..=7).contains(&dlg) || (16..=21).contains(&dlg) {
         col()
             .key("lap-root")
             .w_full()
@@ -8517,6 +8638,16 @@ fn slide_transition_fx(s: &AppState, box_w: f32) -> Option<(f32, f32)> {
 
 fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
     s.clock_now.set(clock);
+    let refresh_done = s.refresh_job.borrow().as_ref().is_some_and(|h| h.is_finished());
+    if refresh_done && let Some(handle) = s.refresh_job.borrow_mut().take() {
+        let result = handle.join().unwrap_or_else(|_| Err("刷新线程异常退出".to_string()));
+        *s.dialog_result.borrow_mut() = match result {
+            Ok(o) => format!("刷新完成: {} 个文件 · {} 个已更新 · {} 个缺失", o.files, o.updated, o.missing),
+            Err(error) => format!("刷新错误: {error}"),
+        };
+        apply_filters(s);
+        return true;
+    }
     if s.grid_size_save_at.get() > 0.0 && clock >= s.grid_size_save_at.get() {
         s.grid_size_save_at.set(0.0);
         let _ = save_ui_state(s);
@@ -11692,6 +11823,7 @@ fn main() {
             batch_numbering: Cell::new(false),
             batch_policy_index: Cell::new(0),
             batch_preview: RefCell::new(Vec::new()),
+            refresh_job: RefCell::new(None),
             hover_file: Cell::new(None),
             grid_layout_cache: RefCell::new(None),
             viewer_wheel_accum: Cell::new(0.0),
