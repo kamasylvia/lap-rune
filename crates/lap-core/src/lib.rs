@@ -13,6 +13,54 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+mod schema;
+
+/// Create an empty Lap-compatible catalog for Lap Rune's own isolated default library.
+pub fn initialize_empty_library_db(db_path: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create library dir {}: {e}", parent.display()))?;
+    }
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    conn.execute_batch(schema::EMPTY_LIBRARY_SCHEMA)
+        .map_err(|e| format!("initialize schema {}: {e}", db_path.display()))?;
+    Ok(())
+}
+
+/// Copy a library database without opening the source for writing (used for explicit
+/// import/copy of an official Lap catalog into Lap Rune's own data directory).
+pub fn copy_library_db_readonly(
+    source: &std::path::Path,
+    dest: &std::path::Path,
+) -> Result<(), String> {
+    if !source.is_file() {
+        return Err(format!("source library not found: {}", source.display()));
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create copy dir {}: {e}", parent.display()))?;
+    }
+    let tmp = dest.with_extension(format!("db.tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let src_conn = rusqlite::Connection::open_with_flags(
+        source,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open source readonly {}: {e}", source.display()))?;
+    let mut dst_conn = rusqlite::Connection::open(&tmp)
+        .map_err(|e| format!("open copy {}: {e}", tmp.display()))?;
+    let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
+        .map_err(|e| format!("start backup: {e}"))?;
+    backup
+        .run_to_completion(256, std::time::Duration::from_millis(5), None)
+        .map_err(|e| format!("backup library: {e}"))?;
+    drop(backup);
+    drop(dst_conn);
+    drop(src_conn);
+    std::fs::rename(&tmp, dest).map_err(|e| format!("install library copy: {e}"))?;
+    Ok(())
+}
 
 /// Cooperative cancellation token shared by jobs and their callers.
 #[derive(Debug, Clone)]
@@ -326,6 +374,69 @@ pub fn regenerate_missing_thumbnails(
     }
     Ok(outcome)
 }
+/// Ensure one thumbnail exists in the active cache. Missing cache entries are generated
+/// on demand from the original file (image decode, or one ffmpeg frame for videos), so a
+/// fresh/empty or migrated cache becomes visible immediately without `--thumb-maint regen`.
+pub fn ensure_thumbnail_for_file(
+    cache_root: &std::path::Path,
+    library_id: &str,
+    album_id: i64,
+    thumb_key: &str,
+    source_path: &std::path::Path,
+    is_video: bool,
+    ffmpeg: Option<&std::path::Path>,
+) -> Result<Option<PathBuf>, String> {
+    if thumb_key.len() < 2 || !source_path.is_file() {
+        return Ok(None);
+    }
+    let target = thumb_cache_path(cache_root, library_id, album_id, thumb_key, "jpg")?;
+    if target.is_file() {
+        return Ok(Some(target));
+    }
+    fs_mutation_guard(cache_root)?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create thumb dir: {e}"))?;
+    }
+    let tmp = target.with_extension(format!("jpg.tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    if is_video {
+        let Some(ffmpeg) = ffmpeg else { return Ok(None); };
+        let output = std::process::Command::new(ffmpeg)
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(source_path)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=256:256:force_original_aspect_ratio=decrease",
+                "-q:v",
+                "4",
+            ])
+            .arg(&tmp)
+            .output()
+            .map_err(|e| format!("run ffmpeg thumb: {e}"))?;
+        if !output.status.success() || !tmp.is_file() {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(None);
+        }
+        std::fs::rename(&tmp, &target).map_err(|e| format!("install video thumb: {e}"))?;
+        return Ok(Some(target));
+    }
+    let Ok(img) = image::open(source_path) else {
+        return Ok(None);
+    };
+    let scaled = img.thumbnail(256, 256);
+    let mut bytes = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut bytes);
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 80);
+    if scaled.write_with_encoder(encoder).is_err() {
+        return Ok(None);
+    }
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("write thumb: {e}"))?;
+    std::fs::rename(&tmp, &target).map_err(|e| format!("install thumb: {e}"))?;
+    Ok(Some(target))
+}
+
 pub fn clear_thumbnail_cache(cache_root: &std::path::Path, library_id: &str) -> ThumbCacheStats {
     let dir = cache_root.join(library_id);
     if let Err(e) = fs_mutation_guard(cache_root).and_then(|_| fs_mutation_guard(&dir)) {
@@ -7971,6 +8082,63 @@ mod tests {
         let error = XmpSidecar::write_fields(&arw, &fields).unwrap_err();
         assert!(error.contains("stem-only XMP is shared by multiple files"), "{error}");
         assert_eq!(std::fs::read(dir.join("PAIR.xmp")).unwrap(), b"<legacy/>");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_library_schema_is_queryable() {
+        let dir = std::env::temp_dir().join(format!("lap-rune-empty-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("library.db");
+        initialize_empty_library_db(&db).unwrap();
+        let records = SqliteFileQuery::new(&db)
+            .query_files(&FilesQuery::default())
+            .unwrap();
+        assert!(records.is_empty());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 28);
+        for table in ["afiles", "afolders", "albums", "atags", "afile_tags", "athumbs"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "missing table {table}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_thumbnail_generates_missing_cache_and_readonly_copy_preserves_source() {
+        let dir = std::env::temp_dir().join(format!("lap-rune-thumb-gen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("photo.jpg");
+        let img = image::DynamicImage::new_rgb8(1200, 800);
+        img.save_with_format(&source, image::ImageFormat::Jpeg).unwrap();
+        let cache = dir.join("cache");
+        let thumb = ensure_thumbnail_for_file(&cache, "default", 2, "aabbccdd", &source, false, None)
+            .unwrap()
+            .expect("thumbnail generated");
+        assert!(thumb.is_file());
+        let dims = image::image_dimensions(&thumb).unwrap();
+        assert_eq!(dims, (256, 171));
+        let again = ensure_thumbnail_for_file(&cache, "default", 2, "aabbccdd", &source, false, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(again, thumb);
+
+        let src_db = dir.join("source.db");
+        initialize_empty_library_db(&src_db).unwrap();
+        let dest_db = dir.join("copied.db");
+        copy_library_db_readonly(&src_db, &dest_db).unwrap();
+        assert!(dest_db.is_file());
+        let conn = rusqlite::Connection::open(&dest_db).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 28);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

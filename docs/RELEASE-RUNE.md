@@ -9,10 +9,13 @@ remains the shipping app until R6 sign-off.
 - Bundle: `Lap Rune.app`, bundle id `com.kamasylvia.lap-rune`.
 - Settings: `~/Library/Application Support/com.kamasylvia.lap-rune/settings.json`.
 - Official Lap data/cache (`com.julyx10.lap`, `/Volumes/UNITEK/app-data/lap`) is
-  never modified in place. Lap Rune defaults to reading through an official
-  config/library path when no saved library is set; writes remain isolated.
-- Optional official-library import is an explicit copy (quit official Lap first;
-  backend re-checks) and emits `libraries-changed`.
+  never modified in place. Lap Rune never falls back to official app-config, DB
+  or `lap-thumbnail-cache`; first launch creates and uses its own
+  `~/Library/Application Support/com.kamasylvia.lap-rune/libraries/default.db`
+  and `.../thumbnail-cache`, and settings are seeded with those paths.
+- Selecting an explicit official DB path copies it read-only into Lap Rune's own
+  `libraries/official-import.db` before opening; official-library import is an
+  explicit copy (quit official Lap first) and never writes the official file.
 
 ## Install (local draft)
 

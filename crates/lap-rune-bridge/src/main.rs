@@ -107,7 +107,6 @@ struct Cli {
     index_album: Option<i64>,
     index_cancel_after: Option<u64>,
     config_op: Option<String>,
-    ignore_saved_library: bool,
     query_file_ids: Option<String>,
     query_position: Option<i64>,
     query_group_ids: Option<String>,
@@ -252,25 +251,101 @@ fn official_lap_config_path() -> Option<PathBuf> {
     Some(home.join("Library/Application Support/com.julyx10.lap/app-config.json"))
 }
 
-fn official_lap_defaults() -> Option<(PathBuf, Option<PathBuf>)> {
-    let cfg_path = official_lap_config_path()?;
-    let body = std::fs::read_to_string(&cfg_path).ok()?;
+fn rune_libraries_dir() -> PathBuf {
+    app_support_dir().join("libraries")
+}
+
+fn rune_default_db_path() -> PathBuf {
+    rune_libraries_dir().join("default.db")
+}
+
+fn rune_default_cache_dir() -> PathBuf {
+    app_support_dir().join("thumbnail-cache")
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Official Lap paths that Lap Rune must never open read-write by default: the active
+/// app-config database, its configured cache root/data dir, and the official app-support dir.
+fn official_lap_owned_roots() -> (Option<PathBuf>, Vec<PathBuf>) {
+    let Some(cfg_path) = official_lap_config_path() else { return (None, Vec::new()); };
+    let mut roots = Vec::new();
+    if let Some(parent) = cfg_path.parent() { roots.push(parent.to_path_buf()); }
+    let Ok(body) = std::fs::read_to_string(&cfg_path) else { return (None, roots); };
     let current = json_string_field(&body, "current_library_id").unwrap_or_else(|| "default".to_string());
     let base = json_string_field(&body, "db_storage_dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| cfg_path.parent().unwrap_or(Path::new(".")).join("libraries"));
+    roots.push(base.clone());
     let db = base.join(format!("{current}.db"));
-    if !db.is_file() { return None; }
-    let thumb_cache = json_string_field(&body, "thumbnail_cache_dir").map(PathBuf::from);
-    Some((db, thumb_cache))
+    let db = db.is_file().then_some(db);
+    if let Some(cache) = json_string_field(&body, "thumbnail_cache_dir").map(PathBuf::from) {
+        roots.push(cache);
+    }
+    (db, roots)
 }
 
-fn resolve_default_db(settings_path: &std::path::Path, library_file: Option<&std::path::Path>) -> Result<PathBuf, String> {
-    if let Ok(body) = std::fs::read_to_string(settings_path)
+fn is_inside_fork_app_support(path: &std::path::Path) -> bool {
+    let root = app_support_dir();
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let root_abs = std::fs::canonicalize(&root).unwrap_or(root);
+    abs.starts_with(root_abs)
+}
+
+fn is_official_lap_db_path(path: &std::path::Path) -> bool {
+    if is_inside_fork_app_support(path) {
+        return false;
+    }
+    let (db, _) = official_lap_owned_roots();
+    db.is_some_and(|db| same_path(&db, path))
+}
+
+fn is_official_lap_owned_path(path: &std::path::Path) -> bool {
+    if is_inside_fork_app_support(path) {
+        return false;
+    }
+    let (db, roots) = official_lap_owned_roots();
+    if db.as_ref().is_some_and(|db| same_path(db, path)) {
+        return true;
+    }
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    roots.iter().any(|root| {
+        let root_abs = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        abs.starts_with(root_abs)
+    })
+}
+
+/// Explicit selection of the official Lap database is allowed, but only by copying it
+/// read-only into Lap Rune's own library directory first; the official file is never written.
+fn isolate_official_db_path(path: PathBuf) -> Result<PathBuf, String> {
+    if is_inside_fork_app_support(&path) || !is_official_lap_db_path(&path) {
+        return Ok(path);
+    }
+    let dest = rune_libraries_dir().join("official-import.db");
+    lap_core::copy_library_db_readonly(&path, &dest)?;
+    eprintln!(
+        "lap-rune-bridge: copied official Lap library read-only -> {}",
+        dest.display()
+    );
+    Ok(dest)
+}
+
+fn resolve_default_db(
+    settings_path: &std::path::Path,
+    library_file: Option<&std::path::Path>,
+    ignore_saved: bool,
+) -> Result<PathBuf, String> {
+    if !ignore_saved
+        && let Ok(body) = std::fs::read_to_string(settings_path)
         && let Some(saved) = config_get(&body, "library_path")
         && Path::new(&saved).is_file()
     {
-        return Ok(PathBuf::from(saved));
+        return isolate_official_db_path(PathBuf::from(saved));
     }
     if let Some(lf) = library_file
         && let Ok(entries) = lap_core::LibraryStore::list(lf)
@@ -278,14 +353,42 @@ fn resolve_default_db(settings_path: &std::path::Path, library_file: Option<&std
         for e in entries {
             let p = PathBuf::from(&e.path);
             let db = if p.is_dir() { p.join("library.db") } else { p };
-            if db.is_file() { return Ok(db); }
+            if db.is_file() { return isolate_official_db_path(db); }
         }
     }
-    if let Some((db, _)) = official_lap_defaults() { return Ok(db); }
-    Err(format!(
-        "No library database found. Launch official Lap once or pass --db <library.db> (checked settings {}, library file and Lap app-config).",
-        settings_path.display()
-    ))
+    Ok(rune_default_db_path())
+}
+
+/// First-run settings must point at Lap Rune's own isolated DB/cache; never seed official
+/// Lap paths (or leave them null so a later run could fall back to official config).
+fn seed_isolated_settings(settings_path: &std::path::Path, db_path: &std::path::Path, cache_root: &std::path::Path) {
+    let mut body = std::fs::read_to_string(settings_path).unwrap_or_default();
+    if body.trim().is_empty() {
+        body = "{}\n".to_string();
+    }
+    let needs_db = config_get(&body, "library_path")
+        .is_none_or(|p| is_official_lap_owned_path(Path::new(&p)));
+    if needs_db {
+        body = config_set(&body, "library_path", Some(&db_path.to_string_lossy()));
+    }
+    let needs_db_dir = config_get(&body, "db_storage_dir")
+        .is_none_or(|p| is_official_lap_owned_path(Path::new(&p)));
+    if needs_db_dir {
+        body = config_set(&body, "db_storage_dir", Some(&db_path.to_string_lossy()));
+    }
+    let needs_cache = config_get(&body, "thumbnail_cache_dir")
+        .is_none_or(|p| is_official_lap_owned_path(Path::new(&p)));
+    if needs_cache {
+        body = config_set(&body, "thumbnail_cache_dir", Some(&cache_root.to_string_lossy()));
+    }
+    if needs_db || needs_db_dir || needs_cache {
+        if let Some(parent) = settings_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(error) = std::fs::write(settings_path, body) {
+            eprintln!("lap-rune-bridge: seed settings {}: {error}", settings_path.display());
+        }
+    }
 }
 
 fn parse_args() -> Result<Cli, String> {
@@ -1122,11 +1225,18 @@ fn parse_args() -> Result<Cli, String> {
     }
     let default_settings = resolve_settings_path();
     let db_path = match db_path {
-        Some(path) => path,
-        None => resolve_default_db(&default_settings, library_file.as_deref())?,
+        Some(path) => isolate_official_db_path(path)?,
+        None => resolve_default_db(&default_settings, library_file.as_deref(), ignore_saved_library)?,
     };
     if cache_root.is_none() {
-        cache_root = official_lap_defaults().and_then(|(_, c)| c).filter(|p| p.is_dir());
+        cache_root = std::fs::read_to_string(&default_settings)
+            .ok()
+            .and_then(|body| config_get(&body, "thumbnail_cache_dir"))
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && !is_official_lap_owned_path(p));
+    }
+    if cache_root.is_none() {
+        cache_root = Some(rune_default_cache_dir());
     }
     let thumb_path = args
         .iter()
@@ -1210,7 +1320,6 @@ fn parse_args() -> Result<Cli, String> {
         index_album,
         index_cancel_after,
         config_op,
-        ignore_saved_library,
         query_file_ids,
         query_position,
         query_group_ids,
@@ -1340,6 +1449,94 @@ fn setup(s: &mut AppState, waker: Waker) {
     }
 }
 
+struct ViewerVideo {
+    source: PathBuf,
+    player: Player,
+}
+
+fn probe_video_duration_ms(path: &Path) -> u64 {
+    let ffprobe = resource_ffmpeg(true);
+    let output = std::process::Command::new(ffprobe)
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+        .arg(path)
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|seconds| *seconds >= 0.0)
+                .map(|seconds| (seconds * 1000.0).round() as u64)
+                .unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+fn viewer_video_player(s: &AppState) -> Option<Player> {
+    s.viewer_video.borrow().as_ref().map(|v| v.player.clone())
+}
+
+fn viewer_video_play(s: &AppState) {
+    if let Some(video) = viewer_video_player(s) {
+        video.play();
+        s.playback.borrow_mut().play();
+    }
+}
+
+fn viewer_video_pause(s: &AppState) {
+    if let Some(video) = viewer_video_player(s) {
+        let duration_s = s.playback.borrow().duration_ms as f64 / 1000.0;
+        let t = if duration_s > 0.0 { video.time().clamp(0.0, duration_s) } else { video.time().max(0.0) };
+        let mut playback = s.playback.borrow_mut();
+        playback.position_ms = (t * 1000.0).round() as u64;
+        playback.pause();
+        video.pause();
+    }
+}
+
+/// Bind the active viewer's video player to the selected record's real file. Switching
+/// records creates a new Player for that file and resets playback; closing/switching to a
+/// still drops the previous player so no temp clip or wrong asset stays bound.
+fn sync_viewer_video(s: &AppState, record: Option<&FileRecord>) -> Option<Player> {
+    if s.viewer_open.get()
+        && let Some(rec) = record
+        && rec.file_type == Some(2)
+    {
+        let db = s.db_path.borrow().clone();
+        let source = lap_core::original_file_path(&db, rec.id)
+            .ok()
+            .flatten()
+            .filter(|p| p.is_file());
+        if let Some(source) = source {
+            let mut slot = s.viewer_video.borrow_mut();
+            let source_changed = slot.as_ref().is_none_or(|v| v.source != source);
+            if source_changed {
+                let source_text = source.to_string_lossy().into_owned();
+                let player = Player::new(MediaSource::from(source_text.as_str()));
+                player.set_muted(s.video_muted.get());
+                player.set_volume(s.video_volume.get());
+                player.set_looping(s.video_loop.get());
+                if let Some(waker) = IMAGE_WAKER.get() {
+                    player.set_waker(waker.clone());
+                }
+                let duration_ms = probe_video_duration_ms(&source);
+                *s.playback.borrow_mut() = lap_core::PlaybackState::new(duration_ms);
+                *slot = Some(ViewerVideo { source, player });
+            }
+            return slot.as_ref().map(|v| v.player.clone());
+        }
+        *s.viewer_video.borrow_mut() = None;
+        return None;
+    }
+    if s.viewer_video.borrow().is_some() {
+        *s.viewer_video.borrow_mut() = None;
+        *s.playback.borrow_mut() = lap_core::PlaybackState::new(0);
+    }
+    None
+}
+
 fn json_quoted(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -1433,6 +1630,7 @@ fn rebuild_thumb_paths(s: &AppState, root: Option<&Path>) {
     }).collect();
     *s.thumb_paths.borrow_mut() = paths;
     s.thumb_cache.borrow_mut().clear();
+    s.thumb_gen_attempted.borrow_mut().clear();
 }
 
 fn apply_db_path_live(state: &mut AppState, entered: &str) -> Result<(), String> {
@@ -2074,16 +2272,13 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    if let Some(video) = &s.video {
+    if let Some(video) = viewer_video_player(s) {
         match &ev.key {
             Key::Text(t) if t == " " => {
-                let mut playback = s.playback.borrow_mut();
-                if playback.playing {
-                    playback.pause();
-                    video.pause();
+                if s.playback.borrow().playing {
+                    viewer_video_pause(s);
                 } else {
-                    playback.play();
-                    video.play();
+                    viewer_video_play(s);
                 }
                 return true;
             }
@@ -2209,6 +2404,7 @@ struct AppState {
     video: Option<Player>,
     video_poster: Option<Image>,
     playback: RefCell<lap_core::PlaybackState>,
+    viewer_video: RefCell<Option<ViewerVideo>>,
     live_pairs: Rc<Vec<(i64, i64)>>,
     map_images: Rc<Vec<Image>>,
     map_vp: RefCell<Option<lap_core::MapViewport>>,
@@ -2395,6 +2591,7 @@ struct AppState {
     move_folder_path: Rc<PathBuf>,
     thumb_paths: Rc<RefCell<Vec<Option<PathBuf>>>>,
     thumb_cache: Rc<RefCell<std::collections::HashMap<PathBuf, Option<Image>>>>,
+    thumb_gen_attempted: RefCell<std::collections::HashSet<PathBuf>>,
     image_cache: Rc<ImageCache>,
     sidebar: Rc<RefCell<String>>,
     sidebar_filter_ids: Rc<RefCell<Vec<Option<Vec<i64>>>>>,
@@ -4222,13 +4419,70 @@ fn ellipsize_middle(input: &str, max_chars: usize) -> String {
 
 fn lap_thumb_el(s: &AppState, index: usize, record_id: i64, w: f32, h: f32, fit: SurfaceFit) -> El {
     let mut e = rune::el().key(format!("file-thumb-{record_id}")).w(w).h(h).role("img").clip_rounded(if s.grid_square_corners.get() { 0.0 } else { 8.0 });
-    let thumb_paths = s.thumb_paths.borrow();
-    if let Some(path) = thumb_paths.get(index).and_then(|path| path.as_ref()) {
-        let candidate = if path.is_file() { path.clone() } else { path.with_extension("png") };
-        // Lap `thumbnailSize`: the longest side the grid asks the thumbnail cache for (256/512/1024).
-        let quality_px = thumbnail_quality_px(s);
+    let record = s
+        .all_records
+        .borrow()
+        .iter()
+        .find(|r| r.id == record_id)
+        .cloned()
+        .or_else(|| s.records.borrow().iter().find(|r| r.id == record_id).cloned());
+    let mut candidate = s.thumb_paths.borrow().get(index).and_then(|path| {
+        let path = path.as_ref()?;
+        if path.is_file() {
+            Some(path.clone())
+        } else {
+            let png = path.with_extension("png");
+            png.is_file().then_some(png)
+        }
+    });
+    // Fresh/migrated caches may not contain this record yet: generate it on demand once,
+    // rather than rendering a blank tile forever until CLI `--thumb-maint regen` runs.
+    if candidate.is_none()
+        && let (Some(root), Some(rec)) = (state_cache_root(s), record.as_ref())
+        && let (Some(key), Some(album_id)) = (rec.thumb_key.as_deref(), rec.album_id)
+        && let Ok(target) = lap_core::thumb_cache_path(&root, &s.library_id, album_id, key, "jpg")
+    {
+        if target.is_file() {
+            candidate = Some(target);
+        } else if !s.thumb_gen_attempted.borrow().contains(&target) {
+            s.thumb_gen_attempted.borrow_mut().insert(target.clone());
+            let db = s.db_path.borrow().clone();
+            if let Ok(Some(source)) = lap_core::original_file_path(&db, record_id) {
+                let is_video = rec.file_type == Some(2);
+                let ffmpeg = is_video.then(|| resource_ffmpeg(false));
+                if let Ok(Some(generated)) = lap_core::ensure_thumbnail_for_file(
+                    &root,
+                    &s.library_id,
+                    album_id,
+                    key,
+                    &source,
+                    is_video,
+                    ffmpeg.as_deref(),
+                ) {
+                    candidate = Some(generated);
+                }
+            }
+        }
+    }
+    // Lap `thumbnailSize`: the longest side the grid asks the thumbnail cache for (256/512/1024).
+    let quality_px = thumbnail_quality_px(s);
+    if let Some(candidate) = candidate {
         let image = s.image_cache.file_scaled(&candidate, quality_px / 2.0, 2.0);
         return e.pixels_fit(image.pixels(), fit);
+    }
+    if let Some(rec) = record.as_ref()
+        && rec.file_type != Some(2)
+    {
+        let db = s.db_path.borrow().clone();
+        if let Ok(Some(source)) = lap_core::original_file_path(&db, record_id)
+            && source.is_file()
+        {
+            let image = s.image_cache.file_scaled(&source, quality_px / 2.0, 2.0);
+            let (pw, ph) = image.pixels().size();
+            if pw > 0 && ph > 0 {
+                return e.pixels_fit(image.pixels(), fit);
+            }
+        }
     }
     if !s.images.is_empty() {
         let image = &s.images[(record_id.max(0) as usize) % s.images.len()];
@@ -7349,6 +7603,10 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let sidebar_text = s.sidebar.borrow().clone();
     let selected_file = s.selected_file.get();
     let viewer_open = s.viewer_open.get();
+    if !viewer_open && s.viewer_video.borrow().is_some() {
+        *s.viewer_video.borrow_mut() = None;
+        s.video_autoplay_id.set(0);
+    }
     let selected_name = sidebar_text
         .lines()
         .nth(selected_nav)
@@ -7904,6 +8162,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         lap_screen_view(s)
     } else if viewer_open {
         let selected_record = s.records.borrow().get(selected_file.min(s.records.borrow().len().saturating_sub(1))).cloned();
+        let video_player = sync_viewer_video(s, selected_record.as_ref());
         let mut canvas = col()
             .key("viewer-canvas")
             .w_full().grow(1.0).min_h(0.0).fill(viewer_bg(s)).clip_rounded(0.0).center().gap(10.0).px(12.0).py(10.0)
@@ -7944,9 +8203,9 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 // Lap `autoPlayVideo`: start once per record so Space can still pause it.
                 if settings_extra_value(s, "auto_play_video") != "false" && s.video_autoplay_id.get() != record.id {
                     s.video_autoplay_id.set(record.id);
-                    if let Some(v) = &s.video { v.play(); s.playback.borrow_mut().play(); }
+                    if let Some(v) = &video_player { v.play(); s.playback.borrow_mut().play(); }
                 }
-                if let Some(video) = &s.video {
+                if let Some(video) = &video_player {
                     canvas = canvas.child(
                         rune::el()
                             .key("motion-video")
@@ -7967,7 +8226,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                                         let f = (drag.x / drag.w.max(1.0)).clamp(0.0, 1.0) as f64;
                                         let dur = state.playback.borrow().duration_ms as f64 / 1000.0;
                                         let t = dur * f;
-                                        if let Some(v) = &state.video { v.seek(t); }
+                                        if let Some(v) = viewer_video_player(state) { v.seek(t); }
                                         state.playback.borrow_mut().seek_ms((t * 1000.0) as u64);
                                     });
                                 for i in 0..20 {
@@ -7978,25 +8237,25 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                             })
                             .child(ui_label(format!("{:.1}s / {:.1}s", s.playback.borrow().position_ms as f64 / 1000.0, s.playback.borrow().duration_ms as f64 / 1000.0), 10.5, 400.0, ui_muted()))
                             .child(rune::el().key("viewer-video-play").role("viewer-button").px(8.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
-                                if let Some(v) = &state.video { v.play(); state.playback.borrow_mut().play(); }
+                                viewer_video_play(state);
                             }).child(ui_label("▶", 13.0, 500.0, ui_text())))
                             .child(rune::el().key("viewer-video-pause").role("viewer-button").px(8.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
-                                if let Some(v) = &state.video { v.pause(); state.playback.borrow_mut().pause(); }
+                                viewer_video_pause(state);
                             }).child(ui_label("⏸", 13.0, 500.0, ui_text())))
                             .child(rune::el().key("viewer-video-back").role("viewer-button").px(7.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
-                                if let Some(v) = &state.video { let t = (v.time() - 0.25).max(0.0); v.seek(t); state.playback.borrow_mut().seek_ms((t * 1000.0) as u64); }
+                                if let Some(v) = viewer_video_player(state) { let t = (v.time() - 0.25).max(0.0); v.seek(t); state.playback.borrow_mut().seek_ms((t * 1000.0) as u64); }
                             }).child(ui_label("◀◀", 10.0, 400.0, ui_muted())))
                             .child(rune::el().key("viewer-video-forward").role("viewer-button").px(7.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
-                                if let Some(v) = &state.video { let dur = state.playback.borrow().duration_ms as f64 / 1000.0; let t = (v.time() + 0.25).min(dur); v.seek(t); state.playback.borrow_mut().seek_ms((t * 1000.0) as u64); }
+                                if let Some(v) = viewer_video_player(state) { let dur = state.playback.borrow().duration_ms as f64 / 1000.0; let t = (v.time() + 0.25).min(dur); v.seek(t); state.playback.borrow_mut().seek_ms((t * 1000.0) as u64); }
                             }).child(ui_label("▶▶", 10.0, 400.0, ui_muted())))
                             .child(rune::el().key("viewer-video-vol-down").role("viewer-button").px(7.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
-                                let next = (state.video_volume.get() - 0.1).max(0.0); state.video_volume.set(next); if let Some(v) = &state.video { v.set_volume(next); }
+                                let next = (state.video_volume.get() - 0.1).max(0.0); state.video_volume.set(next); if let Some(v) = viewer_video_player(state) { v.set_volume(next); }
                             }).child(ui_label("🔉", 11.0, 400.0, ui_muted())))
                             .child(rune::el().key("viewer-video-vol-up").role("viewer-button").px(7.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
-                                let next = (state.video_volume.get() + 0.1).min(1.0); state.video_volume.set(next); if let Some(v) = &state.video { v.set_volume(next); }
+                                let next = (state.video_volume.get() + 0.1).min(1.0); state.video_volume.set(next); if let Some(v) = viewer_video_player(state) { v.set_volume(next); }
                             }).child(ui_label("🔊", 11.0, 400.0, ui_muted())))
                             .child(rune::el().key("viewer-video-mute").role("viewer-button").px(7.0).h(26.0).center().on_press(|state: &mut AppState, _tx: &mut Tx| {
-                                let next = !state.video_muted.get(); state.video_muted.set(next); if let Some(v) = &state.video { v.set_muted(next); }
+                                let next = !state.video_muted.get(); state.video_muted.set(next); if let Some(v) = viewer_video_player(state) { v.set_muted(next); }
                             }).child(ui_label(if s.video_muted.get() { "静音" } else { "声音" }, 10.0, 400.0, ui_muted()))),
                     );
                 } else if let Some(poster) = &s.video_poster {
@@ -8041,11 +8300,11 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     source_label = format!("对比 {} 个文件（缩放/旋转同步）", compare.len());
                 } else {
                 let (box_w, box_h) = viewer_fit_box(s, record, 760.0, 520.0);
-                let rec_id = record.id;
                 let (mut img, label) = viewer_image_el(s, record, idx, box_w, box_h);
+                // Viewer image intentionally has no drag_out: image drags inside the viewer don't
+                // have a valid AppKit dragging session source and intermittently panic in rune-objc.
+                // Grid tiles keep drag_out for OS export.
                 img = img
-                    .drag_out(move |state: &AppState| drag_out_item(state, rec_id))
-                    .on_drag_end(drag_out_end)
                     .scale(s.viewer_zoom.get())
                     .rotate((s.viewer_rotate.get() as f32).to_radians());
                 if let Some((dx, alpha)) = slide_transition_fx(s, box_w) {
@@ -8192,16 +8451,29 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 apply_filters(st);
             }))
     } else if s.records.borrow().is_empty() {
-        col()
-            .key("empty-state")
-            .w_full()
-            .grow(1.0)
-            .center()
-            .gap(8.0)
-            .fill(ui_main())
-            .child(ui_label("⌕", 34.0, 400.0, ui_muted()))
-            .child(ui_label("未找到文件", 15.0, 500.0, ui_muted()))
-            .child(ui_label("尝试浏览子文件夹，或在设置中启用显示子文件夹中的文件。", 11.0, 400.0, ui_muted()))
+        if s.all_records.borrow().is_empty() {
+            col()
+                .key("empty-library-guide")
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(8.0)
+                .fill(ui_main())
+                .child(ui_label("Lap Rune 独立图库为空", 16.0, 600.0, ui_text()))
+                .child(ui_label("当前使用 Lap Rune 自己的数据库与缓存（与官方 Lap 隔离）。", 12.0, 400.0, ui_muted()))
+                .child(ui_label("在 设置 → 存储 中填入你复制后的图库 DB 路径并点“应用”即可开始浏览；官方库请先复制再选择。", 12.0, 400.0, ui_muted()))
+        } else {
+            col()
+                .key("empty-state")
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(8.0)
+                .fill(ui_main())
+                .child(ui_label("⌕", 34.0, 400.0, ui_muted()))
+                .child(ui_label("未找到文件", 15.0, 500.0, ui_muted()))
+                .child(ui_label("尝试浏览子文件夹，或在设置中启用显示子文件夹中的文件。", 11.0, 400.0, ui_muted()))
+        }
     } else if s.view_mode.get() == 1 {
         let recs = s.records.borrow();
         let mut list = col().key("list-view").w_full().gap(2.0).px(14.0).py(10.0);
@@ -9861,22 +10133,34 @@ fn poll(s: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
         }
         // Interactive window: Rune's window loop drives video/frames and lifetime;
         // never run the headless 20s/120s watchdogs or continuous after_presented polling.
-        // Mirror AVFoundation playhead into PlaybackState while playing.
-        if let Some(video) = &s.video {
-            let mut playback = s.playback.borrow_mut();
-            if playback.playing {
-                let duration_s = playback.duration_ms.max(1) as f64 / 1000.0;
-                let t = video.time().clamp(0.0, duration_s);
-                playback.position_ms = (t * 1000.0).round() as u64;
-                if t >= duration_s - 0.005 {
-                    if s.video_loop.get() {
-                        // Lap loopVideo: AVFoundation wraps to 0; keep mirroring so the wrap shows.
-                        playback.position_ms = ((video.time().clamp(0.0, duration_s)) * 1000.0).round() as u64;
-                    } else {
-                        playback.playing = false;
-                        playback.position_ms = playback.duration_ms;
+        // Mirror AVFoundation playhead into PlaybackState while playing, polling at ~10 fps
+        // so progress/time controls stay live without burning a full 60 fps redraw loop.
+        if let Some(video) = viewer_video_player(s) {
+            let (keep_polling, changed) = {
+                let mut playback = s.playback.borrow_mut();
+                let before = playback.position_ms;
+                let was_playing = playback.playing;
+                if playback.playing {
+                    let duration_s = playback.duration_ms.max(1) as f64 / 1000.0;
+                    let t = video.time().clamp(0.0, duration_s);
+                    playback.position_ms = (t * 1000.0).round() as u64;
+                    if t >= duration_s - 0.005 {
+                        if s.video_loop.get() {
+                            // Lap loopVideo: AVFoundation wraps to 0; keep mirroring so the wrap shows.
+                            playback.position_ms = ((video.time().clamp(0.0, duration_s)) * 1000.0).round() as u64;
+                        } else {
+                            playback.playing = false;
+                            playback.position_ms = playback.duration_ms;
+                        }
                     }
                 }
+                (playback.playing, playback.position_ms != before || playback.playing != was_playing)
+            };
+            if keep_polling {
+                tx.wake_after(Duration::from_millis(100));
+            }
+            if changed {
+                return true;
             }
         }
         return false;
@@ -9970,12 +10254,20 @@ fn main() {
     }
 
     let settings_path = resolve_settings_path();
-    if !cli.ignore_saved_library
-        && let Ok(body) = std::fs::read_to_string(&settings_path)
-        && let Some(saved) = config_get(&body, "library_path")
-        && Path::new(&saved).is_file()
-    {
-        cli.db_path = PathBuf::from(saved);
+    if !cli.db_path.is_file() && cli.db_path == rune_default_db_path() {
+        if let Err(error) = lap_core::initialize_empty_library_db(&cli.db_path) {
+            eprintln!("lap-rune-bridge: {error}");
+            std::process::exit(2);
+        }
+    }
+    if let Some(cache_root) = cli.cache_root.as_ref() {
+        if *cache_root == rune_default_cache_dir()
+            && let Err(error) = std::fs::create_dir_all(cache_root)
+        {
+            eprintln!("lap-rune-bridge: create cache {}: {error}", cache_root.display());
+            std::process::exit(2);
+        }
+        seed_isolated_settings(&settings_path, &cli.db_path, cache_root);
     }
     if let Some(op) = &cli.config_op {
         match handle_config_op(op, Some(&settings_path), cli.cache_root.as_ref()) {
@@ -10813,12 +11105,11 @@ fn main() {
     };
     let motion_line = match std::fs::read(&cli.thumb_path) {
         Ok(bytes) => {
-            let out = PathBuf::from("/tmp/lap-motion-clip.mp4");
-            let _ = std::fs::remove_file(&out);
-            match MotionPhotoReader.extract_to_file(&bytes, &out) {
-                Ok(len) => format!("Motion: extracted {len} bytes -> {}", out.display()),
-                Err(error) if error.contains("no embedded") => "Motion: none".to_string(),
-                Err(error) => format!("Motion unavailable: {error}"),
+            let info = MotionPhotoReader.motion_info(&bytes);
+            if info.has_motion {
+                format!("Motion: embedded {} bytes offset={}", info.video_len, info.video_offset)
+            } else {
+                "Motion: none".to_string()
             }
         }
         Err(error) => format!("Motion unavailable: {error}"),
@@ -10833,57 +11124,8 @@ fn main() {
         }
         Err(error) => format!("MotionInfo unavailable: {error}"),
     };
-    let mut clip_duration_ms: u64 = 1000;
-    let playback_line = {
-        let clip = PathBuf::from("/tmp/lap-motion-clip.mp4");
-        if !clip.exists() {
-            "Playback: (no motion clip)".to_string()
-        } else {
-            let ffprobe = resource_ffmpeg(true);
-            match std::process::Command::new(&ffprobe)
-                .args([
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "csv=p=0",
-                ])
-                .arg(&clip)
-                .output()
-            {
-                Ok(out) if out.status.success() => {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    match text.trim().parse::<f64>() {
-                        Ok(seconds) if seconds >= 0.0 => {
-                            let duration_ms = (seconds * 1000.0).round() as u64;
-                            clip_duration_ms = duration_ms;
-                            let mut playback = lap_core::PlaybackState::new(duration_ms);
-                            playback.play();
-                            playback.advance(250);
-                            playback.skip_forward(5_000);
-                            playback.skip_back(400);
-                            playback.restart();
-                            playback.seek_fraction(0.5);
-                            format!(
-                                "Playback: {}/{}ms playing={} progress={:.2} controls=play,skip,restart,seek",
-                                playback.position_ms,
-                                playback.duration_ms,
-                                playback.playing,
-                                playback.progress()
-                            )
-                        }
-                        _ => format!("Playback unavailable: bad ffprobe duration {:?}", text.trim()),
-                    }
-                }
-                Ok(out) => format!(
-                    "Playback unavailable: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
-                Err(error) => format!("Playback unavailable: {error}"),
-            }
-        }
-    };
+    let clip_duration_ms: u64 = 0;
+    let playback_line = "Playback: per-record viewer player (no temp clip)".to_string();
     let (live_pairs, live_line) =
         match lap_core::LivePhotoBackend::live_photo_pairs(&lap_core::SqliteLivePhotoQuery::new(
             &cli.db_path,
@@ -12476,33 +12718,10 @@ fn main() {
         }
     }
     let state_map_images: Rc<Vec<Image>> = Rc::new(map_images);
-    let clip_path = "/tmp/lap-motion-clip.mp4";
-    let video = if Path::new(clip_path).exists() {
-        let player = Player::new(MediaSource::from(clip_path));
-        player.set_muted(true);
-        Some(player)
-    } else {
-        None
-    };
-    let state_video = video.clone();
-    let mut video_poster: Option<Image> = None;
-    if video.is_some() {
-        let ffmpeg = ffmpeg_bin.to_string_lossy().into_owned();
-        let poster_path = "/tmp/lap-motion-poster.png";
-        let poster_ok = std::process::Command::new(ffmpeg)
-            .args(["-y", "-i", clip_path, "-frames:v", "1", poster_path])
-            .output()
-            .is_ok_and(|out| out.status.success());
-        if poster_ok
-            && let Ok(bytes) = std::fs::read(poster_path)
-        {
-            let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
-            let poster = image_cache.load_scaled(bytes, 320.0, 2.0);
-            let _ = poster.wait();
-            video_poster = Some(poster);
-        }
-    }
-    let state_video_poster = video_poster.clone();
+    // Active viewer video is created per selected record in `sync_viewer_video`; no
+    // process-wide temp clip or startup poster asset is created here.
+    let state_video: Option<Player> = None;
+    let state_video_poster: Option<Image> = None;
     let histogram = image::open(&cli.thumb_path)
         .map(|img| lap_core::luminance_histogram(img.into_rgb8().as_raw()))
         .unwrap_or([0u32; 16]);
@@ -12832,6 +13051,7 @@ fn main() {
             video: state_video.clone(),
             video_poster: state_video_poster.clone(),
             playback: RefCell::new(lap_core::PlaybackState::new(clip_duration_ms)),
+            viewer_video: RefCell::new(None),
             live_pairs: state_live_pairs.clone(),
             map_images: state_map_images.clone(),
             map_vp: RefCell::new(map_viewport.clone()),
@@ -13019,6 +13239,7 @@ fn main() {
             ai_progress: RefCell::new(None),
             ai_seen_version: Cell::new(0),
             thumb_cache: state_thumb_cache.clone(),
+            thumb_gen_attempted: RefCell::new(std::collections::HashSet::new()),
             image_cache: image_cache.clone(),
             sidebar: sidebar_lines_init.clone(),
             sidebar_filter_ids: sidebar_filter_ids_init.clone(),
