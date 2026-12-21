@@ -2025,6 +2025,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.viewer_zoom.set(1.0);
                 return true;
             }
+            "c" => {
+                s.compare_mode.set(!s.compare_mode.get());
+                return true;
+            }
             "e" => {
                 external_open_selected(s);
                 return true;
@@ -4642,14 +4646,94 @@ fn lap_grid_tile_sized(s: &AppState, i: usize, cw: f32, ch: f32, style: usize) -
     tile
 }
 
+/// VIEW-12: Lap navigator visibility — Auto (zoomed in only), Always, Hide.
+fn navigator_visible(s: &AppState) -> bool {
+    match settings_extra_value(s, "navigator_view_mode").parse::<usize>().unwrap_or(0) {
+        1 => true,
+        2 => false,
+        _ => s.viewer_zoom.get() > 1.01,
+    }
+}
+
+/// Overview thumbnail with the zoomed viewport rectangle and the optional sharpness grid,
+/// pinned to the bottom-right of the viewer stage (window content 1504×816).
+fn lap_navigator(s: &AppState, index: usize, record: &FileRecord) -> El {
+    let size = match settings_extra_value(s, "navigator_view_size").parse::<usize>().unwrap_or(1) {
+        0 => 160.0,
+        2 => 320.0,
+        3 => 400.0,
+        _ => 240.0,
+    };
+    let info_w = if s.info_open.get() { 286.0 } else { 0.0 };
+    // `main_col` starts at x = 284 in window content coordinates (sidebar 236 + content inset 48).
+    let x = 1504.0 - 12.0 - info_w - size - 16.0 - 284.0;
+    let y = 788.0 - size - 16.0;
+    let mut panel = rune::el()
+        .key("viewer-navigator")
+        .role("navigator")
+        .absolute(x, y)
+        .w(size)
+        .h(size)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .fill(viewer_bg(s))
+        .border(1.0, ui_border())
+        .child(lap_thumb_el(s, index, record.id, size, size, SurfaceFit::Fit).key(format!("navigator-thumb-{}", record.id)));
+    if let (Some(iw), Some(ih)) = (record.width, record.height)
+        && iw > 0
+        && ih > 0
+    {
+        let scale = (size / iw as f32).min(size / ih as f32);
+        let (dw, dh) = (iw as f32 * scale, ih as f32 * scale);
+        let (ox, oy) = ((size - dw) / 2.0, (size - dh) / 2.0);
+        let z = s.viewer_zoom.get().max(1.0);
+        let (vw, vh) = (dw / z, dh / z);
+        panel = panel.child(
+            rune::el().key("navigator-viewport").absolute(ox + (dw - vw) / 2.0, oy + (dh - vh) / 2.0).w(vw).h(vh).border(1.0, ui_accent()),
+        );
+        if settings_extra_value(s, "navigator_sharpness_grid") == "true" {
+            for i in 1..3 {
+                let (fx, fy) = (dw * i as f32 / 3.0, dh * i as f32 / 3.0);
+                panel = panel
+                    .child(rune::el().key(format!("navigator-grid-v{i}")).absolute(ox + fx, oy).w(1.0).h(dh).fill(ui_accent()))
+                    .child(rune::el().key(format!("navigator-grid-h{i}")).absolute(ox, oy + fy).w(dw).h(1.0).fill(ui_accent()));
+            }
+        }
+    }
+    panel
+}
+
 fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f32) -> (El, String) {
     let db = s.db_path.borrow().clone();
     let raw_source = settings_extra_value(s, "raw_preview_source").parse::<usize>().unwrap_or(0).min(2);
-    if raw_source == 0 && record.file_type != Some(2) && s.viewer_original_preview.get() {
+    if raw_source == 0 && record.file_type != Some(2) && record.file_type != Some(3) && s.viewer_original_preview.get() {
         return (lap_thumb_el(s, index, record.id, w, h, SurfaceFit::Fit), "缩略图(嵌入预览)".to_string());
+    }
+    // VIEW-13: real camera RAW (file_type 3) decodes through lap-rune's LibRaw proxy, cached per record.
+    if record.file_type == Some(3)
+        && let Ok(Some(path)) = lap_core::original_file_path(&db, record.id)
+    {
+        let mut cache = s.original_cache.borrow_mut();
+        let loaded = cache.entry(record.id + 20_000_000).or_insert_with(|| {
+            let bytes = lap_rune::t_libraw::get_raw_thumbnail(
+                &path.to_string_lossy(),
+                1600,
+                lap_rune::t_raw_display::RawDisplayOptions::rendered_bright(),
+            )
+            .ok()
+            .flatten()?;
+            let bytes: std::sync::Arc<[u8]> = bytes.into();
+            Some(s.image_cache.load_scaled(bytes, 1600.0, 2.0))
+        });
+        if let Some(image) = loaded {
+            let mut e = rune::el().w(w).h(h).role("img");
+            e = e.pixels_fit(image.pixels(), SurfaceFit::Fit);
+            return (e, format!("RAW 解码预览(1600px) ← {}", path.display()));
+        }
     }
     if let Ok(Some(path)) = lap_core::original_file_path(&db, record.id)
         && record.file_type != Some(2)
+        && record.file_type != Some(3)
         && s.viewer_original_preview.get()
     {
         let mut cache = s.original_cache.borrow_mut();
@@ -7242,6 +7326,41 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     canvas = canvas.child(p);
                 }
             } else {
+                let compare: Vec<(usize, i64)> = {
+                    let multi = s.multi_selected.borrow();
+                    if s.compare_mode.get() {
+                        let mut v: Vec<(usize, i64)> = if multi.len() >= 2 {
+                            s.records.borrow().iter().enumerate().filter(|(_, r)| multi.contains(&r.id)).take(4).map(|(i, r)| (i, r.id)).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if v.len() < 2 {
+                            v = s.records.borrow().iter().enumerate().skip(selected_file).take(2).map(|(i, r)| (i, r.id)).collect();
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if compare.len() >= 2 {
+                    // VIEW-14: side-by-side panes for the multi-selection; zoom/rotate are shared.
+                    let n = compare.len() as f32;
+                    let pane_w = (760.0 - 6.0 * (n - 1.0)) / n;
+                    let mut panes = row().key("compare-view").role("compare-view").gap(6.0);
+                    for (cidx, (ridx, rid)) in compare.iter().enumerate() {
+                        panes = panes.child(
+                            col().key(format!("compare-pane-{cidx}")).role("compare-pane").w(pane_w).h(520.0).center()
+                                .child(
+                                    lap_thumb_el(s, *ridx, *rid, pane_w, 520.0, SurfaceFit::Fit)
+                                        .key(format!("compare-pane-img-{cidx}"))
+                                        .scale(s.viewer_zoom.get())
+                                        .rotate((s.viewer_rotate.get() as f32).to_radians()),
+                                ),
+                        );
+                    }
+                    canvas = canvas.child(panes);
+                    source_label = format!("对比 {} 个文件（缩放/旋转同步）", compare.len());
+                } else {
                 let (box_w, box_h) = viewer_fit_box(s, record, 760.0, 520.0);
                 let rec_id = record.id;
                 let (mut img, label) = viewer_image_el(s, record, idx, box_w, box_h);
@@ -7255,6 +7374,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 }
                 canvas = canvas.child(img);
                 source_label = label;
+                }
             }
             caption_primary = format!(
                 "{} · {}×{} · {}% · {}°",
@@ -7585,6 +7705,9 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .child(ui_label(format!("{} · {}×{} · {}", rec.name, rec.width.unwrap_or(0), rec.height.unwrap_or(0), rec.file_type.map(|t| if t == 2 { "视频" } else { "图像" }).unwrap_or("文件")), 11.0, 500.0, ui_text())),
             );
         }
+    if viewer_open && navigator_visible(s) && let Some(record) = s.records.borrow().get(selected_file) {
+        main_col = main_col.child(lap_navigator(s, selected_file, record));
+    }
     if s.sort_menu_open.get() && !viewer_open && s.dialog.get() == 0 {
         main_col = main_col.child(lap_sort_menu(s));
     }

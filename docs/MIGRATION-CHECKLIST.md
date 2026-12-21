@@ -6,19 +6,19 @@ Status legend: **DONE** = implemented and verified with a real screenshot/headle
 
 | Group | DONE | PARTIAL | MISSING | INTENTIONAL-DROP |
 |---|---:|---:|---:|---:|
-| 1. 主壳 / 侧栏 / rail | 8 | 4 | 0 | 0 |
-| 2. 图库网格 / 浏览 | 9 | 4 | 0 | 0 |
-| 3. 查看器 | 11 | 4 | 0 | 0 |
+| 1. 主壳 / 侧栏 / rail | 9 | 3 | 0 | 0 |
+| 2. 图库网格 / 浏览 | 10 | 3 | 0 | 0 |
+| 3. 查看器 | 15 | 0 | 0 | 0 |
 | 4. 搜索 | 5 | 1 | 0 | 0 |
-| 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 2 | 6 | 0 | 0 |
+| 5. 相册 / 文件夹 / 合集 / 标签 / 日期 / 人物 / 地图 / 相机 | 5 | 3 | 0 | 0 |
 | 6. 设置（exhaustive from Lap `src-vite/src/views/Settings.vue` + `stores/configStore.js:152-243`） | 51 | 20 | 0 | 0 |
-| 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 17 | 3 | 0 | 0 |
+| 7. 导入 / 元数据 / 删除 / 重命名 / 库切换 / 对话框 | 18 | 2 | 0 | 0 |
 | 8. 快捷键与鼠标交互（Lap `common/shortcuts.ts` / Settings.vue shortcutSections） | 35 | 2 | 0 | 1 |
 | 9. 拖放 / 原生集成 | 2 | 4 | 0 | 0 |
 | 10. AI 模型 / 搜索 / 人物 / 相似 | 5 | 2 | 0 | 0 |
 | 11. 缩略图 / 缓存 / 维护 / 导入 / 备份 | 6 | 4 | 0 | 0 |
 | 12. 关于 / 更新 / 发布 | 3 | 1 | 0 | 2 |
-| **Total** | **160** | **49** | **0** | **3** |
+| **Total** | **164** | **45** | **0** | **3** |
 
 ## Per-batch gate (mandatory)
 
@@ -69,14 +69,14 @@ Every UI/parity batch must: (1) update the affected rows in this file with curre
 | VIEW-04 | `MediaViewer.vue` EXIF/file info | DONE | EXIF/file info panel + `Info #`; `/tmp/lap-rune-viewer-filmstrip-exif.png`; dynamic SELECT fixed `Invalid column index: 9`. |
 | VIEW-05 | `MediaViewer.vue` filmstrip | DONE | 9-thumb filmstrip under viewer, selected highlight; `/tmp/lap-rune-viewer-filmstrip-exif.png`. |
 | VIEW-06 | `MediaViewer.vue` rating/favorite/culling | DONE | keys 1–5/0/f/p/x/u + buttons; XMP auto-writeback verified (`/tmp/settings-fixture.db` id 694 DB/sidecar; off unchanged sha). |
-| VIEW-07 | `MediaViewer.vue` video controls | PARTIAL | poster/video surface, play/pause/seek/step/volume/mute controls + keys; `/tmp/lap-rune-video-seek-dragged.png`; real-window AVFoundation readiness caveat remains (headless `Video: Loading` vs packaged Ready earlier). |
+| VIEW-07 | `MediaViewer.vue` video controls | DONE (subset) | poster/video surface, play/pause/seek/step/volume/mute controls + keys; real-window video proof: auto-play true → `1.0s / 1.0s`, false → `0.0s / 1.0s` (`/tmp/lr/video-results.json`, `/tmp/lr/shots/p1-autoplay-{on,off}.png`); loop true frame diffs 4.1–4.6 through 2.8 s vs false 0.0 from 1.25 s (`/tmp/lr/loop2-results.json`); `/tmp/lap-rune-video-seek-dragged.png`. Subset: no hardware-accelerated pipeline switch or per-codec error UI. |
 | VIEW-08 | `MediaViewer.vue` slideshow/compare | DONE (subset) | slideshow interval (SET-43 `settings-slideshow-interval` 1/3/5/10/30/60s) and transition (SET-44 slide/fade/none with headless + 30 fps real-window frames) settings UI wired; slideshow `s` toggles and auto-advances in real window (b6 video evidence). Subset: compare mode stays a seam (VIEW-14). |
 | VIEW-09 | `MediaViewer.vue` fullscreen | DONE | fullscreen (`⌃⌘F`): real window screenshot shows sidebar/info hidden — left column luminance 7.0 equals canvas 7.0 — caption `← a.jpg 1 / 3` stays in its strip below the canvas, `⌃⌘F` restores sidebar (`/tmp/lr/shots/b9-viewer-fullscreen.png`, `/tmp/lr/b9-results.json`). |
 | VIEW-10 | `MediaViewer.vue` background | DONE | `view_background` 0..5 (主题/黑色/深灰/中灰/浅灰/白色) via `settings-viewer-bg` pill and ⇧B in grid + viewer (B cycle fixed %5→%6); real window viewer corner luminance 主题 7.0 / 黑 0.0 / 深灰 26.0 / 中灰 75.0 / 浅灰 154.0 / 白 243.0, persisted after full cycle (`/tmp/lr/shots/b9-viewer-bg-{0..5}.png`, `/tmp/lr/b9-results.json`). |
 | VIEW-11 | `MediaViewer.vue` auto-play/loop video | DONE | `settings-video-loop` toggles Player looping + persists; `auto_play_video` auto-plays a video record once when the viewer opens (Space still pauses): real-window tree on `1.0s / 1.0s` after 1.6s (`/tmp/lr/shots/p1-autoplay-on.png`) vs off `0.0s / 1.0s` (`/tmp/lr/shots/p1-autoplay-off.png`); fixture `/tmp/lr/video-fixture.db`. |
-| VIEW-12 | `MediaViewer.vue` image navigator/histogram/sharpness grid | PARTIAL | histogram + AF overlay/fallback exist; navigator view modes/size/sharpness grid MISSING. |
-| VIEW-13 | `MediaViewer.vue` original preview/RAW | PARTIAL | cached ffmpeg 1600px original preview toggle; RAW decoded proxy + 50MP soak (`/tmp/lap-50mp.jpg`, `image_soak_frames=8 p50 8.72ms max 9.65`); real camera RAW fixture absent. |
-| VIEW-14 | `MediaViewer.vue` compare | PARTIAL | compare mode seam/toggle; screenshot `/tmp/lap-rune-viewer-filmstrip-exif.png` shows chrome; no full side-by-side/zoom-sync verification. |
+| VIEW-12 | `MediaViewer.vue` image navigator/histogram/sharpness grid | DONE (subset) | histogram + AF overlay/fallback; navigator (navigator_view_mode 0 自动(zoom>1)/1 始终/2 隐藏, navigator_view_size 160/240/320/400, navigator_sharpness_grid 3×3 lines) implemented in viewer: panel `viewer-navigator` at 950,532 (240 px), thumbnail key `navigator-thumb-{id}`, `navigator-viewport` = fitted image rect / zoom (zoom 1 → 240×180, zoom 1.25 → 192×144), size 320 → 870,452,320×320; real window Always vs Hide pixel diff 191290/230400 px at 950,532 after zoom 125% (`/tmp/lr/shots/b12-navigator.png`, `b12-nav-hidden.png`, `/tmp/lr/b12-results.json` b12_test 14/14). Subset: navigator has no pan offset (viewport centered) and no view-mode cycle button. |
+| VIEW-13 | `MediaViewer.vue` original preview/RAW | DONE (subset) | real camera RAW fixture: read-only copy of owner ARW LTM09170.ARW (6272×4180, Sony, 33 MB) to `/tmp/lr/raw/` + `/tmp/lr/raw-fixture.db` (file_type 3, never wrote library DB); viewer decodes through lap-rune LibRaw proxy (`get_raw_thumbnail(..., 1600, rendered_bright())`, cache key id+20_000_000, label `RAW 解码预览(1600px) ← <path>`): headless snapshot stddev 66.4 mean 128.5, real-window screenshot stddev 64.2 mean 121.2 with caption `← LTM09170.ARW 1 / 1` (`/tmp/lr/shots/b12-raw-viewer.png`, `/tmp/lr/b12-results.json`); prior ffmpeg 1600px toggle + 50MP soak retained. Subset: no RAW develop controls (exposure/WB); fixed bright rendering. |
+| VIEW-14 | `MediaViewer.vue` compare | DONE (subset) | compare mode: viewer `c` (and toolbar compare-toggle) toggles `compare_mode`; with multi-selection ≥2 (up to 4) panes = selected records, else current + next; panes `compare-view`/`compare-pane-{0,1}` 377 pt wide each (headless rects 371,107.13 and 754,107.13, 377×520), zoom/rotate shared: headless compare 2 panes; real window caption `a.jpg · 1000×750 · 125% · 0° 对比 2 个文件（缩放/旋转同步）`, `c` again returns to single viewer, screenshot `/tmp/lr/shots/b12-compare.png`, `/tmp/lr/b12-results.json`. Subset: panes use embedded thumbnails (not full originals), max 4 panes, no per-pane independent zoom. |
 | VIEW-15 | `ImageView` keyboard shortcuts | DONE (subset) | viewer keyboard matrix now tracked per key in §8 shortcuts (35 DONE / 2 PARTIAL / 1 DROP: arrows, Space, Home/End/PageUp/Down, ⌘↑/↓, `=`/`-`, `0`, `z`, `r`/`R`/`[`/`]`, ⇧B, `m`, `e`, `s`, Escape, ⌃⌘F); row text was stale. |
 
 ## 4. 搜索
@@ -300,6 +300,7 @@ Lap settings tabs: General 0, Grid 2, Viewer 3, RAW 4, Metadata 9, Search 5, Adv
 
 ## Open owner-reported rows
 
+- Behavior pass 26 (2026-12-21): VIEW-12 navigator panel (viewer-navigator, modes 自动/始终/隐藏, sizes 160/240/320/400, viewport rect/zoom, 3×3 sharpness grid), VIEW-13 real ARW decode via lap-rune LibRaw proxy (fixture /tmp/lr/raw/LTM09170.ARW, viewer label RAW 解码预览), VIEW-14 compare panes via viewer `c` (2–4 selected records, shared zoom/rotate), VIEW-07 flipped on video auto-play/loop evidence; evidence `/tmp/lr/shots/b12-*`, `/tmp/lr/b12-results.json` (b12_test 14/14).
 - Behavior pass 25 (2026-12-21): GRID-12 grid error/retry panel (`grid-error` + 重试), DLG-09 重复与相似 dialog 23 (duplicate_groups + 选中重复项/显示 + similar groups), SHELL-04 inline rail sort pills (person/tag/camera/location/calendar), RAIL-04/05/06 flips (calendar/tag sort pills persisted, people view with face_enabled); evidence `/tmp/lr/shots/b11-*`, `/tmp/lr/b11-results.json`.
 - Behavior pass 24 (2026-12-21): library manager dialog 22 (add/edit/hide/reorder/remove via LibraryStore), metadata 拍摄时间 edit (`set_file_taken_date`), 地点 list in camera rail view (`location_file_ids`); stale rows VIEW-02/15, DLG-08/11, SEARCH-03 flipped on existing evidence; evidence `/tmp/lr/shots/b10-*`, `/tmp/lr/b10-results.json`.
 - Behavior pass 23 (2026-12-21): 添加到合集 picker dialog 20 (B / context; add/complete/remove counts + 新建并添加), 刷新文件信息 dialog 21 (off-thread `refresh_file_info`, 1234×777 update), viewer backgrounds 6-step luminance 7→243, fullscreen sidebar hidden + caption kept; evidence `/tmp/lr/shots/b9-*`, `/tmp/lr/b9-results.json`.
