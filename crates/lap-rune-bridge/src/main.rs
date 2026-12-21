@@ -2278,6 +2278,11 @@ struct AppState {
     lib_name_edit: TextEdit,
     lib_path_edit: TextEdit,
     lib_edit_id: Cell<i64>,
+    /// GRID-12: last filter query error (non-empty shows the grid error/retry panel).
+    filter_error: RefCell<String>,
+    /// DLG-09 dedup dialog data.
+    dedup_groups: RefCell<Vec<lap_core::DuplicateGroup>>,
+    similar_groups: RefCell<Vec<lap_core::SimilarGroupRow>>,
     xmp_auto_writeback: Cell<bool>,
     db_storage_dir: RefCell<Option<String>>,
     thumbnail_cache_dir: RefCell<Option<String>>,
@@ -2546,7 +2551,17 @@ fn apply_filters(s: &AppState) {
         sort: Some(sort.to_string()),
     };
     let db = s.db_path.borrow().clone();
-    let queried = SqliteFileQuery::new(&db).query_files(&q).unwrap_or_else(|_| all.clone());
+    let queried = match SqliteFileQuery::new(&db).query_files(&q) {
+        Ok(records) => {
+            s.filter_error.borrow_mut().clear();
+            records
+        }
+        Err(error) => {
+            // GRID-12: keep the last good list on screen and surface the failure with a retry.
+            *s.filter_error.borrow_mut() = error;
+            all.clone()
+        }
+    };
     let visible: Vec<FileRecord> = queried
         .iter()
         .filter(|record| match selected_ids {
@@ -4237,6 +4252,28 @@ fn add_selected_to_collection(s: &mut AppState) {
     }
 }
 
+/// Per-view sort pill for a rail header (SHELL-04): cycles `key` in the settings and persists.
+fn rail_sort_pill(s: &AppState, key: &'static str, title: &'static str, options: [&'static str; 4]) -> El {
+    let cur = settings_extra_value(s, key).parse::<usize>().unwrap_or(0).min(3);
+    lap_pill(format!("rail-sort-{key}"), format!("↕ {title}: {}", options[cur]), cur != 0, move |st: &mut AppState, _| {
+        let next = (st.settings_values.borrow().get(key).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) + 1) % 4;
+        st.settings_values.borrow_mut().insert(key.to_string(), next.to_string());
+        let _ = save_ui_state(st);
+    })
+}
+
+/// DLG-09: load duplicate + similar groups and open the dedup dialog.
+fn open_dedup_dialog(st: &mut AppState) {
+    let db = st.db_path.borrow().clone();
+    *st.dedup_groups.borrow_mut() = lap_core::duplicate_groups(&db, 50).unwrap_or_default();
+    *st.similar_groups.borrow_mut() = lap_core::similar_groups_list(&db, 50).unwrap_or_default();
+    let summary = lap_core::scan_duplicates(&db, || false)
+        .map(|o| format!("重复: {} 组 / {} 个文件", o.groups, o.duplicate_files))
+        .unwrap_or_else(|e| format!("重复扫描错误: {e}"));
+    *st.dialog_result.borrow_mut() = summary;
+    st.dialog.set(23);
+}
+
 /// Configured library file path (None when started without `--library-file`).
 fn library_file_of(st: &AppState) -> Option<PathBuf> {
     st.library_file.as_ref().clone()
@@ -5195,6 +5232,7 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(ui_label("人物搜索", 11.0, 700.0, ui_muted()))
                         .child(settings_toggle_row(s, "启用人脸识别", "face_enabled", "（检测/嵌入后端已存在）"))
                         .child(settings_cycle_row(s, "人脸聚类阈值", "face_cluster_threshold", &["很高", "高", "中", "低"], ""))
+                        .child(settings_row_el("重复与相似（内容哈希分组 + 相似组）", lap_pill("settings-dedup-open", "重复与相似".to_string(), false, |st: &mut AppState, _| open_dedup_dialog(st))))
                         .child(settings_row_el("人脸聚类（按阈值分组已嵌入的人脸）", lap_pill("face-cluster-run", "运行聚类".to_string(), false, |st: &mut AppState, _| {
                             let db = st.db_path.borrow().clone();
                             let idx = settings_extra_value(st, "face_cluster_threshold").parse::<usize>().unwrap_or(2).min(lap_core::FACE_CLUSTER_EPSILONS.len() - 1);
@@ -5475,6 +5513,66 @@ fn lap_dialog(s: &AppState) -> El {
                     .child(ui_label(if s.refresh_job.borrow().is_some() { "正在刷新…" } else { "" }, 11.0, 400.0, ui_muted())),
             )
         }
+        23 => {
+            let groups = s.dedup_groups.borrow().clone();
+            let similar = s.similar_groups.borrow().clone();
+            let mut list = col().w_full().gap(4.0);
+            if groups.is_empty() {
+                list = list.child(ui_label("没有重复内容的文件组（按存储的内容哈希分组）。", 11.5, 400.0, ui_muted()));
+            }
+            for (idx, group) in groups.iter().enumerate() {
+                let names: Vec<String> = group.files.iter().map(|(_, n, _)| n.clone()).collect();
+                let total: i64 = group.files.iter().map(|(_, _, sz)| *sz).sum();
+                let members: Vec<i64> = group.files.iter().map(|(id, _, _)| *id).collect();
+                list = list.child(
+                    row().key(format!("dedup-group-{idx}")).w_full().min_h(34.0).px(8.0).gap(6.0).center_y().radius(8.0).fill(ui_control())
+                        .child(col().grow(1.0).gap(2.0)
+                            .child(ui_label(format!("{}  ·  {} 个文件 · {}", names.join(", "), members.len(), human_bytes(total)), 11.5, 500.0, ui_text()))
+                            .child(ui_label(format!("哈希 {}", &group.key[..group.key.len().min(16)]), 10.0, 400.0, ui_muted())))
+                        .child(lap_pill(format!("dedup-select-{idx}"), "选中重复项".to_string(), false, {
+                            let members = members.clone();
+                            move |st: &mut AppState, _| {
+                            let extras: std::collections::HashSet<i64> = members.iter().skip(1).copied().collect();
+                            *st.multi_selected.borrow_mut() = extras;
+                            *st.search_status.borrow_mut() = format!("已选 {} 个重复项（保留每组的第一个）", members.len().saturating_sub(1));
+                            st.dialog.set(0);
+                            }
+                        }))
+                        .child(lap_pill(format!("dedup-show-{idx}"), "显示".to_string(), false, move |st: &mut AppState, _| {
+                            st.custom_filter_ids.replace(Some(members.clone()));
+                            st.calendar_day.replace(None);
+                            st.dialog.set(0);
+                            apply_filters(st);
+                        })),
+                );
+            }
+            list = list.child(ui_label(format!("相似照片组  {}", similar.len()), 11.0, 700.0, ui_muted()));
+            if similar.is_empty() {
+                list = list.child(ui_label("尚未生成相似组：在「搜索」设置里点「扫描相似」。", 11.5, 400.0, ui_muted()));
+            }
+            for (idx, g) in similar.iter().take(30).enumerate() {
+                let gid = g.group_id;
+                list = list.child(
+                    row().key(format!("similar-group-{idx}")).w_full().h(28.0).px(8.0).gap(6.0).center_y().radius(8.0)
+                        .child(ui_label(format!("{}  ·  {} 个文件", if g.representative.is_empty() { format!("#{gid}") } else { g.representative.clone() }, g.count), 11.5, 400.0, ui_text()))
+                        .child(rune::el().grow(1.0))
+                        .child(lap_pill(format!("similar-show-{idx}"), "显示".to_string(), false, move |st: &mut AppState, _| {
+                            let db = st.db_path.borrow().clone();
+                            if let Ok(ids) = lap_core::similarity_group_file_ids(&db, gid) {
+                                st.custom_filter_ids.replace(Some(ids));
+                                st.dialog.set(0);
+                                apply_filters(st);
+                            }
+                        })),
+                );
+            }
+            (
+                "重复与相似",
+                col().gap(10.0)
+                    .child(ui_label("按存储的内容哈希分组；「选中重复项」选中每组除第一个之外的文件，关闭后可用删除键处理。", 11.0, 400.0, ui_muted()))
+                    .child(col().w_full().h(300.0).gap(4.0).scroll(ScrollSpec { stick_bottom: false }).child(list)),
+            )
+        }
         22 => {
             let entries = s.library_entries.borrow().clone();
             let has_file = s.library_file.as_ref().is_some();
@@ -5701,6 +5799,7 @@ fn lap_dialog(s: &AppState) -> El {
         }),
         21 => lap_dialog_button("dialog-confirm", "开始刷新", true, |st: &mut AppState, _| start_refresh_info(st)),
         22 => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| { let _ = reload_library_entries(st); st.dialog.set(7); }),
+        23 => lap_dialog_button("dedup-rescan", "重新扫描", true, |st: &mut AppState, _| open_dedup_dialog(st)),
         16 => lap_dialog_button("dialog-confirm", "清理", true, |st: &mut AppState, _| {
             let db = st.db_path.borrow().clone();
             let root = state_cache_root(st);
@@ -5929,6 +6028,7 @@ fn lap_screen_view(s: &AppState) -> El {
                     st.calendar_month_index.set(n.min(month_count.saturating_sub(1)));
                 }))
                 .child(rune::el().grow(1.0))
+                .child(rail_sort_pill(s, "calendar_sort", "日历", ["拍摄升序", "拍摄降序", "创建升序", "创建降序"]))
                 .child(ui_label(format!("{} 个日期", counts.len()), 11.0, 400.0, ui_muted()));
             let mut weekdays = row().w_full().gap(6.0);
             for label in ["日", "一", "二", "三", "四", "五", "六"] {
@@ -5998,7 +6098,7 @@ fn lap_screen_view(s: &AppState) -> El {
                 _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             });
             let mut view = col().key("people-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(12.0).fill(ui_main());
-            view = view.child(row().w_full().center_y().child(ui_label(format!("人物  {}", people.len()), 16.0, 700.0, ui_text())));
+            view = view.child(row().w_full().center_y().child(ui_label(format!("人物  {}", people.len()), 16.0, 700.0, ui_text())).child(rune::el().grow(1.0)).child(rail_sort_pill(s, "person_sort", "人物", ["名称升序", "名称降序", "数量升序", "数量降序"])));
             if people.is_empty() {
                 return view.child(ui_label("暂无人物", 13.0, 400.0, ui_muted()));
             }
@@ -6047,7 +6147,7 @@ fn lap_screen_view(s: &AppState) -> El {
                 _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             });
             let mut view = col().key("tags-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(10.0).fill(ui_main());
-            view = view.child(ui_label(format!("标签  {}", tags.len()), 16.0, 700.0, ui_text()));
+            view = view.child(row().w_full().center_y().child(ui_label(format!("标签  {}", tags.len()), 16.0, 700.0, ui_text())).child(rune::el().grow(1.0)).child(rail_sort_pill(s, "tag_sort", "标签", ["名称升序", "名称降序", "数量升序", "数量降序"])));
             let mut wrap = col().w_full().gap(8.0);
             for chunk in tags.chunks(5) {
                 let mut r = row().w_full().gap(8.0);
@@ -6203,7 +6303,7 @@ fn lap_screen_view(s: &AppState) -> El {
             sort_name_count(&mut cameras, cam_mode);
             sort_name_count(&mut lenses, cam_mode);
             let mut view = col().key("camera-view").w_full().grow(1.0).min_h(0.0).px(18.0).py(14.0).gap(10.0).fill(ui_main());
-            view = view.child(ui_label(format!("相机  {}  ·  镜头 {}", cameras.len(), lenses.len()), 16.0, 700.0, ui_text()));
+            view = view.child(row().w_full().center_y().child(ui_label(format!("相机  {}  ·  镜头 {}", cameras.len(), lenses.len()), 16.0, 700.0, ui_text())).child(rune::el().grow(1.0)).child(rail_sort_pill(s, "camera_sort", "相机", ["名称升序", "名称降序", "数量升序", "数量降序"])).child(rail_sort_pill(s, "location_sort", "地点", ["名称升序", "名称降序", "数量升序", "数量降序"])));
             let mut list = col().w_full().gap(8.0);
             list = list.child(ui_label("相机型号", 11.0, 700.0, ui_muted()));
             for (idx, (name, count)) in cameras.iter().take(40).enumerate() {
@@ -7275,6 +7375,23 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 v
             }
         }
+    } else if !s.filter_error.borrow().is_empty() {
+        let error = s.filter_error.borrow().clone();
+        col()
+            .key("grid-error")
+            .role("error")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(10.0)
+            .fill(ui_main())
+            .child(ui_label("⚠", 30.0, 400.0, ui_accent()))
+            .child(ui_label("加载文件列表失败", 15.0, 700.0, ui_text()))
+            .child(ui_label(error, 11.5, 400.0, ui_muted()))
+            .child(lap_pill("grid-retry", "重试".to_string(), false, |st: &mut AppState, _| {
+                st.filter_error.borrow_mut().clear();
+                apply_filters(st);
+            }))
     } else if s.records.borrow().is_empty() {
         col()
             .key("empty-state")
@@ -7517,7 +7634,7 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         shell = shell.child(info);
     }
     let dlg = s.dialog.get();
-    if (1..=7).contains(&dlg) || (16..=22).contains(&dlg) {
+    if (1..=7).contains(&dlg) || (16..=23).contains(&dlg) {
         col()
             .key("lap-root")
             .w_full()
@@ -11975,6 +12092,9 @@ fn main() {
             lib_name_edit: TextEdit::new(String::new()),
             lib_path_edit: TextEdit::new(String::new()),
             lib_edit_id: Cell::new(0),
+            filter_error: RefCell::new(String::new()),
+            dedup_groups: RefCell::new(Vec::new()),
+            similar_groups: RefCell::new(Vec::new()),
             xmp_auto_writeback: Cell::new(xmp_default),
             db_storage_dir: RefCell::new(initial_db_dir),
             thumbnail_cache_dir: RefCell::new(initial_cache_dir),

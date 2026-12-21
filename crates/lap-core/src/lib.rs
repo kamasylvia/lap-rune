@@ -3246,6 +3246,94 @@ where
     })
 }
 
+/// One duplicate-content group: stored hash key plus `(file id, name, size)` members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateGroup {
+    pub key: String,
+    pub files: Vec<(i64, String, i64)>,
+}
+
+/// List duplicate groups (same stored content hash, more than one member), largest group first.
+pub fn duplicate_groups(db_path: &std::path::Path, limit: usize) -> Result<Vec<DuplicateGroup>, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open read-only {}: {}", db_path.display(), e))?;
+    let has_ci = table_exists(&conn, "afiles")? && table_has_column(&conn, "afiles", "content_identifier")?;
+    let has_hash = table_has_column(&conn, "afiles", "hash")?;
+    let hash_expr = match (has_ci, has_hash) {
+        (true, true) => "COALESCE(NULLIF(content_identifier,''), NULLIF(hash,''))",
+        (true, false) => "NULLIF(content_identifier,'')",
+        (false, true) => "NULLIF(hash,'')",
+        (false, false) => return Err("afiles has no content_identifier/hash column".to_string()),
+    };
+    let has_size = table_has_column(&conn, "afiles", "size")?;
+    let size_expr = if has_size { "COALESCE(size, 0)" } else { "0" };
+    let mut stmt = conn
+        .prepare(&format!("SELECT {hash_expr}, id, COALESCE(name, ''), {size_expr} FROM afiles WHERE {hash_expr} IS NOT NULL ORDER BY {hash_expr}, id"))
+        .map_err(|e| format!("prepare dedup list: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))
+        .map_err(|e| format!("run dedup list: {e}"))?;
+    let mut groups: Vec<DuplicateGroup> = Vec::new();
+    for row in rows {
+        let (key, id, name, size) = row.map_err(|e| format!("read dedup row: {e}"))?;
+        match groups.last_mut() {
+            Some(g) if g.key == key => g.files.push((id, name, size)),
+            _ => groups.push(DuplicateGroup { key, files: vec![(id, name, size)] }),
+        }
+    }
+    groups.retain(|g| g.files.len() > 1);
+    groups.sort_by(|a, b| b.files.len().cmp(&a.files.len()).then_with(|| a.key.cmp(&b.key)));
+    groups.truncate(limit);
+    Ok(groups)
+}
+
+/// File ids of one persisted similar-photo group (empty when the group or table is missing).
+pub fn similarity_group_file_ids(db_path: &std::path::Path, group_id: i64) -> Result<Vec<i64>, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open read-only {}: {}", db_path.display(), e))?;
+    if !table_exists(&conn, "similarity_group_items")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT file_id FROM similarity_group_items WHERE group_id = ?1 ORDER BY score DESC, file_id")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([group_id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// One persisted similar-photo group from `similarity_groups` (written by `group_similar_images`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimilarGroupRow {
+    pub group_id: i64,
+    pub representative: String,
+    pub count: i64,
+}
+
+/// Similar groups, largest first; empty when the similarity tables do not exist yet.
+pub fn similar_groups_list(db_path: &std::path::Path, limit: usize) -> Result<Vec<SimilarGroupRow>, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open read-only {}: {}", db_path.display(), e))?;
+    if !table_exists(&conn, "similarity_groups")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT g.id, COALESCE(a.name, ''), g.file_count FROM similarity_groups g LEFT JOIN afiles a ON a.id = g.representative_file_id ORDER BY g.file_count DESC, g.id LIMIT ?1")
+        .map_err(|e| format!("prepare similar list: {e}"))?;
+    let rows = stmt
+        .query_map([limit as i64], |r| Ok(SimilarGroupRow { group_id: r.get(0)?, representative: r.get(1)?, count: r.get(2)? }))
+        .map_err(|e| format!("run similar list: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
 pub fn folder_album_id(db_path: &std::path::Path, folder_id: i64) -> Result<i64, String> {
     let conn = rusqlite::Connection::open_with_flags(
         db_path,
