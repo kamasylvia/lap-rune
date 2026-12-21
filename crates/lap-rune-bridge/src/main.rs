@@ -5,7 +5,7 @@
 //!
 //! The read path uses the standalone `SqliteFileQuery` backend (read-only
 //! rusqlite, no Tauri). The job path uses the host `LapService`
-//! (`lap_rune::service`) so the bridge proves the same object serves both.
+//! (`lap_native` helpers + `lap_core` service traits) so the Rune shell has no Tauri dependency.
 //!
 //! Run headlessly:
 //!   lap-rune-bridge --db <library.db> --snap out.png
@@ -34,7 +34,33 @@ use lap_core::{
     SqliteFileQuery, SqliteFolderQuery, SqlitePersonQuery,
     StaticReleaseManifest,
 };
-use lap_rune::service::LapService;
+/// Bridge-local `ThumbnailMigrationBackend` (POC): counts files under the active
+/// cache root and reports no in-flight cancellation. Replaces the legacy
+/// `lap_rune::service::LapService` so the bridge graph has no Tauri crates.
+#[derive(Debug, Clone)]
+struct LapService {
+    cache_root: PathBuf,
+}
+
+impl lap_core::ThumbnailMigrationBackend for LapService {
+    fn thumbnail_cache_migration_count(&self) -> Result<u64, String> {
+        let (files, _bytes) = lap_core::cache_migration_count(&self.cache_root);
+        Ok(files)
+    }
+
+    fn change_thumbnail_cache(
+        &self,
+        _request: &lap_core::ThumbnailMigrationRequest,
+        _operation_id: &str,
+        _progress: &mut dyn FnMut(lap_core::MigrationProgress),
+    ) -> Result<(), String> {
+        Err("thumbnail cache migration is not implemented in the bridge POC".to_string())
+    }
+
+    fn cancel_thumbnail_cache_migration(&self, _operation_id: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+}
 use rune::{
     App, AppSpec, ColorScheme, Cx, El, Image, ImageCache, Key, KeyEvent, MediaSource,
     PlayerState, PresentedOutcome, Player, ScrollPos, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, Waker,
@@ -5575,7 +5601,7 @@ fn record_af_areas(s: &AppState, record: &FileRecord) -> (Vec<AfBox>, String) {
     let areas: Vec<AfBox> = lap_core::original_file_path(&db, record.id)
         .ok()
         .flatten()
-        .map(|path| lap_rune::t_af_area::read_af_areas(path.to_string_lossy().as_ref()))
+        .map(|path| lap_native::af_area::read_af_areas(path.to_string_lossy().as_ref()))
         .unwrap_or_default()
         .into_iter()
         .map(|area| (area.x as f32, area.y as f32, area.width as f32, area.height as f32))
@@ -5604,10 +5630,10 @@ fn viewer_image_el(s: &AppState, record: &FileRecord, index: usize, w: f32, h: f
         if let Ok(Some(path)) = lap_core::original_file_path(&db, record.id) {
             let mut cache = s.original_cache.borrow_mut();
             let loaded = cache.entry(record.id + 20_000_000).or_insert_with(|| {
-                let bytes = lap_rune::t_libraw::get_raw_thumbnail(
+                let bytes = lap_native::libraw::get_raw_thumbnail(
                     &path.to_string_lossy(),
                     1600,
-                    lap_rune::t_raw_display::RawDisplayOptions::rendered_bright(),
+                    lap_native::raw_display::RawDisplayOptions::rendered_bright(),
                 )
                 .ok()
                 .flatten()?;
@@ -10773,7 +10799,7 @@ fn main() {
             let is_heic = matches!(ext.as_str(), "heic" | "heif");
             let is_raw = matches!(ext.as_str(), "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2" | "pef" | "srw");
             if is_heic {
-                let bytes = lap_rune::t_heif::get_heif_thumbnail(
+                let bytes = lap_native::heif::get_heif_thumbnail(
                     &src.to_string_lossy(),
                     1,
                     256,
@@ -10788,10 +10814,10 @@ fn main() {
                 return Ok(bytes.len() as u64);
             }
             if is_raw {
-                let bytes = lap_rune::t_libraw::get_raw_thumbnail(
+                let bytes = lap_native::libraw::get_raw_thumbnail(
                     &src.to_string_lossy(),
                     256,
-                    lap_rune::t_raw_display::RawDisplayOptions::rendered_bright(),
+                    lap_native::raw_display::RawDisplayOptions::rendered_bright(),
                 )?
                 .ok_or_else(|| format!("raw thumbnail unavailable: {}", src.display()))?;
                 if let Some(parent) = out.parent() {
@@ -12254,12 +12280,12 @@ fn main() {
             let size = parts.get(2).and_then(|v| v.parse::<u32>().ok()).unwrap_or(256);
             let mut dir_fallback = |src: &Path, out: &Path, ext: &str| -> Result<u64, String> {
                 let bytes = if matches!(ext, "heic" | "heif") {
-                    lap_rune::t_heif::get_heif_thumbnail(&src.to_string_lossy(), 1, size)?
+                    lap_native::heif::get_heif_thumbnail(&src.to_string_lossy(), 1, size)?
                         .ok_or_else(|| format!("heif thumbnail unavailable: {}", src.display()))?
                 } else if matches!(ext, "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2" | "pef" | "srw") {
-                    lap_rune::t_libraw::get_raw_thumbnail(
+                    lap_native::libraw::get_raw_thumbnail(
                         &src.to_string_lossy(), size,
-                        lap_rune::t_raw_display::RawDisplayOptions::rendered_bright(),
+                        lap_native::raw_display::RawDisplayOptions::rendered_bright(),
                     )?.ok_or_else(|| format!("raw thumbnail unavailable: {}", src.display()))?
                 } else {
                     return Err(format!("no directory thumbnail fallback for {ext}"));
@@ -13020,7 +13046,15 @@ fn main() {
 
     let job_status = Rc::new(RefCell::new("job: idle".to_string()));
     if cli.demo_migration_count {
-        run_migration_job(LapService, Rc::clone(&job_status));
+        run_migration_job(
+            LapService {
+                cache_root: cli
+                    .cache_root
+                    .clone()
+                    .unwrap_or_else(rune_default_cache_dir),
+            },
+            Rc::clone(&job_status),
+        );
     }
 
     let mut image_paths = vec![cli.thumb_path.clone()];
@@ -13089,7 +13123,7 @@ fn main() {
             .collect();
         (points, areas, "env-seam")
     } else {
-        let areas = lap_rune::t_af_area::read_af_areas(
+        let areas = lap_native::af_area::read_af_areas(
             cli.thumb_path.to_string_lossy().as_ref(),
         );
         let points = areas

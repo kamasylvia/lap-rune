@@ -28,6 +28,7 @@ opt-level = 3
 [dependencies]
 drag = { path = "vendor/drag" }
 lap-core = { path = "../crates/lap-core" }
+lap-native = { path = "../crates/lap-native" }
 tauri = { version = "2", features = [
     "macos-private-api",
     "protocol-asset",

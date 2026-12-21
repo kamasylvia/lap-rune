@@ -7,7 +7,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 lap-core = { path = "../lap-core" }
-lap-rune = { path = "../../src-tauri" }
+lap-native = { path = "../lap-native" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "d8d023646447a5d64c9ee0eac125885314c74e19", default-features = false, features = ["accessibility", "embedded-fonts", "jpeg", "macos-media", "media", "metal-backend", "png", "text-edit", "tooling", "uber-shaders", "virtual-list"] }
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs"] }
 ndarray = "0.16"
