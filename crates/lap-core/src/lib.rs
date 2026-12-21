@@ -3591,9 +3591,9 @@ pub fn relocate_folder_thumbs(
     }
     let mut stmt = conn
         .prepare(
-            "SELECT DISTINCT t.thumb_key FROM athumbs t JOIN afiles f ON f.id = t.file_id \
+             "SELECT DISTINCT t.thumb_key FROM athumbs t JOIN afiles f ON f.id = t.file_id \
              JOIN afolders fo ON fo.id = f.folder_id \
-             WHERE t.thumb_key IS NOT NULL AND (fo.id = ?1 OR fo.path LIKE (SELECT path FROM afolders WHERE id = ?1) || '/%')",
+             WHERE t.thumb_key IS NOT NULL AND (fo.id = ?1 OR fo.path LIKE (SELECT path FROM afolders WHERE id = ?1) || '/%' OR fo.path LIKE (SELECT path FROM afolders WHERE id = ?1) || '\\%')",
         )
         .map_err(|e| format!("prepare thumb keys: {e}"))?;
     let rows = stmt
@@ -3757,7 +3757,7 @@ impl FolderOps {
             return Err(error);
         }
         tx.execute(
-            "UPDATE afolders SET album_id = ?1, modified_at = ?2 WHERE id = ?3 OR path LIKE ?4 || '/%'",
+            "UPDATE afolders SET album_id = ?1, modified_at = ?2 WHERE id = ?3 OR path LIKE ?4 || '/%' OR path LIKE ?4 || '\\%'",
             rusqlite::params![new_album_id, Self::now_secs(), folder_id, new_path_s],
         )
         .map_err(|e| format!("update folder album: {e}"))?;
@@ -3815,7 +3815,7 @@ impl FolderOps {
         let mut ids = vec![folder_id];
         {
             let mut stmt = conn
-                .prepare("SELECT id FROM afolders WHERE path LIKE ?1 || '/%'")
+                .prepare("SELECT id FROM afolders WHERE path LIKE ?1 || '/%' OR path LIKE ?1 || '\\%'")
                 .map_err(|e| format!("prepare descendants: {e}"))?;
             let rows = stmt
                 .query_map([&path], |r| r.get::<_, i64>(0))

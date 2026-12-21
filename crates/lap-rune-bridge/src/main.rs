@@ -5527,10 +5527,20 @@ fn record_histogram(s: &AppState, record: &FileRecord) -> [u32; 16] {
     let computed = lap_core::original_file_path(&db, record.id)
         .ok()
         .flatten()
-        .and_then(|path| image::open(&path).ok())
-        .map(|img| {
-            let small = img.thumbnail(512, 512).into_rgb8();
-            lap_core::luminance_histogram(small.as_raw())
+        .and_then(|path| {
+            if record.file_type == Some(2) {
+                return None;
+            }
+            // Reuse the viewer's scaled ImageCache decode (512 px target) instead of
+            // decoding the full original again: full 50MP decode spiked RSS ~150MB.
+            let image = s.image_cache.file_scaled_with_limits(&path, 512.0, 1.0, viewer_decode_limits());
+            image.pixels().with_rgba(|_, _, rgba| {
+                let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+                for px in rgba.chunks_exact(4) {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+                lap_core::luminance_histogram(&rgb)
+            })
         });
     let value = computed.unwrap_or(*s.histogram);
     s.hist_cache.borrow_mut().insert(record.id, value);
