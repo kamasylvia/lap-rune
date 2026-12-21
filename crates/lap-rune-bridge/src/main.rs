@@ -2306,6 +2306,8 @@ struct AppState {
     lib_name_edit: TextEdit,
     lib_path_edit: TextEdit,
     lib_edit_id: Cell<i64>,
+    /// SHELL-10 name for the next saved smart album.
+    smart_album_name_edit: TextEdit,
     /// DLG-15 editable capture fields (DB only).
     meta_camera_edit: TextEdit,
     meta_lens_edit: TextEdit,
@@ -4004,6 +4006,8 @@ const SETTINGS_EXTRA_DEFAULTS: &[(&str, &str)] = &[
     ("sidebar_hidden", "false"),
     ("image_search_threshold", "2"), ("similar_group_threshold", "1"),
     ("face_enabled", "false"), ("face_cluster_threshold", "2"),
+    // SHELL-10 saved smart albums: `name\trule` per line (rule must start with `rule:`).
+    ("saved_smart_albums", ""),
     ("import_xmp_sidecars", "true"), ("default_creator", ""), ("default_copyright", ""),
 ];
 
@@ -4520,6 +4524,45 @@ fn start_dir_thumbs(st: &mut AppState) {
     *st.dir_thumb_job.borrow_mut() = Some(std::thread::spawn(move || {
         lap_core::generate_directory_thumbnails(&dir, &output, 256, None)
     }));
+}
+
+/// SHELL-10: persisted saved smart albums (`name=rule|name=rule` in the `saved_smart_albums` setting;
+/// the settings JSON layer escapes no control characters, so separators are plain ASCII).
+fn saved_smart_albums(s: &AppState) -> Vec<(String, String)> {
+    settings_extra_value(s, "saved_smart_albums")
+        .split('|')
+        .filter_map(|l| l.split_once('=').map(|(n, r)| (n.trim().to_string(), r.trim().to_string())))
+        .filter(|(n, r)| !n.is_empty() && r.starts_with("rule:"))
+        .collect()
+}
+
+fn save_smart_albums(s: &mut AppState, entries: &[(String, String)]) {
+    let value = entries.iter().map(|(n, r)| format!("{n}={r}")).collect::<Vec<_>>().join("|");
+    s.settings_values.borrow_mut().insert("saved_smart_albums".to_string(), value);
+    let _ = save_ui_state(s);
+}
+
+/// SHELL-10: save the current `rule:` search text under the typed name.
+fn save_current_smart_album(st: &mut AppState) {
+    let name = st.smart_album_name_edit.text.trim().to_string();
+    let rule = st.search_edit.text.trim().to_string();
+    if name.is_empty() || name.contains('|') || name.contains('=') {
+        *st.dialog_result.borrow_mut() = "智能相册错误: 名称不能为空且不能含 | 或 =".to_string();
+        return;
+    }
+    if !rule.starts_with("rule:") {
+        *st.dialog_result.borrow_mut() = format!("智能相册错误: 当前搜索不是 rule: 规则（{rule}）");
+        return;
+    }
+    let mut entries = saved_smart_albums(st);
+    if let Some(slot) = entries.iter_mut().find(|(n, _)| n == &name) {
+        slot.1 = rule;
+    } else {
+        entries.push((name.clone(), rule));
+    }
+    save_smart_albums(st, &entries);
+    st.smart_album_name_edit.text.clear();
+    *st.dialog_result.borrow_mut() = format!("已保存智能相册「{name}」");
 }
 
 fn start_refresh_info(state: &mut AppState) {
@@ -5584,6 +5627,44 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(settings_toggle_row(s, "启用人脸识别", "face_enabled", "（检测/嵌入后端已存在）"))
                         .child(settings_cycle_row(s, "人脸聚类阈值", "face_cluster_threshold", &["很高", "高", "中", "低"], ""))
                         .child(settings_row_el("重复与相似（内容哈希分组 + 相似组）", lap_pill("settings-dedup-open", "重复与相似".to_string(), false, |st: &mut AppState, _| open_dedup_dialog(st))))
+                        .child(ui_label("智能相册（SHELL-10）：当前搜索必须是 `rule:` 规则", 11.0, 700.0, ui_muted()))
+                        .child(row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
+                            .child(text_input(&s.smart_album_name_edit, TextStyle::new(12.0, 400.0)).w_full().label("智能相册名称").color(ui_text()).on_edit(|st: &mut AppState| &mut st.smart_album_name_edit).key("smart-album-name-input").role("dialog-field")))
+                        .child(lap_pill("smart-album-save", "保存智能相册".to_string(), false, |st: &mut AppState, _| save_current_smart_album(st)))
+                        .child({
+                            let mut list = col().w_full().gap(4.0);
+                            let entries = saved_smart_albums(s);
+                            if entries.is_empty() {
+                                list = list.child(ui_label("尚无智能相册", 11.0, 400.0, ui_muted()));
+                            }
+                            for (idx, (name, rule)) in entries.iter().enumerate() {
+                                let name = name.clone();
+                                let rule = rule.clone();
+                                list = list.child(
+                                    row().key(format!("smart-album-row-{idx}")).w_full().h(34.0).px(10.0).gap(8.0).center_y().radius(8.0).fill(ui_tile())
+                                        .child(ui_label(name.clone(), 12.0, 600.0, ui_text()))
+                                        .child(ui_label(rule.clone(), 10.5, 400.0, ui_muted()))
+                                        .child(rune::el().grow(1.0))
+                                        .child(lap_pill(format!("smart-album-apply-{idx}"), "应用".to_string(), false, {
+                                            let rule = rule.clone();
+                                            move |st: &mut AppState, _| {
+                                                st.search_edit.text = rule.clone();
+                                                st.screen_mode.set(6);
+                                                st.dialog.set(0);
+                                            }
+                                        }))
+                                        .child(lap_pill(format!("smart-album-del-{idx}"), "删除".to_string(), false, {
+                                            let name = name.clone();
+                                            move |st: &mut AppState, _| {
+                                                let entries: Vec<(String, String)> = saved_smart_albums(st).into_iter().filter(|(n, _)| n != &name).collect();
+                                                save_smart_albums(st, &entries);
+                                                *st.dialog_result.borrow_mut() = format!("已删除智能相册「{name}」");
+                                            }
+                                        })),
+                                );
+                            }
+                            list
+                        })
                         .child(settings_row_el("人脸聚类（按阈值分组已嵌入的人脸）", lap_pill("face-cluster-run", "运行聚类".to_string(), false, |st: &mut AppState, _| {
                             let db = st.db_path.borrow().clone();
                             let idx = settings_extra_value(st, "face_cluster_threshold").parse::<usize>().unwrap_or(2).min(lap_core::FACE_CLUSTER_EPSILONS.len() - 1);
@@ -6874,6 +6955,21 @@ fn lap_bulk_run(s: &mut AppState, action: u8) {
             for id in &ids { if lap_core::set_file_rating(&db, *id, 5).is_ok() { n += 1; xmp_sync(s, *id, None, Some(5), None); } }
             result = format!("批量评分 ★5：{n} 个文件");
         }
+        5 => {
+            let mut n = 0;
+            for id in &ids { if lap_core::set_file_favorite(&db, *id, false).is_ok() { n += 1; xmp_sync(s, *id, Some(false), None, None); } }
+            result = format!("批量取消收藏 {n} 个文件");
+        }
+        6 | 7 => {
+            let ratings: std::collections::HashMap<i64, i64> = s.records.borrow().iter().map(|r| (r.id, r.rating.unwrap_or(0))).collect();
+            let mut n = 0;
+            for id in &ids {
+                let cur = ratings.get(id).copied().unwrap_or(0);
+                let next = if action == 6 { (cur + 1).min(5) } else { (cur - 1).max(0) };
+                if lap_core::set_file_rating(&db, *id, next).is_ok() { n += 1; xmp_sync(s, *id, None, Some(next as u8), None); }
+            }
+            result = if action == 6 { format!("批量评分 +1：{n} 个文件") } else { format!("批量评分 -1：{n} 个文件") };
+        }
         3 => {
             let tag = { let t = s.tag_filter_edit.text.trim().to_string(); if t.is_empty() { "选中".to_string() } else { t } };
             result = match lap_core::TagStore::apply_to_files(&db, &ids, &tag) {
@@ -6920,10 +7016,16 @@ fn lap_bulk_run(s: &mut AppState, action: u8) {
 }
 
 fn lap_bulk_bar(s: &AppState) -> El {
-    let n = s.multi_selected.borrow().len();
+    let selected = s.multi_selected.borrow();
+    let n = selected.len();
+    let total: i64 = s.records.borrow().iter().filter(|r| selected.contains(&r.id)).map(|r| r.size.unwrap_or(0)).sum();
+    drop(selected);
     row().key("bulk-bar").role("bulk-bar").absolute(380.0, 52.0).h(40.0).px(12.0).gap(8.0).center_y().radius(10.0).fill(ui_side()).border(1.0, ui_accent()).shadow(12.0, 24.0, ui_shadow())
-        .child(ui_label(format!("已选 {n} 项"), 12.0, 600.0, ui_text()))
+        .child(ui_label(format!("已选 {n} 项 · 共 {}", human_bytes(total)), 12.0, 600.0, ui_text()))
         .child(lap_pill("bulk-favorite", "♥ 收藏".to_string(), false, |st: &mut AppState, _| lap_bulk_run(st, 1)))
+        .child(lap_pill("bulk-unfavorite", "取消收藏".to_string(), false, |st: &mut AppState, _| lap_bulk_run(st, 5)))
+        .child(lap_pill("bulk-rate-up", "★+1".to_string(), false, |st: &mut AppState, _| lap_bulk_run(st, 6)))
+        .child(lap_pill("bulk-rate-down", "★-1".to_string(), false, |st: &mut AppState, _| lap_bulk_run(st, 7)))
         .child(lap_pill("bulk-rate5", "★5".to_string(), false, |st: &mut AppState, _| lap_bulk_run(st, 2)))
         .child(lap_pill("bulk-tag", "标签".to_string(), false, |st: &mut AppState, _| lap_bulk_run(st, 3)))
         .child(lap_pill("bulk-delete", "移到回收站".to_string(), false, |st: &mut AppState, _| lap_bulk_run(st, 4)))
@@ -7948,6 +8050,8 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     .child(ui_label(record.name.clone(), 12.0, 500.0, ui_text()))
                     .child(rune::el().grow(1.0))
                     .child(ui_label(format!("{} × {}", record.width.unwrap_or(0), record.height.unwrap_or(0)), 10.5, 400.0, ui_muted()))
+                    .child(ui_label(human_bytes(record.size.unwrap_or(0)), 10.5, 400.0, ui_muted()))
+                    .child(ui_label(record.taken_date.and_then(format_taken_date).unwrap_or_default(), 10.5, 400.0, ui_muted()))
                     .child(ui_label(if record.rating.unwrap_or(0) > 0 { format!("★ {}", record.rating.unwrap_or(0)) } else { String::new() }, 10.5, 400.0, ui_accent())),
             );
         }
@@ -12567,7 +12671,7 @@ fn main() {
             trace_scheduled: Cell::new(false),
             trace_last_frame: Cell::new(None),
             bench_render: Cell::new(false),
-            view_mode: Cell::new(0),
+            view_mode: Cell::new(if saved_view_list { 1 } else { 0 }),
             info_open: Cell::new(true),
             screen_mode: Cell::new(0),
             calendar_month_index: Cell::new(0),
@@ -12628,6 +12732,7 @@ fn main() {
             lib_name_edit: TextEdit::new(String::new()),
             lib_path_edit: TextEdit::new(String::new()),
             lib_edit_id: Cell::new(0),
+            smart_album_name_edit: TextEdit::new(String::new()),
             meta_camera_edit: TextEdit::new(String::new()),
             meta_lens_edit: TextEdit::new(String::new()),
             folder_drag_id: Cell::new(None),
