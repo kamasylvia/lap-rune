@@ -2983,6 +2983,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lap-native"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "exiftool-rs",
+ "fast_image_resize",
+ "image",
+ "kamadak-exif",
+ "pkg-config",
+ "serde",
+]
+
+[[package]]
 name = "lap-rune"
 version = "0.4.1"
 dependencies = [
@@ -3005,6 +3018,7 @@ dependencies = [
  "jxl-oxide",
  "kamadak-exif",
  "lap-core",
+ "lap-native",
  "libc",
  "little_exif",
  "memmap2",
