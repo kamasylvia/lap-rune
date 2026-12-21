@@ -3673,9 +3673,10 @@ impl FolderOps {
         old_prefix: &str,
         new_prefix: &str,
     ) -> Result<(), String> {
+        // Prefix match must accept both '/' and Windows '\' separators.
         tx.execute(
             "UPDATE afolders SET path = ?1 || substr(path, length(?2) + 1) \
-             WHERE path = ?2 OR path LIKE ?2 || '/%'",
+             WHERE path = ?2 OR path LIKE ?2 || '/%' OR path LIKE ?2 || '\\%'",
             rusqlite::params![new_prefix, old_prefix],
         )
         .map_err(|e| format!("update subtree paths: {e}"))?;
@@ -8088,10 +8089,9 @@ mod tests {
 
     #[test]
     fn external_open_spawn_harmless_program() {
-        #[cfg(windows)]
-        spawn_external_open("cmd", std::path::Path::new("/?")).unwrap();
-        #[cfg(not(windows))]
-        spawn_external_open("/usr/bin/true", std::path::Path::new("/tmp")).unwrap();
+        // `--list` makes the libtest binary print tests and exit 0 without running any.
+        let exe = std::env::current_exe().unwrap();
+        spawn_external_open(exe.to_string_lossy().as_ref(), std::path::Path::new("--list")).unwrap();
     }
 
     #[test]
@@ -8151,6 +8151,42 @@ mod tests {
                 .unwrap();
             assert!(exists, "missing table {table}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_subtree_paths_update_backslash_separator() {
+        let dir = std::env::temp_dir().join(format!("lap-core-folder-subtree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        set_test_fs_sandbox_root(&dir);
+        let db = dir.join("folders.db");
+        {
+            let mut conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TABLE afolders(id INTEGER PRIMARY KEY, path TEXT)").unwrap();
+            for (id, path) in [
+                (1, "C:\\lib\\Kids"),
+                (2, "C:\\lib\\Kids\\Sub"),
+                (3, "C:\\lib\\KidsOther"),
+            ] {
+                conn.execute("INSERT INTO afolders VALUES(?1, ?2)", rusqlite::params![id, path]).unwrap();
+            }
+            let tx = conn.transaction().unwrap();
+            FolderOps::update_subtree_paths(&tx, "C:\\lib\\Kids", "C:\\lib\\Family").unwrap();
+            tx.commit().unwrap();
+        }
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let paths: Vec<String> = conn
+            .prepare("SELECT path FROM afolders ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["C:\\lib\\Family", "C:\\lib\\Family\\Sub", "C:\\lib\\KidsOther"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
