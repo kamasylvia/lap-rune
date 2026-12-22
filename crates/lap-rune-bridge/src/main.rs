@@ -361,6 +361,357 @@ fn isolate_official_db_path(path: PathBuf) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+#[derive(Debug, Clone)]
+struct OfficialLapLibrary {
+    id: String,
+    name: String,
+    db_path: PathBuf,
+    db_file_size: i64,
+}
+
+#[derive(Debug, Clone)]
+struct OfficialImportInfo {
+    running: bool,
+    source_dir: Option<String>,
+    thumbnail_root: Option<PathBuf>,
+    app_cache_dir: Option<PathBuf>,
+    libraries: Vec<OfficialLapLibrary>,
+    error: Option<String>,
+}
+
+fn official_lap_storage_roots(home: &std::path::Path) -> Vec<(PathBuf, PathBuf)> {
+    vec![
+        (
+            home.join("Library/Application Support/com.julyx10.lap"),
+            home.join("Library/Caches/com.julyx10.lap"),
+        ),
+        (
+            home.join("Library/Application Support/com.julyx10.lap.debug"),
+            home.join("Library/Caches/com.julyx10.lap.debug"),
+        ),
+    ]
+}
+
+fn valid_official_library_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains('/') && !id.contains('\\') && id != "." && id != ".." && !id.contains("..")
+}
+
+fn official_lap_process_matches(pid: u32, comm: &str, self_pid: u32) -> bool {
+    if pid == self_pid {
+        return false;
+    }
+    let lower = comm.trim().to_ascii_lowercase();
+    if lower.contains("lap-rune") || lower.contains("lap rune") {
+        return false;
+    }
+    let basename = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    matches!(basename, "lap" | "lap.exe")
+}
+
+#[cfg(unix)]
+fn list_processes() -> Result<Vec<(u32, String)>, String> {
+    let output = std::process::Command::new("ps")
+        .args(["-ax", "-o", "pid=,comm="])
+        .output()
+        .map_err(|e| format!("Failed to inspect running processes: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Failed to inspect running processes: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut processes = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(pid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(comm) = parts.next() else {
+            continue;
+        };
+        processes.push((pid, comm.trim().to_string()));
+    }
+    Ok(processes)
+}
+
+#[cfg(windows)]
+fn list_processes() -> Result<Vec<(u32, String)>, String> {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .output()
+        .map_err(|e| format!("Failed to inspect running processes: {}", e))?;
+    if !output.status.success() {
+        return Err("tasklist failed".to_string());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut processes = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split(',');
+        let name = fields.next().unwrap_or("").trim().trim_matches('"');
+        let Some(pid) = fields.next().and_then(|value| value.trim().trim_matches('"').parse::<u32>().ok()) else {
+            continue;
+        };
+        if !name.is_empty() {
+            processes.push((pid, name.to_string()));
+        }
+    }
+    Ok(processes)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn list_processes() -> Result<Vec<(u32, String)>, String> {
+    Err("Official Lap process detection is unsupported on this platform.".to_string())
+}
+
+fn is_official_lap_running() -> Result<bool, String> {
+    let self_pid = std::process::id();
+    Ok(list_processes()?
+        .into_iter()
+        .any(|(pid, comm)| official_lap_process_matches(pid, &comm, self_pid)))
+}
+
+/// Parse the top-level "libraries" array of official Lap app-config.json without a JSON
+/// crate dependency. Each entry only needs its id/name pair.
+fn parse_official_libraries(body: &str) -> Vec<(String, String)> {
+    let needle = "\"libraries\"";
+    let Some(key_pos) = body.find(needle) else { return Vec::new(); };
+    let rest = &body[key_pos + needle.len()..];
+    let Some(colon) = rest.find(':') else { return Vec::new(); };
+    let rest = &rest[colon + 1..];
+    let Some(arr_start) = rest.find('[') else { return Vec::new(); };
+    let chars: Vec<(usize, char)> = rest[arr_start..].char_indices().collect();
+    let mut brace_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut obj_start: Option<usize> = None;
+    let mut entries = Vec::new();
+    for (idx, ch) in chars {
+        let byte = arr_start + idx;
+        if in_string {
+            if escaped { escaped = false; }
+            else if ch == '\\' { escaped = true; }
+            else if ch == '"' { in_string = false; }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' => bracket_depth += 1,
+            ']' => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 { break; }
+            }
+            '{' => {
+                if bracket_depth == 1 && brace_depth == 0 { obj_start = Some(byte); }
+                brace_depth += 1;
+            }
+            '}' => {
+                brace_depth -= 1;
+                if brace_depth == 0 && bracket_depth == 1 && let Some(start) = obj_start.take() {
+                    let obj = &rest[start..=byte];
+                    if let (Some(id), Some(name)) = (json_string_field(obj, "id"), json_string_field(obj, "name")) {
+                        entries.push((id, name));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    entries
+}
+
+fn official_lap_import_info() -> OfficialImportInfo {
+    let running = is_official_lap_running().unwrap_or(true);
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return OfficialImportInfo { running, source_dir: None, thumbnail_root: None, app_cache_dir: None, libraries: Vec::new(), error: Some("HOME is not set".to_string()) };
+    };
+    let Some((data_dir, cache_dir)) = official_lap_storage_roots(&home).into_iter().find(|(data, _)| data.is_dir()) else {
+        return OfficialImportInfo { running, source_dir: None, thumbnail_root: None, app_cache_dir: None, libraries: Vec::new(), error: None };
+    };
+    let config_path = data_dir.join("app-config.json");
+    let body = std::fs::read_to_string(&config_path).unwrap_or_default();
+    let db_dir = json_string_field(&body, "db_storage_dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("libraries"));
+    let thumbnail_root = json_string_field(&body, "thumbnail_cache_dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cache_dir.clone());
+    let mut entries = parse_official_libraries(&body);
+    if entries.is_empty() && let Ok(read_dir) = std::fs::read_dir(&db_dir) {
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("db") { continue; }
+            if let Some(stem) = path.file_stem().and_then(|name| name.to_str())
+                && valid_official_library_id(stem)
+            {
+                entries.push((stem.to_string(), stem.to_string()));
+            }
+        }
+        entries.sort_by_cached_key(|(_, name)| name.to_lowercase());
+    }
+    let libraries = entries
+        .into_iter()
+        .filter(|(id, _)| valid_official_library_id(id))
+        .filter_map(|(id, name)| {
+            let db_path = db_dir.join(format!("{id}.db"));
+            let metadata = std::fs::metadata(&db_path).ok()?;
+            metadata.is_file().then_some(OfficialLapLibrary {
+                id,
+                name,
+                db_path,
+                db_file_size: metadata.len() as i64,
+            })
+        })
+        .collect();
+    OfficialImportInfo {
+        running,
+        source_dir: Some(data_dir.to_string_lossy().into_owned()),
+        thumbnail_root: Some(thumbnail_root),
+        app_cache_dir: Some(cache_dir),
+        libraries,
+        error: None,
+    }
+}
+
+fn copy_cache_dir_merge(source: &std::path::Path, dest: &std::path::Path, copied: &mut u64, warnings: &mut Vec<String>) {
+    if !source.is_dir() || same_path(source, dest) {
+        return;
+    }
+    let mut stack = vec![(source.to_path_buf(), dest.to_path_buf())];
+    while let Some((src, dst)) = stack.pop() {
+        if let Err(error) = std::fs::create_dir_all(&dst) {
+            warnings.push(format!("create cache dir {}: {error}", dst.display()));
+            continue;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&src) else {
+            warnings.push(format!("read cache dir {}: failed", src.display()));
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            if name == ".DS_Store" { continue; }
+            let Ok(ft) = entry.file_type() else { continue; };
+            let target = dst.join(&name);
+            if ft.is_dir() {
+                stack.push((entry.path(), target));
+            } else if ft.is_file() {
+                if target.exists() { continue; }
+                match std::fs::copy(entry.path(), &target) {
+                    Ok(_) => *copied += 1,
+                    Err(error) => warnings.push(format!("copy cache {}: {error}", entry.path().display())),
+                }
+            }
+        }
+    }
+}
+
+fn open_official_import_dialog(st: &mut AppState) {
+    let info = official_lap_import_info();
+    *st.official_import_selected.borrow_mut() = info.libraries.iter().map(|lib| lib.id.clone()).collect();
+    *st.dialog_result.borrow_mut() = String::new();
+    *st.official_import_info.borrow_mut() = Some(info);
+    st.dialog.set(28);
+}
+
+fn run_official_import(st: &mut AppState) {
+    let selected = st.official_import_selected.borrow().clone();
+    let Some(info) = st.official_import_info.borrow().clone() else {
+        *st.dialog_result.borrow_mut() = "官方 Lap 导入信息尚未加载".to_string();
+        return;
+    };
+    if info.running {
+        *st.dialog_result.borrow_mut() = "官方 Lap 正在运行，退出后才能导入".to_string();
+        return;
+    }
+    if let Some(error) = &info.error {
+        *st.dialog_result.borrow_mut() = format!("官方 Lap 导入信息不可用: {error}");
+        return;
+    }
+    if selected.is_empty() {
+        *st.dialog_result.borrow_mut() = "请选择要导入的资料库".to_string();
+        return;
+    }
+    let dest_dir = rune_libraries_dir();
+    if let Err(error) = std::fs::create_dir_all(&dest_dir) {
+        *st.dialog_result.borrow_mut() = format!("创建资料库目录失败: {error}");
+        return;
+    }
+    let cache_root = state_cache_root(st).unwrap_or_else(rune_default_cache_dir);
+    if let Err(error) = std::fs::create_dir_all(&cache_root) {
+        *st.dialog_result.borrow_mut() = format!("创建缓存目录失败: {error}");
+        return;
+    }
+    let current_db = st.db_path.borrow().clone();
+    let mut imported: Vec<(String, PathBuf)> = Vec::new();
+    let mut cache_files = 0u64;
+    let mut warnings: Vec<String> = Vec::new();
+    for lib in info.libraries.iter().filter(|lib| selected.contains(&lib.id)) {
+        let safe: String = lib.id.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' }).collect();
+        let mut dest_db = dest_dir.join(format!("official-{safe}.db"));
+        let mut suffix = 2;
+        while same_path(&dest_db, &current_db) {
+            dest_db = dest_dir.join(format!("official-{safe}-{suffix}.db"));
+            suffix += 1;
+        }
+        match lap_core::copy_library_db_readonly(&lib.db_path, &dest_db) {
+            Ok(()) => {
+                if let Some(thumb_root) = &info.thumbnail_root {
+                    let src_cache = thumb_root.join(&lib.id);
+                    if src_cache.is_dir() {
+                        let dest_cache = cache_root.join(st.library_id.as_ref());
+                        copy_cache_dir_merge(&src_cache, &dest_cache, &mut cache_files, &mut warnings);
+                    }
+                }
+                imported.push((lib.name.clone(), dest_db));
+            }
+            Err(error) => warnings.push(format!("{}: {error}", lib.name)),
+        }
+    }
+    if let (Some(app_cache), false) = (&info.app_cache_dir, imported.is_empty()) {
+        for relative in ["raw-previews", "video_cache"] {
+            copy_cache_dir_merge(&app_cache.join(relative), &cache_root.join(relative), &mut cache_files, &mut warnings);
+        }
+    }
+    if imported.is_empty() {
+        *st.dialog_result.borrow_mut() = format!("导入失败: {}", warnings.join("; "));
+        return;
+    }
+    if let Some(lf) = st.library_file.as_ref() {
+        for (name, db) in &imported {
+            let _ = lap_core::LibraryStore::add(lf, name, &db.to_string_lossy());
+        }
+        let _ = reload_library_entries(st);
+    }
+    let first_db = imported[0].1.clone();
+    let names: Vec<&str> = imported.iter().map(|(name, _)| name.as_str()).collect();
+    let mut message = format!("已导入 {} 个资料库：{}", imported.len(), names.join(", "));
+    if cache_files > 0 { message.push_str(&format!(" · 拷贝缓存 {cache_files} 个文件")); }
+    if !warnings.is_empty() { message.push_str(&format!(" · 警告: {}", warnings.join("; "))); }
+    match apply_db_path_live(st, &first_db.to_string_lossy()) {
+        Ok(()) => {
+            refresh_ui_sidebar(st);
+            apply_filters(st);
+            message.push_str(&format!(" · 已切换到 {}", imported[0].0));
+        }
+        Err(error) => message.push_str(&format!(" · 切换资料库失败: {error}")),
+    }
+    *st.dialog_result.borrow_mut() = message;
+    st.dialog.set(4);
+}
+
+fn format_bytes_short(bytes: i64) -> String {
+    let bytes = bytes.max(0) as f64;
+    if bytes >= 1024.0 * 1024.0 * 1024.0 { format!("{:.1} GB", bytes / 1024.0 / 1024.0 / 1024.0) }
+    else if bytes >= 1024.0 * 1024.0 { format!("{:.1} MB", bytes / 1024.0 / 1024.0) }
+    else if bytes >= 1024.0 { format!("{:.1} KB", bytes / 1024.0) }
+    else { format!("{bytes:.0} B") }
+}
+
 fn resolve_default_db(
     settings_path: &std::path::Path,
     library_file: Option<&std::path::Path>,
@@ -1647,11 +1998,111 @@ fn sync_viewer_video(s: &AppState, record: Option<&FileRecord>) -> Option<Player
 }
 
 fn json_quoted(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
+
+/// Decode one JSON string literal starting at the opening quote. Returns the decoded
+/// value and the number of bytes consumed (including both quotes).
+fn json_unescape_string(input: &str) -> Option<(String, usize)> {
+    let mut chars = input.char_indices();
+    let (_, first) = chars.next()?;
+    if first != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, idx + ch.len_utf8())),
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{08}'),
+                    'f' => out.push('\u{0c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let mut code = 0u32;
+                        for _ in 0..4 {
+                            let (_, hex) = chars.next()?;
+                            code = code * 16 + hex.to_digit(16)?;
+                        }
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            let mut lookahead = chars.clone();
+                            let (_, slash) = lookahead.next()?;
+                            let (_, u) = lookahead.next()?;
+                            if slash == '\\' && u == 'u' {
+                                let mut low = 0u32;
+                                for _ in 0..4 {
+                                    let (_, hex) = lookahead.next()?;
+                                    low = low * 16 + hex.to_digit(16)?;
+                                }
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    chars = lookahead;
+                                    let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                    out.push(char::from_u32(combined)?);
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push(char::from_u32(code)?);
+                    }
+                    _ => return None,
+                }
+            }
+            c if (c as u32) < 0x20 => return None,
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// Byte length of one JSON value starting at `input`, used to replace or read a single
+/// top-level-ish value without being confused by commas/braces inside string literals.
+fn json_value_len(input: &str) -> usize {
+    let bytes = input.as_bytes();
+    let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
+    if bytes.get(start) == Some(&b'"') {
+        let mut i = start + 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                return i + 1;
+            }
+            i += 1;
+        }
+        return bytes.len();
+    }
+    input.find([',', '}', ']']).unwrap_or(input.len())
+}
+
 fn config_get(body: &str, key: &str) -> Option<String> {
     let v = saved_value(body, key)?;
-    if v.is_empty() || v == "null" { None } else { Some(v.to_string()) }
+    if v.is_empty() || v == "null" { None } else { Some(v) }
 }
 fn persist_setting_key(state: &AppState, key: &str, value: Option<&str>) -> bool {
     let Some(path) = state.settings_file.as_ref() else { return false; };
@@ -1900,7 +2351,7 @@ fn config_set(body: &str, key: &str, value: Option<&str>) -> String {
     if let Some(start) = body.find(&needle) {
         let rest_start = start + needle.len();
         let rest = &body[rest_start..];
-        let end_rel = rest.find([',', '}']).unwrap_or(rest.len());
+        let end_rel = json_value_len(rest);
         let end = rest_start + end_rel;
         return format!("{}{}{}", &body[..rest_start], encoded, &body[end..]);
     }
@@ -1950,12 +2401,22 @@ fn handle_config_op(op: &str, settings_path: Option<&PathBuf>, default_cache: Op
     ))
 }
 
-fn saved_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+fn saved_value(body: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\":");
     let start = body.find(&needle)? + needle.len();
-    let rest = &body[start..];
-    let end = rest.find([',', '}']).unwrap_or(rest.len());
-    Some(rest[..end].trim().trim_matches('"'))
+    let rest = body[start..].trim_start();
+    if rest.starts_with('"') {
+        let (value, _) = json_unescape_string(rest)?;
+        Some(value)
+    } else {
+        let end = rest.find([',', '}', ']']).unwrap_or(rest.len());
+        let literal = rest[..end].trim();
+        if literal.is_empty() || literal == "null" {
+            None
+        } else {
+            Some(literal.to_string())
+        }
+    }
 }
 
 fn saved_usize(body: &str, key: &str) -> Option<usize> {
@@ -2038,8 +2499,12 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.dialog.get() != 0 {
-            s.dialog.set(0);
+            let next = if s.dialog.get() == 28 { 4 } else { 0 };
+            s.dialog.set(next);
             s.dialog_permanent_armed.set(false);
+            if next == 4 {
+                *s.official_import_info.borrow_mut() = Some(official_lap_import_info());
+            }
             return true;
         }
         if s.viewer_open.get() {
@@ -2594,6 +3059,8 @@ struct AppState {
     viewer_favorite: Cell<bool>,
     dialog: Cell<u8>,
     dialog_result: RefCell<String>,
+    official_import_info: RefCell<Option<OfficialImportInfo>>,
+    official_import_selected: RefCell<std::collections::HashSet<String>>,
     dialog_permanent_armed: Cell<bool>,
     db_path: Rc<RefCell<PathBuf>>,
     op_path: Rc<PathBuf>,
@@ -4464,10 +4931,30 @@ fn settings_extra_value(s: &AppState, key: &str) -> String {
 }
 
 fn settings_row_el(label: &'static str, control: El) -> El {
-    row().w_full().h(30.0).px(8.0).center_y().radius(8.0).fill(ui_control())
-        .child(ui_label(label, 11.5, 400.0, ui_text()))
+    row().w_full().h(36.0).px(8.0).center_y().gap(8.0)
+        .child(ui_label(label, 13.0, 400.0, ui_text()))
         .child(rune::el().grow(1.0))
         .child(control)
+}
+
+fn settings_section_header(title: &'static str) -> El {
+    row().w_full().h(38.0).py(6.0).center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], ui_border())
+        .child(ui_label(title, 12.0, 400.0, ui_muted()))
+}
+
+fn settings_disabled_pill(key: &'static str, label: &'static str) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .h(26.0)
+        .px(10.0)
+        .center_y()
+        .radius(8.0)
+        .fill(ui_side())
+        .border(1.0, ui_border())
+        .opacity(0.55)
+        .child(ui_label(label, 11.5, 500.0, ui_muted()))
 }
 
 fn settings_cycle_row(s: &AppState, label: &'static str, key: &'static str, options: &'static [&'static str], suffix: &'static str) -> El {
@@ -4505,10 +4992,30 @@ fn settings_toggle_row(s: &AppState, label: &'static str, key: &'static str, suf
 }
 
 fn settings_tab_button(s: &AppState, idx: u8, label: &'static str) -> El {
-    lap_pill(format!("settings-tab-{idx}"), label.to_string(), s.settings_tab.get() == idx, move |st: &mut AppState, _| {
-        st.settings_tab.set(idx);
-        let _ = save_ui_state(st);
-    })
+    let active = s.settings_tab.get() == idx;
+    row()
+        .key(format!("settings-tab-{idx}"))
+        .role("button")
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if active { ui_control() } else { rune::Color::TRANSPARENT })
+        .on_press(move |st: &mut AppState, _tx: &mut Tx| {
+            st.settings_tab.set(idx);
+            if idx == 6 {
+                *st.official_import_info.borrow_mut() = Some(official_lap_import_info());
+            }
+            let _ = save_ui_state(st);
+        })
+        .child(if active {
+            rune::el().w(3.0).h(16.0).radius(1.5).fill(ui_accent())
+        } else {
+            rune::el().w(3.0).h(16.0)
+        })
+        .child(ui_label(label, 13.0, if active { 600.0 } else { 400.0 }, if active { ui_text() } else { ui_muted() }))
 }
 
 fn sort_name_count(items: &mut [(String, u64)], mode: usize) {
@@ -4926,18 +5433,33 @@ fn start_dir_thumbs(st: &mut AppState) {
     }));
 }
 
-/// SHELL-10: persisted saved smart albums (`name=rule|name=rule` in the `saved_smart_albums` setting;
-/// the settings JSON layer escapes no control characters, so separators are plain ASCII).
+/// SHELL-10: persisted saved smart albums (`name\trule` per line in the `saved_smart_albums`
+/// setting; the settings JSON layer now escapes control characters, so tab/newline work again).
 fn saved_smart_albums(s: &AppState) -> Vec<(String, String)> {
-    settings_extra_value(s, "saved_smart_albums")
-        .split('|')
-        .filter_map(|l| l.split_once('=').map(|(n, r)| (n.trim().to_string(), r.trim().to_string())))
+    let raw = settings_extra_value(s, "saved_smart_albums");
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if !raw.contains('\t') && raw.contains('|') && raw.contains('=') {
+        // Backward-compatible read of the temporary ASCII `name=rule|...` format.
+        for line in raw.split('|') {
+            if let Some((n, r)) = line.split_once('=') {
+                entries.push((n.trim().to_string(), r.trim().to_string()));
+            }
+        }
+    } else {
+        for line in raw.lines() {
+            if let Some((n, r)) = line.split_once('\t') {
+                entries.push((n.trim().to_string(), r.trim().to_string()));
+            }
+        }
+    }
+    entries
+        .into_iter()
         .filter(|(n, r)| !n.is_empty() && r.starts_with("rule:"))
         .collect()
 }
 
 fn save_smart_albums(s: &mut AppState, entries: &[(String, String)]) {
-    let value = entries.iter().map(|(n, r)| format!("{n}={r}")).collect::<Vec<_>>().join("|");
+    let value = entries.iter().map(|(n, r)| format!("{n}\t{r}")).collect::<Vec<_>>().join("\n");
     s.settings_values.borrow_mut().insert("saved_smart_albums".to_string(), value);
     let _ = save_ui_state(s);
 }
@@ -4946,8 +5468,8 @@ fn save_smart_albums(s: &mut AppState, entries: &[(String, String)]) {
 fn save_current_smart_album(st: &mut AppState) {
     let name = st.smart_album_name_edit.text.trim().to_string();
     let rule = st.search_edit.text.trim().to_string();
-    if name.is_empty() || name.contains('|') || name.contains('=') {
-        *st.dialog_result.borrow_mut() = "智能相册错误: 名称不能为空且不能含 | 或 =".to_string();
+    if name.is_empty() || name.contains('\t') || name.contains('\n') || name.contains('\r') {
+        *st.dialog_result.borrow_mut() = "智能相册错误: 名称不能为空且不能含制表符或换行".to_string();
         return;
     }
     if !rule.starts_with("rule:") {
@@ -5535,7 +6057,7 @@ fn hdr_tone_map_pixels(path: &Path) -> Option<rune::Pixels> {
         return None;
     }
     let mut rgba = Vec::with_capacity(pixels * 4);
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         rgba.extend_from_slice(px);
         rgba.push(255);
     }
@@ -5791,7 +6313,10 @@ fn lap_icon_rail(s: &AppState) -> El {
             .radius(8.0)
             .fill(if settings_active { ui_control() } else { rune::Color::TRANSPARENT })
             .border(if settings_active { 1.0 } else { 0.0 }, if settings_active { ui_accent() } else { rune::Color::TRANSPARENT })
-            .on_press(|state: &mut AppState, _tx: &mut Tx| state.dialog.set(4))
+            .on_press(|state: &mut AppState, _tx: &mut Tx| {
+                *state.official_import_info.borrow_mut() = Some(official_lap_import_info());
+                state.dialog.set(4);
+            })
             .child(ui_label("⚙", 16.0, 400.0, if settings_active { ui_text() } else { ui_muted() })),
     );
     rail
@@ -5809,6 +6334,20 @@ fn lap_dialog_button(key: &'static str, label: &'static str, primary: bool, on: 
         .border(1.0, if primary { ui_accent() } else { ui_border() })
         .on_press(on)
         .child(ui_label(label, 12.0, 600.0, ui_text()))
+}
+
+fn lap_dialog_disabled_button(key: &'static str, label: &'static str) -> El {
+    rune::el()
+        .key(key)
+        .role("button")
+        .h(32.0)
+        .px(14.0)
+        .center_y()
+        .radius(8.0)
+        .fill(ui_side())
+        .border(1.0, ui_border())
+        .opacity(0.55)
+        .child(ui_label(label, 12.0, 600.0, ui_muted()))
 }
 
 fn lap_dialog(s: &AppState) -> El {
@@ -6037,7 +6576,7 @@ fn lap_dialog(s: &AppState) -> El {
                 model_rows = model_rows.child(prog_col);
             }
             let settings_row = settings_row_el;
-            let tabs = row().key("settings-tabs").w_full().gap(4.0).center_y()
+            let tabs = col().key("settings-tabs").w_full().gap(2.0)
                 .child(settings_tab_button(s, 0, "通用"))
                 .child(settings_tab_button(s, 1, "浏览"))
                 .child(settings_tab_button(s, 2, "查看器"))
@@ -6047,15 +6586,15 @@ fn lap_dialog(s: &AppState) -> El {
                 .child(settings_tab_button(s, 6, "高级"))
                 .child(settings_tab_button(s, 7, "快捷键"))
                 .child(settings_tab_button(s, 8, "关于"));
-            let mut body = col().w_full().gap(6.0).child(tabs);
+            let mut body = col().w_full().gap(4.0);
             match s.settings_tab.get() {
                 0 => {
                     body = body
-                        .child(ui_label("语言与地区", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("语言与地区"))
                         .child(settings_cycle_row(s, "语言", "language", &["中文简体", "English", "日本語", "한국어", "Deutsch", "Français", "Русский", "中文繁體"], ""))
                         .child(settings_cycle_row(s, "日期时间格式", "date_time_format", &["跟随系统区域", "跟随应用语言"], ""))
                         .child(ui_label("语言/日期格式已存储；界面文案当前仍为中文，日期格式化沿用系统。", 10.0, 400.0, ui_muted()))
-                        .child(ui_label("外观", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("外观"))
                         .child(settings_row("配色模式", lap_pill("settings-theme", appearance_label(s), s.light_theme.get() || s.appearance_system.get(), |st: &mut AppState, _| {
                             // Lap appearance: 0 light → 1 dark → 2 follow system.
                             let (system, light) = if st.appearance_system.get() {
@@ -6085,7 +6624,7 @@ fn lap_dialog(s: &AppState) -> El {
                             *st.dialog_result.borrow_mut() = format!("字体大小: {next:.1}× 已保存");
                             let _ = save_ui_state(st);
                         })))
-                        .child(ui_label("显示", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("显示"))
                         .child(settings_row("显示状态栏", lap_pill("settings-status-bar", if s.show_status_bar.get() { "开".to_string() } else { "关".to_string() }, s.show_status_bar.get(), |st: &mut AppState, _| {
                             st.show_status_bar.set(!st.show_status_bar.get());
                             *st.dialog_result.borrow_mut() = format!("状态栏: {} 已保存", if st.show_status_bar.get() { "开" } else { "关" });
@@ -6105,7 +6644,7 @@ fn lap_dialog(s: &AppState) -> El {
                                 st.dialog.set(18);
                             }))))
                         .child(settings_cycle_row(s, "删除行为", "file_delete_behavior", &["移到回收站", "永久删除"], "（对话框仍提供两种确认）"))
-                        .child(ui_label("导航排序", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("导航排序"))
                         .child(settings_cycle_row(s, "文件夹排序", "folder_sort", &["名称升序", "名称降序", "日期升序", "日期降序"], ""))
                         .child(settings_cycle_row(s, "日历排序", "calendar_sort", &["拍摄升序", "拍摄降序", "创建升序", "创建降序", "修改升序", "修改降序"], ""))
                         .child(settings_cycle_row(s, "标签排序", "tag_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
@@ -6116,7 +6655,7 @@ fn lap_dialog(s: &AppState) -> El {
                 }
                 1 => {
                     body = body
-                        .child(ui_label("缩略图", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("缩略图"))
                         .child(settings_cycle_row(s, "缩略图清晰度", "thumbnail_quality", &["256 px", "512 px", "1024 px"], "（按此最长边解码缓存缩略图）"))
                         .child(settings_row("缩略图大小", lap_pill("settings-thumb-size", format!("{:.0} px", s.grid_size.get()), s.grid_size.get() > 210.0, |st: &mut AppState, _| {
                             let sizes = [150.0f32, 210.0, 270.0, 330.0];
@@ -6147,14 +6686,14 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(settings_cycle_row(s, "缩略图徽标", "thumbnail_badge", &["无", "文件格式", "ISO", "快门", "光圈", "焦距", "曝光"], "（当前仅星标/收藏徽标）"))
                         .child(settings_toggle_row(s, "悬停信息提示", "hover_info_tooltip", ""))
                         .child(settings_cycle_row(s, "预览位置", "preview_position", &["顶部", "底部", "左侧", "右侧"], ""))
-                        .child(ui_label("地图", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("地图"))
                         .child(settings_cycle_row(s, "地图提供方", "map_provider", &["全局（离线瓦片）", "天地图（未联网）"], ""))
                         .child(settings_cycle_row(s, "地图标记大小", "map_marker_size", &["小 48", "中 64", "大 88", "特大 120"], ""))
                         .child(settings_cycle_row(s, "地图主题", "map_theme", &["标准", "卫星"], "（离线）"));
                 }
                 2 => {
                     body = body
-                        .child(ui_label("导航", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("导航"))
                         .child(settings_cycle_row(s, "鼠标滚轮", "mouse_wheel_mode", &["上一张/下一张", "缩放"], ""))
                         .child(settings_row("幻灯片间隔", lap_pill("settings-slideshow-interval", format!("{} 秒", s.slideshow_interval_ms.get() / 1000), false, |st: &mut AppState, _| {
                             let values = [1000u64, 3000, 5000, 10000, 30000, 60000];
@@ -6167,7 +6706,7 @@ fn lap_dialog(s: &AppState) -> El {
                         })))
                         .child(settings_cycle_row(s, "幻灯片过渡", "slideshow_transition", &["滑动", "淡入淡出", "无"], ""))
                         .child(settings_cycle_row(s, "图像适应", "image_fit_mode", &["适应窗口", "仅缩小"], ""))
-                        .child(ui_label("显示", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("显示"))
                         .child(settings_row("查看器背景", lap_pill("settings-viewer-bg", ["主题", "黑色", "深灰", "中灰", "浅灰", "白色"][s.view_background.get() as usize].to_string(), s.view_background.get() != 0, |st: &mut AppState, _| {
                             st.view_background.set((st.view_background.get() + 1) % 6);
                             *st.dialog_result.borrow_mut() = format!("查看器背景: {} 已保存", ["主题", "黑色", "深灰", "中灰", "浅灰", "白色"][st.view_background.get() as usize]);
@@ -6181,7 +6720,7 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(settings_cycle_row(s, "导航器显示", "navigator_view_mode", &["自动", "始终显示", "始终隐藏"], ""))
                         .child(settings_cycle_row(s, "导航器大小", "navigator_view_size", &["160 px", "240 px", "320 px", "400 px"], ""))
                         .child(settings_toggle_row(s, "导航器清晰度网格", "navigator_sharpness_grid", ""))
-                        .child(ui_label("视频", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("视频"))
                         .child(settings_toggle_row(s, "自动播放视频", "auto_play_video", ""))
                         .child(settings_row("循环播放视频", lap_pill("settings-video-loop", if s.video_loop.get() { "开".to_string() } else { "关".to_string() }, s.video_loop.get(), |st: &mut AppState, _| {
                             let next = !st.video_loop.get();
@@ -6193,23 +6732,23 @@ fn lap_dialog(s: &AppState) -> El {
                 }
                 3 => {
                     body = body
-                        .child(ui_label("配对文件", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("配对文件"))
                         .child(settings_toggle_row(s, "分组 RAW+JPEG 配对", "group_raw_pairs", ""))
                         .child(settings_cycle_row(s, "分组显示源", "raw_pair_display_source", &["JPEG", "RAW"], ""))
-                        .child(ui_label("预览源", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("预览源"))
                         .child(settings_cycle_row(s, "RAW 预览来源", "raw_preview_source", &["嵌入预览", "渲染预览", "提亮预览"], ""))
                         .child(ui_label("RAW 解码/渲染设置仅持久化；真实相机 RAW 夹具尚未入库，当前走已提取预览/代理路径。", 10.0, 400.0, ui_muted()));
                 }
                 4 => {
                     body = body
-                        .child(ui_label("XMP 附属文件", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("XMP 附属文件"))
                         .child(settings_toggle_row(s, "导入 XMP 附属文件", "import_xmp_sidecars", "（关闭后编辑元数据不预填侧车作者/版权）"))
                         .child(settings_row("XMP 自动写回", lap_pill("settings-xmp", if s.xmp_auto_writeback.get() { "开".to_string() } else { "关".to_string() }, s.xmp_auto_writeback.get(), |st: &mut AppState, _| {
                             st.xmp_auto_writeback.set(!st.xmp_auto_writeback.get());
                             *st.dialog_result.borrow_mut() = format!("XMP 自动写回: {} 已保存", if st.xmp_auto_writeback.get() { "开" } else { "关" });
                             let _ = save_ui_state(st);
                         })))
-                        .child(ui_label("默认值", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("默认值"))
                         .child(row().w_full().gap(6.0).center_y()
                             .child(ui_label("默认作者", 11.5, 400.0, ui_text()))
                             .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
@@ -6234,11 +6773,11 @@ fn lap_dialog(s: &AppState) -> El {
                 }
                 5 => {
                     body = body
-                        .child(ui_label("搜索模型", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("搜索模型"))
                         .child(settings_cycle_row(s, "图像搜索模型", "image_search_model", &["默认（英文）", "多语言"], ""))
                         .child(ui_label(format!("多语言模型状态: {} (text_model_multilingual.onnx / tokenizer_multilingual.json)", if resource_models_dir().join("text_model_multilingual.onnx").is_file() && resource_models_dir().join("tokenizer_multilingual.json").is_file() { "已找到" } else { "未下载，语义搜索会报模型错误" }), 10.0, 400.0, ui_muted()))
                         .child(settings_cycle_row(s, "相似阈值", "image_search_threshold", &["严格", "聚焦", "标准", "宽松"], ""))
-                        .child(ui_label("相似图片", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("相似图片"))
                         .child(settings_cycle_row(s, "相似分组严格度", "similar_group_threshold", &["非常严格", "严格", "中等", "宽松"], ""))
                         .child(settings_row_el("相似扫描（前 400 个已嵌入文件）", lap_pill("similar-scan-run", "扫描相似".to_string(), false, |st: &mut AppState, _| {
                             let db = st.db_path.borrow().clone();
@@ -6249,11 +6788,11 @@ fn lap_dialog(s: &AppState) -> El {
                                 Err(error) => format!("相似扫描错误: {error}"),
                             };
                         })))
-                        .child(ui_label("人物搜索", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("人物搜索"))
                         .child(settings_toggle_row(s, "启用人脸识别", "face_enabled", "（检测/嵌入后端已存在）"))
                         .child(settings_cycle_row(s, "人脸聚类阈值", "face_cluster_threshold", &["很高", "高", "中", "低"], ""))
                         .child(settings_row_el("重复与相似（内容哈希分组 + 相似组）", lap_pill("settings-dedup-open", "重复与相似".to_string(), false, |st: &mut AppState, _| open_dedup_dialog(st))))
-                        .child(ui_label("智能相册（SHELL-10）：当前搜索必须是 `rule:` 规则", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("智能相册（SHELL-10）：当前搜索必须是 `rule:` 规则"))
                         .child(row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
                             .child(text_input(&s.smart_album_name_edit, TextStyle::new(12.0, 400.0)).w_full().label("智能相册名称").color(ui_text()).on_edit(|st: &mut AppState| &mut st.smart_album_name_edit).key("smart-album-name-input").role("dialog-field")))
                         .child(lap_pill("smart-album-save", "保存智能相册".to_string(), false, |st: &mut AppState, _| save_current_smart_album(st)))
@@ -6305,10 +6844,10 @@ fn lap_dialog(s: &AppState) -> El {
                 }
                 6 => {
                     body = body
-                        .child(ui_label("存储", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("存储"))
                     .child(
                         row().w_full().gap(6.0).center_y()
-                            .child(ui_label("DB 路径", 11.5, 400.0, ui_text()))
+                            .child(ui_label("DB 路径", 13.0, 400.0, ui_text()))
                             .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
                                 .child(text_input(&s.settings_db_edit, TextStyle::new(10.5, 400.0)).w_full().label("数据库路径").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_db_edit)))
                             .child(lap_pill("settings-db-apply", "应用".to_string(), false, |st: &mut AppState, _| {
@@ -6322,7 +6861,7 @@ fn lap_dialog(s: &AppState) -> El {
                     .child(ui_label(format!("当前 DB  {}", s.db_path.borrow().display()), 10.0, 400.0, ui_muted()))
                     .child(
                         row().w_full().gap(6.0).center_y()
-                            .child(ui_label("缓存路径", 11.5, 400.0, ui_text()))
+                            .child(ui_label("缓存路径", 13.0, 400.0, ui_text()))
                             .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
                                 .child(text_input(&s.settings_cache_edit, TextStyle::new(10.5, 400.0)).w_full().label("缩略图缓存路径").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_cache_edit)))
                             .child(lap_pill("settings-cache-apply", "应用".to_string(), false, |st: &mut AppState, _| {
@@ -6334,9 +6873,23 @@ fn lap_dialog(s: &AppState) -> El {
                             })),
                     )
                     .child(ui_label(format!("当前缓存  {}", match state_cache_root(s) { Some(p) => p.display().to_string(), None => "未设置".to_string() }), 10.0, 400.0, ui_muted()))
-                        .child(ui_label("地图", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("资料库数据维护"))
+                        .child({
+                            let running = s.official_import_info.borrow().as_ref().map(|info| info.running).unwrap_or(true);
+                            row().w_full().gap(8.0).center_y()
+                                .child(col().gap(1.0)
+                                    .child(ui_label("从 Lap 导入", 13.0, 400.0, ui_text()))
+                                    .child(ui_label(if running { "官方 Lap 正在运行，退出后才能导入" } else { "拷贝官方 Lap 的资料库（需先退出官方 Lap）" }, 11.0, 400.0, ui_muted())))
+                                .child(rune::el().grow(1.0))
+                                .child(if running {
+                                    settings_disabled_pill("settings-import-official", "导入...")
+                                } else {
+                                    lap_pill("settings-import-official", "导入...".to_string(), false, |st: &mut AppState, _| open_official_import_dialog(st))
+                                })
+                        })
+                        .child(settings_section_header("地图"))
                         .child(row().w_full().gap(6.0).center_y()
-                            .child(ui_label("天地图 Token", 11.5, 400.0, ui_text()))
+                            .child(ui_label("天地图 Token", 13.0, 400.0, ui_text()))
                             .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
                                 .child(text_input(&s.settings_map_token_edit, TextStyle::new(10.5, 400.0)).w_full().label("天地图 Token").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_map_token_edit)))
                             .child(lap_pill("settings-map-token-apply", "应用".to_string(), false, |st: &mut AppState, _| {
@@ -6346,7 +6899,7 @@ fn lap_dialog(s: &AppState) -> El {
                                 let _ = save_ui_state(st);
                             })))
                         .child(ui_label("地图瓦片联网（全局/天地图）尚未接入；提供方/Token 仅持久化占位。", 10.0, 400.0, ui_muted()))
-                        .child(ui_label("外部应用（打开方式）", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("外部应用（打开方式）"))
                         .child(ui_label(format!("已配置: {}", {
                             let apps = settings_extra_value(s, "external_apps");
                             if apps.trim().is_empty() || apps == "0" { "无".to_string() } else { apps.replace('\n', " · ") }
@@ -6374,7 +6927,7 @@ fn lap_dialog(s: &AppState) -> El {
                                 let _ = save_ui_state(st);
                             })))
                         .child(ui_label("打开方式使用列表首个应用（或 LAP_RUNE_OPEN_PROGRAM 覆盖）。", 10.0, 400.0, ui_muted()))
-                        .child(ui_label("缩略图缓存维护", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("缩略图缓存维护"))
                         .child(row().w_full().gap(6.0).center_y()
                             .child(lap_pill("settings-cache-clean", "清理未使用缓存".to_string(), false, |st: &mut AppState, _| {
                                 st.dialog.set(16);
@@ -6387,13 +6940,13 @@ fn lap_dialog(s: &AppState) -> El {
                             .child(lap_pill("settings-cache-manage", "缓存管理".to_string(), false, |st: &mut AppState, _| open_cache_dialog(st)))
                             .child(lap_pill("settings-diagnostics", "诊断".to_string(), false, |st: &mut AppState, _| open_diagnostics_dialog(st)))
                             .child(lap_pill("settings-cache-migrate", "缓存迁移".to_string(), false, |st: &mut AppState, _| open_cache_migration_dialog(st))))
-                        .child(ui_label("目录缩略图（Lap 生成目录缩略图：选中文件夹或相册根，输出到缓存 dir-thumbs，256 px）", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("目录缩略图（Lap 生成目录缩略图：选中文件夹或相册根，输出到缓存 dir-thumbs，256 px）"))
                         .child(row().w_full().gap(6.0).center_y()
                             .child(lap_pill("settings-dir-thumbs", "生成目录缩略图".to_string(), false, |st: &mut AppState, tx: &mut Tx| {
                                 start_dir_thumbs(st);
                                 tx.wake_after(Duration::from_millis(300));
                             })))
-                        .child(ui_label("数据备份 / 恢复（目录操作，沙箱内执行）", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("数据备份 / 恢复（目录操作，沙箱内执行）"))
                         .child(row().w_full().gap(6.0).center_y()
                             .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
                                 .child(text_input(&s.settings_backup_edit, TextStyle::new(10.5, 400.0)).w_full().label("备份目录").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_backup_edit)))
@@ -6424,25 +6977,25 @@ fn lap_dialog(s: &AppState) -> El {
                             })))
                         .child(ui_label("备份/恢复结果记录在对话框；恢复后需点击 DB/缓存路径应用切换。清理/重建/缩略图 regenerate 仍通过工具条或 CLI。", 10.0, 400.0, ui_muted()))
                         .child(settings_toggle_row(s, "调试模式", "debug_mode", "（诊断 UI 未接入）"))
-                        .child(ui_label("AI 模型", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("AI 模型"))
                         .child(ui_label(format!("已存在 {present_count}/{}，缺失 {}", models.len(), missing.len()), 11.0, 500.0, ui_text()))
                         .child(model_rows)
                         .child(download_row);
                 }
                 7 => {
                     body = body
-                        .child(ui_label("全局", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("全局"))
                         .child(ui_label("⌘B 切换侧栏 · ⌘, 设置 · ⌘/ 搜索 · ⌘= / ⌘- 字号 · ⌘0 字号重置", 10.5, 400.0, ui_text()))
-                        .child(ui_label("图像浏览", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("图像浏览"))
                         .child(ui_label("⌘+ / ⌘- 缩略图缩放 · ←/→ 上一张/下一张 · Home/End 首尾 · PageUp/PageDown 翻页", 10.5, 400.0, ui_text()))
                         .child(ui_label("Space 快速预览 · ⇧⌘E 外部应用 · ⌘E 外部编辑器 · I 信息 · ⌃⌘F 全屏", 10.5, 400.0, ui_text()))
-                        .child(ui_label("查看器", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("查看器"))
                         .child(ui_label("⌘+ / ⌘- 缩放 · ⌘0 适应 · ⌘] / ⌘[ 旋转 · Space 播放/暂停 · . / , 步进", 10.5, 400.0, ui_text()))
                         .child(ui_label("R / ⇧R 旋转 · Z 适应 · ⇧B 背景循环 · Y 原始预览循环（⌥ 组合键未接线）", 10.5, 400.0, ui_text()))
-                        .child(ui_label("文件操作", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("文件操作"))
                         .child(ui_label("Enter/F2 重命名 · ⇧⌘M 移动 · ⌘C/⌘V 复制粘贴 · ⌥⌘C 复制路径 · ⌘A 全选 · ⌘D 取消选择 · ⌘I 反选", 10.5, 400.0, ui_text()))
                         .child(ui_label("⌘⌫ / Delete 移到回收站 · ⇧⌫ 永久删除 · ⌘R 在 Finder 中显示 · ⇧⌘R 刷新信息", 10.5, 400.0, ui_text()))
-                        .child(ui_label("元数据", 11.0, 700.0, ui_muted()))
+                        .child(settings_section_header("元数据"))
                         .child(ui_label("F 收藏 · 0–5 评分 · P 留用 · X 拒绝 · U 未审 · T 标签 · M 编辑元数据", 10.5, 400.0, ui_text()))
                         .child(ui_label("↑/↓ 相反方向快捷键省略；完整默认键位以 Lap shortcuts.ts 为准（本页仅展示参考）。", 10.5, 400.0, ui_muted()));
                 }
@@ -6486,7 +7039,11 @@ fn lap_dialog(s: &AppState) -> El {
                         .child(ui_label(format!("许可: GPL-3.0 · 构建配置: {}（构建时间戳未写入，commit 见上）", if cfg!(debug_assertions) { "debug" } else { "release" }), 10.5, 400.0, ui_muted()));
                 }
             }
-            ("设置", body)
+            let layout = row().key("settings-layout").w_full().grow(1.0).gap(0.0)
+                .child(row().w(168.0).h_full().px(4.0).py(4.0).child(col().key("settings-sidebar").w_full().h_full().px(8.0).py(8.0).gap(2.0).radius(12.0).fill(ui_tile()).child(tabs)))
+                .child(col().key("settings-body-scroll").grow(1.0).h_full().px(16.0).py(6.0).scroll(ScrollSpec { stick_bottom: false })
+                    .child(col().key("dialog-body").w_full().gap(4.0).child(body)));
+            ("设置", layout)
         }
         18 => {
             let mut list = col().w_full().gap(6.0);
@@ -6829,13 +7386,89 @@ fn lap_dialog(s: &AppState) -> El {
         16 => ("确认清理缓存", col().gap(8.0)
             .child(ui_label("将删除未使用的缩略图缓存文件与孤立记录，保留仍被引用的缩略图。", 11.5, 400.0, ui_text()))
             .child(ui_label(format!("缓存: {}", match state_cache_root(s) { Some(p) => p.display().to_string(), None => "未设置".to_string() }), 10.5, 400.0, ui_muted()))),
+        28 => {
+            let info = s.official_import_info.borrow().clone();
+            let content = match info {
+                None => col().gap(8.0).child(ui_label("导入信息尚未加载", 12.0, 400.0, ui_muted())),
+                Some(info) => {
+                    if let Some(error) = info.error.clone() {
+                        col().gap(8.0)
+                            .child(ui_label(format!("加载失败: {error}"), 12.0, 400.0, ui_text()))
+                            .child(lap_pill("official-import-retry", "重试".to_string(), false, |st: &mut AppState, _| open_official_import_dialog(st)))
+                    } else if info.running {
+                        col().gap(8.0)
+                            .child(ui_label("官方 Lap 正在运行，退出后才能导入", 12.0, 400.0, ui_text()))
+                            .child(ui_label(format!("来源：{}", info.source_dir.clone().unwrap_or_default()), 11.0, 400.0, ui_muted()))
+                    } else if info.libraries.is_empty() {
+                        col().gap(8.0)
+                            .child(ui_label("本机未找到官方 Lap 资料库", 12.0, 400.0, ui_text()))
+                            .child(ui_label(format!("来源：{}", info.source_dir.clone().unwrap_or_default()), 11.0, 400.0, ui_muted()))
+                    } else {
+                        let selected = s.official_import_selected.borrow().clone();
+                        let all_selected = info.libraries.iter().all(|lib| selected.contains(&lib.id));
+                        let mut list = col().w_full().gap(4.0);
+                        list = list.child(row().w_full().gap(8.0).center_y()
+                            .child(ui_label(format!("来源：{}", info.source_dir.clone().unwrap_or_default()), 11.0, 400.0, ui_muted()))
+                            .child(rune::el().grow(1.0))
+                            .child(lap_pill("official-import-select-all", if all_selected { "取消全选".to_string() } else { "全选".to_string() }, false, move |st: &mut AppState, _| {
+                                let all_selected = st.official_import_info.borrow().as_ref().is_some_and(|info| {
+                                    info.libraries.iter().all(|lib| st.official_import_selected.borrow().contains(&lib.id))
+                                });
+                                let mut sel = st.official_import_selected.borrow_mut();
+                                if all_selected {
+                                    sel.clear();
+                                } else if let Some(info) = st.official_import_info.borrow().as_ref() {
+                                    *sel = info.libraries.iter().map(|lib| lib.id.clone()).collect();
+                                }
+                            })));
+                        for lib in &info.libraries {
+                            let id = lib.id.clone();
+                            let checked = selected.contains(&lib.id);
+                            let label = format!("{}  ·  {}  ({})", lib.name, format_bytes_short(lib.db_file_size), lib.id);
+                            list = list.child(row().key(format!("official-import-lib-{id}")).role("checkbox").w_full().h(34.0).px(10.0).gap(8.0).center_y().radius(8.0)
+                                .fill(if checked { ui_control() } else { ui_tile() })
+                                .border(1.0, if checked { ui_accent() } else { ui_border() })
+                                .on_press(move |st: &mut AppState, _tx: &mut Tx| {
+                                    let mut sel = st.official_import_selected.borrow_mut();
+                                    if !sel.remove(&id) {
+                                        sel.insert(id.clone());
+                                    }
+                                })
+                                .child(ui_label(if checked { "☑" } else { "☐" }, 14.0, 500.0, ui_text()))
+                                .child(ui_label(label, 12.5, 400.0, ui_text())));
+                        }
+                        list.child(ui_label("可用时一并拷贝缩略图和预览缓存；缓存拷贝失败不影响导入", 11.0, 400.0, ui_muted()))
+                    }
+                }
+            };
+            (
+                "从 Lap 导入",
+                col().w_full().gap(8.0)
+                    .child(ui_label("选择要拷贝到 Lap Rune 的资料库", 12.0, 500.0, ui_muted()))
+                    .child(content),
+            )
+        }
         _ => ("设置", col().gap(8.0).child(ui_label("未知设置页", 12.0, 400.0, ui_muted()))),
     };
+    if dlg == 4 {
+        let result = s.dialog_result.borrow().clone();
+        let mut screen = col().key("lap-dialog-4").role("dialog").w_full().h_full().fill(ui_bg())
+            .child(row().key("settings-titlebar").w_full().h(38.0).px(14.0).center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], ui_border())
+                .child(ui_label(title, 14.0, 600.0, ui_text())))
+            .child(row().key("settings-layout-row").w_full().grow(1.0).child(body));
+        if !result.is_empty() {
+            screen = screen.child(row().key("settings-status-bar").w_full().h(30.0).px(14.0).center_y()
+                .fill(ui_side()).border_sides([1.0, 0.0, 0.0, 0.0], ui_border())
+                .child(ui_label(result, 11.0, 400.0, ui_muted()).key("dialog-result")));
+        }
+        return screen;
+    }
     let result = s.dialog_result.borrow().clone();
     let mut card = col()
         .key(format!("lap-dialog-{dlg}"))
         .role("dialog")
-        .w(if dlg == 4 { 860.0 } else { 620.0 })
+        .w(if dlg == 28 { 540.0 } else if dlg == 4 { 860.0 } else { 620.0 })
         .px(22.0)
         .py(18.0)
         .gap(12.0)
@@ -6862,10 +7495,14 @@ fn lap_dialog(s: &AppState) -> El {
     if !result.is_empty() {
         card = card.child(ui_label(result, 10.5, 400.0, ui_muted()).key("dialog-result"));
     }
+    let cancel_target = if dlg == 28 { 4u8 } else { 0u8 };
     let mut footer = row().key("dialog-footer").w_full().justify_end().gap(8.0)
-        .child(lap_dialog_button("dialog-cancel", "取消", false, |st: &mut AppState, _| {
-            st.dialog.set(0);
+        .child(lap_dialog_button("dialog-cancel", "取消", false, move |st: &mut AppState, _| {
+            st.dialog.set(cancel_target);
             st.dialog_permanent_armed.set(false);
+            if cancel_target == 4 {
+                *st.official_import_info.borrow_mut() = Some(official_lap_import_info());
+            }
         }));
     if dlg == 3 {
         footer = footer.child(lap_dialog_button("dialog-confirm-permanent", if s.dialog_permanent_armed.get() { "确认永久删除" } else { "永久删除" }, false, |st: &mut AppState, _| {
@@ -6928,6 +7565,16 @@ fn lap_dialog(s: &AppState) -> El {
         21 => lap_dialog_button("dialog-confirm", "开始刷新", true, |st: &mut AppState, _| start_refresh_info(st)),
         22 => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| { let _ = reload_library_entries(st); st.dialog.set(7); }),
         23 => lap_dialog_button("dedup-rescan", "重新扫描", true, |st: &mut AppState, _| open_dedup_dialog(st)),
+        28 => {
+            let info = s.official_import_info.borrow().clone();
+            let selected_empty = s.official_import_selected.borrow().is_empty();
+            let enabled = info.as_ref().is_some_and(|info| !info.running && info.error.is_none() && !info.libraries.is_empty()) && !selected_empty;
+            if enabled {
+                lap_dialog_button("dialog-confirm", "导入", true, |st: &mut AppState, _| run_official_import(st))
+            } else {
+                lap_dialog_disabled_button("dialog-confirm", "导入")
+            }
+        }
         24..=27 => lap_dialog_button("dialog-confirm", "完成", true, |st: &mut AppState, _| st.dialog.set(0)),
         16 => lap_dialog_button("dialog-confirm", "清理", true, |st: &mut AppState, _| {
             let db = st.db_path.borrow().clone();
@@ -9217,7 +9864,10 @@ fn lap_main_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         shell = shell.child(info);
     }
     let dlg = s.dialog.get();
-    if (1..=7).contains(&dlg) || (16..=27).contains(&dlg) {
+    if dlg == 4 {
+        return lap_dialog(s);
+    }
+    if (1..=7).contains(&dlg) || (16..=28).contains(&dlg) {
         col()
             .key("lap-root")
             .w_full()
@@ -10762,11 +11412,12 @@ fn main() {
     }
 
     let settings_path = resolve_settings_path();
-    if !cli.db_path.is_file() && cli.db_path == rune_default_db_path() {
-        if let Err(error) = lap_core::initialize_empty_library_db(&cli.db_path) {
-            eprintln!("lap-rune-bridge: {error}");
-            std::process::exit(2);
-        }
+    if !cli.db_path.is_file()
+        && cli.db_path == rune_default_db_path()
+        && let Err(error) = lap_core::initialize_empty_library_db(&cli.db_path)
+    {
+        eprintln!("lap-rune-bridge: {error}");
+        std::process::exit(2);
     }
     if let Some(cache_root) = cli.cache_root.as_ref() {
         if *cache_root == rune_default_cache_dir()
@@ -13196,8 +13847,8 @@ fn main() {
     };
     let saved_flag = saved_usize(&initial_settings_body, "flag").unwrap_or(0);
     let saved_date = saved_usize(&initial_settings_body, "date").unwrap_or(0);
-    let saved_tag_filter = saved_value(&initial_settings_body, "tag_filter").unwrap_or("").to_string();
-    let saved_collection_filter = saved_value(&initial_settings_body, "collection_filter").unwrap_or("").to_string();
+    let saved_tag_filter = saved_value(&initial_settings_body, "tag_filter").unwrap_or_default();
+    let saved_collection_filter = saved_value(&initial_settings_body, "collection_filter").unwrap_or_default();
     let saved_selected = saved_usize(&initial_settings_body, "selected").unwrap_or(0);
     let saved_zoom = saved_value(&initial_settings_body, "zoom")
         .and_then(|v| v.parse::<f32>().ok())
@@ -13210,8 +13861,8 @@ fn main() {
     let initial_db_dir = config_get(&initial_settings_body, "db_storage_dir");
     let initial_cache_dir = config_get(&initial_settings_body, "thumbnail_cache_dir");
     let saved_appearance = saved_value(&initial_settings_body, "appearance");
-    let appearance_system = saved_appearance == Some("system");
-    let light_default = match saved_appearance {
+    let appearance_system = saved_appearance.as_deref() == Some("system");
+    let light_default = match saved_appearance.as_deref() {
         Some("light") => true,
         Some("system") => !system_prefers_dark(),
         _ => false,
@@ -13229,7 +13880,7 @@ fn main() {
     let video_loop_default = saved_value(&initial_settings_body, "video_loop").is_some_and(|v| v == "true");
     let mut settings_values_init = std::collections::HashMap::new();
     for (k, default) in SETTINGS_EXTRA_DEFAULTS {
-        let value = saved_value(&initial_settings_body, k).unwrap_or(default).to_string();
+        let value = saved_value(&initial_settings_body, k).unwrap_or_else(|| (*default).to_string());
         settings_values_init.insert((*k).to_string(), value);
     }
     let settings_tab_default = saved_usize(&initial_settings_body, "settings_tab").unwrap_or(0).min(8) as u8;
@@ -13509,6 +14160,8 @@ fn main() {
             viewer_favorite: Cell::new(false),
             dialog: Cell::new(if db_recovery { 17 } else { 0 }),
             dialog_result: RefCell::new(String::new()),
+            official_import_info: RefCell::new(Some(official_lap_import_info())),
+            official_import_selected: RefCell::new(std::collections::HashSet::new()),
             dialog_permanent_armed: Cell::new(false),
             db_path: Rc::new(RefCell::new(cli.db_path.clone())),
             op_path: Rc::new(cli.thumb_path.clone()),
@@ -13662,5 +14315,65 @@ fn main() {
     if lap_core::fs_mutation_denied() {
         eprintln!("FS mutation refused in headless/scripted mode: set LAP_RUNE_FS_SANDBOX_ROOT to a temp root");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod settings_json_tests {
+    use super::*;
+
+    #[test]
+    fn json_quoted_escapes_control_characters() {
+        let value = "a\tb\nc\rd\"e\\f\u{1}g";
+        let body = format!("{{\"k\":{},\"n\":1}}", json_quoted(value));
+        assert!(!body.contains('\t'), "raw tab left in JSON: {body}");
+        assert_eq!(saved_value(&body, "k").as_deref(), Some(value));
+        assert_eq!(saved_value(&body, "n").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn config_set_replaces_string_with_commas_and_braces() {
+        let body = "{\"k\":\"a,b}c\",\"n\":2}\n".to_string();
+        let next = config_set(&body, "k", Some("x\ty,z"));
+        assert_eq!(saved_value(&next, "k").as_deref(), Some("x\ty,z"));
+        assert_eq!(saved_value(&next, "n").as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn smart_album_format_roundtrips_tab_and_newline() {
+        let entries = [("我的相册".to_string(), "rule:x".to_string()), ("第二".to_string(), "rule:y".to_string())];
+        let value = entries.iter().map(|(n, r)| format!("{n}\t{r}")).collect::<Vec<_>>().join("\n");
+        let body = format!("{{\"saved_smart_albums\":{}}}", json_quoted(&value));
+        let decoded = saved_value(&body, "saved_smart_albums").unwrap();
+        assert_eq!(decoded, value);
+        let parsed: Vec<(String, String)> = decoded.lines().filter_map(|l| l.split_once('\t').map(|(n, r)| (n.to_string(), r.to_string()))).collect();
+        assert_eq!(parsed, entries);
+    }
+
+    #[test]
+    fn smart_album_legacy_ascii_format_still_reads() {
+        let value = "我的相册=rule:x|第二=rule:y";
+        let body = format!("{{\"saved_smart_albums\":{}}}", json_quoted(value));
+        let decoded = saved_value(&body, "saved_smart_albums").unwrap();
+        let entries: Vec<(String, String)> = decoded.split('|').filter_map(|l| l.split_once('=').map(|(n, r)| (n.to_string(), r.to_string()))).collect();
+        assert_eq!(entries, vec![("我的相册".to_string(), "rule:x".to_string()), ("第二".to_string(), "rule:y".to_string())]);
+    }
+
+    #[test]
+    fn official_library_parser_reads_id_and_name() {
+        let body = r#"{"libraries":[{"id":"default","name":"Default Library","created_at":1797531842,"state":{"smartAlbums":[],"tags":["x"]}},{"id":"b","name":"第二"}]}"#;
+        let entries = parse_official_libraries(body);
+        assert_eq!(entries, vec![("default".to_string(), "Default Library".to_string()), ("b".to_string(), "第二".to_string())]);
+    }
+
+    #[test]
+    fn official_process_match_excludes_fork_and_self() {
+        assert!(official_lap_process_matches(1, "/Applications/Lap.app/Contents/MacOS/Lap", 999));
+        assert!(official_lap_process_matches(1, "lap", 999));
+        assert!(official_lap_process_matches(1, "LAP.EXE", 999));
+        assert!(!official_lap_process_matches(1, "/Applications/Lap Rune.app/Contents/MacOS/lap-rune", 999));
+        assert!(!official_lap_process_matches(1, "lap-rune-bridge", 999));
+        assert!(!official_lap_process_matches(1, "Lap", 1), "self pid must never match");
+        assert!(!official_lap_process_matches(1, "Lap Helper", 999));
     }
 }

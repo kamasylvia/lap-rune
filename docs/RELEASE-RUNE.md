@@ -19,8 +19,8 @@ remains the shipping app until R6 sign-off.
 
 ## Install (local draft)
 
-1. Build: `scripts/rune_bundle_app.sh /Users/kamasylvia/.cache/lap-rune-target/release/lap-rune-bridge /tmp/lap-rune-manual 0.5.0-r0`.
-2. Copy `/tmp/lap-rune-manual/Lap Rune.app` to `/Applications/Lap Rune.app`.
+1. Build (artifacts on the external volume, repo-relative, gitignored): `CARGO_TARGET_DIR=build/target cargo build --release --manifest-path crates/lap-rune-bridge/Cargo.toml`, then `scripts/rune_bundle_app.sh build/target/release/lap-rune-bridge build/lap-rune-manual 0.5.0-r0`. Owner policy (2026-12-22): development never writes build output to the internal disk.
+2. Copy `build/lap-rune-manual/Lap Rune.app` to `/Applications/Lap Rune.app`.
 3. Launch from Finder or `open "/Applications/Lap Rune.app"`. On first launch of
    a removable-volume library, allow the macOS TCC prompt.
 4. Details and current caveats: README section “Lap Rune — local macOS app

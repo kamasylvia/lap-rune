@@ -4,6 +4,7 @@
 .continue/
 .cargo/
 target/
+build/
 skills/
 .DS_Store
 .env
