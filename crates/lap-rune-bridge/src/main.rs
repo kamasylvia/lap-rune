@@ -62,8 +62,8 @@ impl lap_core::ThumbnailMigrationBackend for LapService {
     }
 }
 use rune::{
-    App, AppSpec, ColorScheme, Cx, El, Image, ImageCache, Key, KeyEvent, MediaSource,
-    PlayerState, PresentedOutcome, Player, ScrollPos, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, Waker,
+    App, AppSpec, ColorScheme, Cx, El, FileDialogOptions, Image, ImageCache, Key, KeyEvent, MediaSource,
+    PlayerState, PopupMenu, PresentedOutcome, Player, ScrollPos, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, Waker,
     col, row, text, text_input,
 };
 
@@ -373,6 +373,7 @@ struct OfficialLapLibrary {
 struct OfficialImportInfo {
     running: bool,
     source_dir: Option<String>,
+    db_dir: Option<PathBuf>,
     thumbnail_root: Option<PathBuf>,
     app_cache_dir: Option<PathBuf>,
     libraries: Vec<OfficialLapLibrary>,
@@ -526,21 +527,61 @@ fn parse_official_libraries(body: &str) -> Vec<(String, String)> {
 }
 
 fn official_lap_import_info() -> OfficialImportInfo {
+    official_lap_import_info_from(None)
+}
+
+fn sibling_cache_dir(data_dir: &std::path::Path) -> PathBuf {
+    let name = data_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "com.julyx10.lap".to_string());
+    match data_dir.parent() {
+        Some(parent) => parent.join("..").join("Caches").join(name),
+        None => PathBuf::from("Caches"),
+    }
+}
+
+/// Import info for the default official roots, or for a user-chosen source:
+/// a data directory holding app-config.json, an app-config.json file, or a
+/// directory holding the library .db files directly (db_storage_dir).
+fn official_lap_import_info_from(source: Option<&std::path::Path>) -> OfficialImportInfo {
     let running = is_official_lap_running().unwrap_or(true);
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return OfficialImportInfo { running, source_dir: None, thumbnail_root: None, app_cache_dir: None, libraries: Vec::new(), error: Some("HOME is not set".to_string()) };
+    let empty = |error: Option<String>| OfficialImportInfo { running, source_dir: None, db_dir: None, thumbnail_root: None, app_cache_dir: None, libraries: Vec::new(), error };
+    let (data_dir, cache_dir, config_path): (PathBuf, PathBuf, PathBuf) = match source {
+        Some(p) if p.is_file() => {
+            let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+            let cache = sibling_cache_dir(&dir);
+            (dir, cache, p.to_path_buf())
+        }
+        Some(p) => {
+            if !p.is_dir() {
+                let mut info = empty(Some(format!("来源不存在: {}", p.display())));
+                info.source_dir = Some(p.to_string_lossy().into_owned());
+                return info;
+            }
+            let cache = sibling_cache_dir(p);
+            (p.to_path_buf(), cache, p.join("app-config.json"))
+        }
+        None => {
+            let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+                return empty(Some("HOME is not set".to_string()));
+            };
+            let Some((data, cache)) = official_lap_storage_roots(&home).into_iter().find(|(data, _)| data.is_dir()) else {
+                return empty(None);
+            };
+            let config = data.join("app-config.json");
+            (data, cache, config)
+        }
     };
-    let Some((data_dir, cache_dir)) = official_lap_storage_roots(&home).into_iter().find(|(data, _)| data.is_dir()) else {
-        return OfficialImportInfo { running, source_dir: None, thumbnail_root: None, app_cache_dir: None, libraries: Vec::new(), error: None };
-    };
-    let config_path = data_dir.join("app-config.json");
     let body = std::fs::read_to_string(&config_path).unwrap_or_default();
-    let db_dir = json_string_field(&body, "db_storage_dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| data_dir.join("libraries"));
-    let thumbnail_root = json_string_field(&body, "thumbnail_cache_dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| cache_dir.clone());
+    let db_dir = json_string_field(&body, "db_storage_dir").map(PathBuf::from).unwrap_or_else(|| {
+        let holds_dbs = source.is_some_and(|p| p.is_dir())
+            && std::fs::read_dir(&data_dir).is_ok_and(|mut rd| rd.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "db"))));
+        if holds_dbs { data_dir.clone() } else { data_dir.join("libraries") }
+    });
+    let thumbnail_root = json_string_field(&body, "thumbnail_cache_dir").map(PathBuf::from).unwrap_or_else(|| {
+        [data_dir.join("lap-thumbnail-cache"), data_dir.join("..").join("lap-thumbnail-cache")]
+            .into_iter()
+            .find(|p| p.is_dir())
+            .unwrap_or_else(|| cache_dir.clone())
+    });
     let mut entries = parse_official_libraries(&body);
     if entries.is_empty() && let Ok(read_dir) = std::fs::read_dir(&db_dir) {
         for entry in read_dir.flatten() {
@@ -571,6 +612,7 @@ fn official_lap_import_info() -> OfficialImportInfo {
     OfficialImportInfo {
         running,
         source_dir: Some(data_dir.to_string_lossy().into_owned()),
+        db_dir: Some(db_dir.clone()),
         thumbnail_root: Some(thumbnail_root),
         app_cache_dir: Some(cache_dir),
         libraries,
@@ -610,12 +652,34 @@ fn copy_cache_dir_merge(source: &std::path::Path, dest: &std::path::Path, copied
     }
 }
 
+fn official_import_info_for(s: &AppState) -> OfficialImportInfo {
+    official_lap_import_info_from(s.official_import_source.borrow().as_deref())
+}
+
 fn open_official_import_dialog(st: &mut AppState) {
-    let info = official_lap_import_info();
+    let info = official_import_info_for(st);
     *st.official_import_selected.borrow_mut() = info.libraries.iter().map(|lib| lib.id.clone()).collect();
     *st.dialog_result.borrow_mut() = String::new();
     *st.official_import_info.borrow_mut() = Some(info);
     st.dialog.set(28);
+}
+
+fn official_import_browse_pill(dir: Option<PathBuf>) -> El {
+    lap_pill("official-import-browse", "选择来源…".to_string(), false, move |_st: &mut AppState, tx: &mut Tx| {
+        tx.open_folder(FileDialogOptions { title: "选择官方 Lap 来源（数据目录或 DB 目录）".to_string(), directory: dir.clone(), ..Default::default() }, |st: &mut AppState, result, _| {
+            match result {
+                Ok(Some(p)) => {
+                    let info = official_lap_import_info_from(Some(&p));
+                    *st.official_import_selected.borrow_mut() = info.libraries.iter().map(|l| l.id.clone()).collect();
+                    *st.official_import_info.borrow_mut() = Some(info);
+                    *st.official_import_source.borrow_mut() = Some(p.clone());
+                    *st.dialog_result.borrow_mut() = format!("已切换来源: {}", p.display());
+                }
+                Ok(None) => {}
+                Err(e) => *st.dialog_result.borrow_mut() = format!("无法打开来源选择: {e}"),
+            }
+        });
+    })
 }
 
 fn run_official_import(st: &mut AppState) {
@@ -2503,7 +2567,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.dialog.set(next);
             s.dialog_permanent_armed.set(false);
             if next == 4 {
-                *s.official_import_info.borrow_mut() = Some(official_lap_import_info());
+                *s.official_import_info.borrow_mut() = Some(official_import_info_for(s));
             }
             return true;
         }
@@ -3061,6 +3125,7 @@ struct AppState {
     dialog_result: RefCell<String>,
     official_import_info: RefCell<Option<OfficialImportInfo>>,
     official_import_selected: RefCell<std::collections::HashSet<String>>,
+    official_import_source: RefCell<Option<PathBuf>>,
     dialog_permanent_armed: Cell<bool>,
     db_path: Rc<RefCell<PathBuf>>,
     op_path: Rc<PathBuf>,
@@ -4198,7 +4263,7 @@ fn run_move_dialog(state: &mut AppState) {
 
 /// Lap appearance setting (0 light / 1 dark / 2 follow system) as a pill label.
 fn appearance_label(s: &AppState) -> String {
-    if s.appearance_system.get() { "跟随系统".to_string() } else if s.light_theme.get() { "浅色".to_string() } else { "深色".to_string() }
+    if s.appearance_system.get() { "跟随系统".to_string() } else if s.light_theme.get() { "明亮".to_string() } else { "暗黑".to_string() }
 }
 
 /// macOS system light/dark (`AppleInterfaceStyle` = Dark when dark).
@@ -4797,6 +4862,44 @@ fn lap_pill(key: impl rune::IntoMemoKey, label: String, active: bool, on: impl F
         .child(ui_label(label, 11.5, 500.0, if active { ui_text() } else { ui_muted() }))
 }
 
+/// Lap `select.select-bordered.select-sm` equivalent: a closed control showing
+/// the current choice; pressing opens a native popup menu (PopupMenu::picker)
+/// anchored at this control, and `on_pick` receives the picked option id.
+type SelectPickFn = Rc<dyn Fn(&mut AppState, &str)>;
+
+fn lap_select(
+    key: String,
+    label: String,
+    active: bool,
+    options: Vec<(String, String)>,
+    selected: String,
+    on_pick: impl Fn(&mut AppState, &str) + 'static,
+) -> El {
+    let anchor = key.clone();
+    let on_pick: SelectPickFn = Rc::new(on_pick);
+    row()
+        .key(key)
+        .role("button")
+        .h(26.0)
+        .px(10.0)
+        .center_y()
+        .gap(6.0)
+        .radius(8.0)
+        .fill(if active { ui_control() } else { ui_side() })
+        .border(1.0, if active { ui_accent() } else { ui_border() })
+        .on_press(move |_st: &mut AppState, tx: &mut Tx| {
+            let menu = PopupMenu::picker(options.iter().cloned(), &selected);
+            let on_pick = on_pick.clone();
+            tx.popup_menu(menu, anchor.clone(), move |st: &mut AppState, picked: Option<&str>, _tx: &mut Tx| {
+                if let Some(id) = picked {
+                    on_pick(st, id);
+                }
+            });
+        })
+        .child(ui_label(label, 11.5, 500.0, if active { ui_text() } else { ui_muted() }))
+        .child(ui_label("▾", 11.5, 500.0, ui_muted()))
+}
+
 const SETTINGS_EXTRA_DEFAULTS: &[(&str, &str)] = &[
     ("language", "0"), ("language_initialized", "false"), ("date_time_format", "0"),
     ("light_theme_id", "0"), ("dark_theme_id", "0"), ("custom_themes", "0"),
@@ -4957,25 +5060,37 @@ fn settings_disabled_pill(key: &'static str, label: &'static str) -> El {
         .child(ui_label(label, 11.5, 500.0, ui_muted()))
 }
 
-fn settings_cycle_row(s: &AppState, label: &'static str, key: &'static str, options: &'static [&'static str], suffix: &'static str) -> El {
+fn apply_settings_choice(st: &mut AppState, label: &str, key: &str, options: &[&str], next: usize) {
+    st.settings_values.borrow_mut().insert(key.to_string(), next.to_string());
+    if key == "theme_accent" {
+        apply_theme_accent(&st.settings_values.borrow());
+    }
+    *st.dialog_result.borrow_mut() = format!("{label}: {} 已保存", options[next]);
+    let _ = save_ui_state(st);
+    if matches!(key, "raw_pair_display_source") {
+        apply_filters(st);
+    }
+    if key == "folder_sort" {
+        let rows = lap_core::sidebar_folder_rows(st.db_path.borrow().as_path(), 1, 2, 36).unwrap_or_default();
+        st.folder_rows = Rc::new(sort_folder_rows(rows, next));
+    }
+}
+
+fn settings_select_row(s: &AppState, label: &'static str, key: &'static str, options: &'static [&'static str], suffix: &'static str) -> El {
     let cur = settings_extra_value(s, key).parse::<usize>().unwrap_or(0).min(options.len().saturating_sub(1));
-    settings_row_el(label, lap_pill(format!("settings-{key}"), format!("{}{}", options[cur], suffix), cur != 0, move |st: &mut AppState, _| {
-        let cur = settings_extra_value(st, key).parse::<usize>().unwrap_or(0).min(options.len().saturating_sub(1));
-        let next = (cur + 1) % options.len();
-        st.settings_values.borrow_mut().insert(key.to_string(), next.to_string());
-        if key == "theme_accent" {
-            apply_theme_accent(&st.settings_values.borrow());
-        }
-        *st.dialog_result.borrow_mut() = format!("{label}: {} 已保存", options[next]);
-        let _ = save_ui_state(st);
-        if matches!(key, "raw_pair_display_source") {
-            apply_filters(st);
-        }
-        if key == "folder_sort" {
-            let rows = lap_core::sidebar_folder_rows(st.db_path.borrow().as_path(), 1, 2, 36).unwrap_or_default();
-            st.folder_rows = Rc::new(sort_folder_rows(rows, next));
-        }
-    }))
+    let picker_options: Vec<(String, String)> = options.iter().enumerate().map(|(i, l)| (i.to_string(), (*l).to_string())).collect();
+    settings_row_el(label, lap_select(
+        format!("settings-{key}"),
+        format!("{}{}", options[cur], suffix),
+        cur != 0,
+        picker_options,
+        cur.to_string(),
+        move |st: &mut AppState, id: &str| {
+            if let Ok(next) = id.parse::<usize>() {
+                apply_settings_choice(st, label, key, options, next.min(options.len().saturating_sub(1)));
+            }
+        },
+    ))
 }
 
 fn settings_toggle_row(s: &AppState, label: &'static str, key: &'static str, suffix: &'static str) -> El {
@@ -5006,7 +5121,7 @@ fn settings_tab_button(s: &AppState, idx: u8, label: &'static str) -> El {
         .on_press(move |st: &mut AppState, _tx: &mut Tx| {
             st.settings_tab.set(idx);
             if idx == 6 {
-                *st.official_import_info.borrow_mut() = Some(official_lap_import_info());
+                *st.official_import_info.borrow_mut() = Some(official_import_info_for(st));
             }
             let _ = save_ui_state(st);
         })
@@ -6314,7 +6429,7 @@ fn lap_icon_rail(s: &AppState) -> El {
             .fill(if settings_active { ui_control() } else { rune::Color::TRANSPARENT })
             .border(if settings_active { 1.0 } else { 0.0 }, if settings_active { ui_accent() } else { rune::Color::TRANSPARENT })
             .on_press(|state: &mut AppState, _tx: &mut Tx| {
-                *state.official_import_info.borrow_mut() = Some(official_lap_import_info());
+                *state.official_import_info.borrow_mut() = Some(official_import_info_for(state));
                 state.dialog.set(4);
             })
             .child(ui_label("⚙", 16.0, 400.0, if settings_active { ui_text() } else { ui_muted() })),
@@ -6591,39 +6706,41 @@ fn lap_dialog(s: &AppState) -> El {
                 0 => {
                     body = body
                         .child(settings_section_header("语言与地区"))
-                        .child(settings_cycle_row(s, "语言", "language", &["中文简体", "English", "日本語", "한국어", "Deutsch", "Français", "Русский", "中文繁體"], ""))
-                        .child(settings_cycle_row(s, "日期时间格式", "date_time_format", &["跟随系统区域", "跟随应用语言"], ""))
+                        .child(settings_select_row(s, "语言", "language", &["中文简体", "English", "日本語", "한국어", "Deutsch", "Français", "Русский", "中文繁體"], ""))
+                        .child(settings_select_row(s, "日期时间格式", "date_time_format", &["跟随系统", "跟随应用语言"], ""))
                         .child(ui_label("语言/日期格式已存储；界面文案当前仍为中文，日期格式化沿用系统。", 10.0, 400.0, ui_muted()))
                         .child(settings_section_header("外观"))
-                        .child(settings_row("配色模式", lap_pill("settings-theme", appearance_label(s), s.light_theme.get() || s.appearance_system.get(), |st: &mut AppState, _| {
-                            // Lap appearance: 0 light → 1 dark → 2 follow system.
-                            let (system, light) = if st.appearance_system.get() {
-                                (false, true)
-                            } else if st.light_theme.get() {
-                                (false, false)
-                            } else {
-                                (true, !system_prefers_dark())
-                            };
-                            st.appearance_system.set(system);
-                            st.light_theme.set(light);
-                            LIGHT_THEME.store(light, std::sync::atomic::Ordering::Relaxed);
-                            *st.dialog_result.borrow_mut() = format!("外观: {} 已保存", appearance_label(st));
-                            let _ = save_ui_state(st);
-                        })))
-                        .child(settings_cycle_row(s, "浅色主题", "light_theme_id", &["Lap 默认"], ""))
-                        .child(settings_cycle_row(s, "深色主题", "dark_theme_id", &["Lap 默认"], ""))
-                        .child(settings_cycle_row(s, "自定义主题", "custom_themes", &["未编辑"], ""))
-                        .child(settings_cycle_row(s, "主题强调色", "theme_accent", &["紫", "蓝", "绿", "橙", "红"], ""))
+                        .child(settings_row("配色模式", lap_select("settings-theme".to_string(), appearance_label(s), s.light_theme.get() || s.appearance_system.get(),
+                            vec![("light".to_string(), "明亮".to_string()), ("dark".to_string(), "暗黑".to_string()), ("system".to_string(), "跟随系统".to_string())],
+                            if s.appearance_system.get() { "system" } else if s.light_theme.get() { "light" } else { "dark" }.to_string(),
+                            |st: &mut AppState, id: &str| {
+                                let (system, light) = match id {
+                                    "light" => (false, true),
+                                    "dark" => (false, false),
+                                    _ => (true, !system_prefers_dark()),
+                                };
+                                st.appearance_system.set(system);
+                                st.light_theme.set(light);
+                                LIGHT_THEME.store(light, std::sync::atomic::Ordering::Relaxed);
+                                *st.dialog_result.borrow_mut() = format!("外观: {} 已保存", appearance_label(st));
+                                let _ = save_ui_state(st);
+                            })))
+                        .child(settings_select_row(s, "浅色主题", "light_theme_id", &["Lap 默认"], ""))
+                        .child(settings_select_row(s, "深色主题", "dark_theme_id", &["Lap 默认"], ""))
+                        .child(settings_select_row(s, "自定义主题", "custom_themes", &["未编辑"], ""))
+                        .child(settings_select_row(s, "主题强调色", "theme_accent", &["紫", "蓝", "绿", "橙", "红"], ""))
                         .child(ui_label("强调色实时应用并持久化（自定义配色编辑器/跟随系统外观仍未迁移）；其余为 Lap 默认亮/暗两套。", 10.0, 400.0, ui_muted()))
-                        .child(settings_row("字体大小", lap_pill("settings-font-scale", format!("{:.1}×", s.font_scale.get()), s.font_scale.get() != 1.0, |st: &mut AppState, _| {
-                            let vals = [0.8f32, 0.9, 1.0, 1.1, 1.2];
-                            let cur = st.font_scale.get();
-                            let next = vals.iter().copied().find(|v| *v > cur + 0.01).unwrap_or(vals[0]);
-                            st.font_scale.set(next);
-                            FONT_SCALE_BITS.store(next.to_bits(), std::sync::atomic::Ordering::Relaxed);
-                            *st.dialog_result.borrow_mut() = format!("字体大小: {next:.1}× 已保存");
-                            let _ = save_ui_state(st);
-                        })))
+                        .child(settings_row("字体大小", lap_select("settings-font-scale".to_string(), ["更小", "小", "默认", "大", "更大"][[0.8f32, 0.9, 1.0, 1.1, 1.2].iter().position(|v| (*v - s.font_scale.get()).abs() < 0.01).unwrap_or(2)].to_string(), s.font_scale.get() != 1.0,
+                            ["更小", "小", "默认", "大", "更大"].iter().enumerate().map(|(i, l)| (i.to_string(), (*l).to_string())).collect(),
+                            [0.8f32, 0.9, 1.0, 1.1, 1.2].iter().position(|v| (*v - s.font_scale.get()).abs() < 0.01).unwrap_or(2).to_string(),
+                            |st: &mut AppState, id: &str| {
+                                let vals = [0.8f32, 0.9, 1.0, 1.1, 1.2];
+                                let Some(&next) = id.parse::<usize>().ok().and_then(|i| vals.get(i)) else { return };
+                                st.font_scale.set(next);
+                                FONT_SCALE_BITS.store(next.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                                *st.dialog_result.borrow_mut() = format!("字体大小: {next:.1}× 已保存");
+                                let _ = save_ui_state(st);
+                            })))
                         .child(settings_section_header("显示"))
                         .child(settings_row("显示状态栏", lap_pill("settings-status-bar", if s.show_status_bar.get() { "开".to_string() } else { "关".to_string() }, s.show_status_bar.get(), |st: &mut AppState, _| {
                             st.show_status_bar.set(!st.show_status_bar.get());
@@ -6643,82 +6760,104 @@ fn lap_dialog(s: &AppState) -> El {
                                 *st.dialog_result.borrow_mut() = String::new();
                                 st.dialog.set(18);
                             }))))
-                        .child(settings_cycle_row(s, "删除行为", "file_delete_behavior", &["移到回收站", "永久删除"], "（对话框仍提供两种确认）"))
+                        .child(settings_select_row(s, "删除行为", "file_delete_behavior", &["移到废纸篓", "永久删除"], "（对话框仍提供两种确认）"))
                         .child(settings_section_header("导航排序"))
-                        .child(settings_cycle_row(s, "文件夹排序", "folder_sort", &["名称升序", "名称降序", "日期升序", "日期降序"], ""))
-                        .child(settings_cycle_row(s, "日历排序", "calendar_sort", &["拍摄升序", "拍摄降序", "创建升序", "创建降序", "修改升序", "修改降序"], ""))
-                        .child(settings_cycle_row(s, "标签排序", "tag_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
-                        .child(settings_cycle_row(s, "人物排序", "person_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
-                        .child(settings_cycle_row(s, "相机排序", "camera_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
-                        .child(settings_cycle_row(s, "地点排序", "location_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
+                        .child(settings_select_row(s, "文件夹排序", "folder_sort", &["名称升序", "名称降序", "日期升序", "日期降序"], ""))
+                        .child(settings_select_row(s, "日历排序", "calendar_sort", &["拍摄升序", "拍摄降序", "创建升序", "创建降序", "修改升序", "修改降序"], ""))
+                        .child(settings_select_row(s, "标签排序", "tag_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
+                        .child(settings_select_row(s, "人物排序", "person_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
+                        .child(settings_select_row(s, "相机排序", "camera_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
+                        .child(settings_select_row(s, "地点排序", "location_sort", &["名称升序", "名称降序", "数量升序", "数量降序"], ""))
                         .child(settings_toggle_row(s, "显示子文件夹文件", "show_subfolder_files", ""));
                 }
                 1 => {
                     body = body
                         .child(settings_section_header("缩略图"))
-                        .child(settings_cycle_row(s, "缩略图清晰度", "thumbnail_quality", &["256 px", "512 px", "1024 px"], "（按此最长边解码缓存缩略图）"))
-                        .child(settings_row("缩略图大小", lap_pill("settings-thumb-size", format!("{:.0} px", s.grid_size.get()), s.grid_size.get() > 210.0, |st: &mut AppState, _| {
-                            let sizes = [150.0f32, 210.0, 270.0, 330.0];
-                            let cur = st.grid_size.get();
-                            let next = sizes.iter().copied().find(|v| *v > cur + 1.0).unwrap_or(sizes[0]);
-                            st.grid_size.set(next);
-                            *st.dialog_result.borrow_mut() = format!("缩略图大小: {next:.0} px 已保存");
-                            let _ = save_ui_state(st);
-                        })))
-                        .child(settings_row("网格间距", lap_pill("settings-grid-spacing", ["紧凑", "舒适", "宽松"][s.grid_spacing.get().clamp(0, 2) as usize].to_string(), s.grid_spacing.get() != 1, |st: &mut AppState, _| {
-                            st.grid_spacing.set((st.grid_spacing.get() + 1) % 3);
-                            *st.dialog_result.borrow_mut() = format!("网格间距: {} 已保存", ["紧凑", "舒适", "宽松"][st.grid_spacing.get().clamp(0, 2) as usize]);
-                            let _ = save_ui_state(st);
-                        })))
-                        .child(settings_row("缩略图缩放", lap_pill("settings-grid-scaling", ["适应", "填充", "拉伸"][s.grid_scaling.get().clamp(0, 2) as usize].to_string(), s.grid_scaling.get() != 1, |st: &mut AppState, _| {
-                            st.grid_scaling.set((st.grid_scaling.get() + 1) % 3);
-                            *st.dialog_result.borrow_mut() = format!("缩略图缩放: {} 已保存", ["适应", "填充", "拉伸"][st.grid_scaling.get().clamp(0, 2) as usize]);
-                            let _ = save_ui_state(st);
-                        })))
-                        .child(settings_row("缩略图圆角", lap_pill("settings-grid-corners", if s.grid_square_corners.get() { "直角".to_string() } else { "跟随主题".to_string() }, s.grid_square_corners.get(), |st: &mut AppState, _| {
-                            st.grid_square_corners.set(!st.grid_square_corners.get());
-                            *st.dialog_result.borrow_mut() = format!("缩略图圆角: {} 已保存", if st.grid_square_corners.get() { "直角" } else { "跟随主题" });
-                            let _ = save_ui_state(st);
-                        })))
-                        .child(settings_cycle_row(s, "网格样式", "grid_style", &["卡片", "平铺", "并排", "瀑布流"], ""))
-                        .child(settings_cycle_row(s, "主标签", "grid_label_primary", &["无", "文件名"], ""))
-                        .child(settings_cycle_row(s, "次标签", "grid_label_secondary", &["无", "名称", "尺寸"], ""))
-                        .child(settings_cycle_row(s, "缩略图徽标", "thumbnail_badge", &["无", "文件格式", "ISO", "快门", "光圈", "焦距", "曝光"], "（当前仅星标/收藏徽标）"))
+                        .child(settings_select_row(s, "缩略图清晰度", "thumbnail_quality", &["低 (256 px)", "标准 (512 px)", "高 (1024 px)"], "（按此最长边解码缓存缩略图）"))
+                        .child(settings_row("缩略图大小", lap_select("settings-thumb-size".to_string(), format!("{:.0} px", s.grid_size.get()), s.grid_size.get() > 210.0,
+                            [150.0f32, 210.0, 270.0, 330.0].iter().enumerate().map(|(i, v)| (i.to_string(), format!("{v:.0} px"))).collect(),
+                            [150.0f32, 210.0, 270.0, 330.0].iter().position(|v| (*v - s.grid_size.get()).abs() < 1.0).unwrap_or(1).to_string(),
+                            |st: &mut AppState, id: &str| {
+                                let sizes = [150.0f32, 210.0, 270.0, 330.0];
+                                let Some(&next) = id.parse::<usize>().ok().and_then(|i| sizes.get(i)) else { return };
+                                st.grid_size.set(next);
+                                *st.dialog_result.borrow_mut() = format!("缩略图大小: {next:.0} px 已保存");
+                                let _ = save_ui_state(st);
+                            })))
+                        .child(settings_row("网格间距", lap_select("settings-grid-spacing".to_string(), ["紧凑", "舒适", "宽松"][s.grid_spacing.get().clamp(0, 2) as usize].to_string(), s.grid_spacing.get() != 1,
+                            ["紧凑", "舒适", "宽松"].iter().enumerate().map(|(i, l)| (i.to_string(), (*l).to_string())).collect(),
+                            s.grid_spacing.get().clamp(0, 2).to_string(),
+                            |st: &mut AppState, id: &str| {
+                                if let Ok(v) = id.parse::<i64>() {
+                                    st.grid_spacing.set(v.clamp(0, 2));
+                                    *st.dialog_result.borrow_mut() = format!("网格间距: {} 已保存", ["紧凑", "舒适", "宽松"][st.grid_spacing.get().clamp(0, 2) as usize]);
+                                    let _ = save_ui_state(st);
+                                }
+                            })))
+                        .child(settings_row("缩略图缩放", lap_select("settings-grid-scaling".to_string(), ["适应整张照片", "裁剪填充", "拉伸填充"][s.grid_scaling.get().clamp(0, 2) as usize].to_string(), s.grid_scaling.get() != 1,
+                            ["适应整张照片", "裁剪填充", "拉伸填充"].iter().enumerate().map(|(i, l)| (i.to_string(), (*l).to_string())).collect(),
+                            s.grid_scaling.get().clamp(0, 2).to_string(),
+                            |st: &mut AppState, id: &str| {
+                                if let Ok(v) = id.parse::<i64>() {
+                                    st.grid_scaling.set(v.clamp(0, 2));
+                                    *st.dialog_result.borrow_mut() = format!("缩略图缩放: {} 已保存", ["适应整张照片", "裁剪填充", "拉伸填充"][st.grid_scaling.get().clamp(0, 2) as usize]);
+                                    let _ = save_ui_state(st);
+                                }
+                            })))
+                        .child(settings_row("缩略图圆角", lap_select("settings-grid-corners".to_string(), if s.grid_square_corners.get() { "直角".to_string() } else { "跟随主题".to_string() }, s.grid_square_corners.get(),
+                            vec![("theme".to_string(), "跟随主题".to_string()), ("square".to_string(), "直角".to_string())],
+                            if s.grid_square_corners.get() { "square" } else { "theme" }.to_string(),
+                            |st: &mut AppState, id: &str| {
+                                st.grid_square_corners.set(id == "square");
+                                *st.dialog_result.borrow_mut() = format!("缩略图圆角: {} 已保存", if st.grid_square_corners.get() { "直角" } else { "跟随主题" });
+                                let _ = save_ui_state(st);
+                            })))
+                        .child(settings_select_row(s, "网格样式", "grid_style", &["卡片", "平铺", "并排", "瀑布流"], ""))
+                        .child(settings_select_row(s, "主标签", "grid_label_primary", &["无", "文件名"], ""))
+                        .child(settings_select_row(s, "次标签", "grid_label_secondary", &["无", "名称", "尺寸"], ""))
+                        .child(settings_select_row(s, "缩略图徽标", "thumbnail_badge", &["无", "文件格式", "ISO", "快门", "光圈", "焦距", "曝光"], "（当前仅星标/收藏徽标）"))
                         .child(settings_toggle_row(s, "悬停信息提示", "hover_info_tooltip", ""))
-                        .child(settings_cycle_row(s, "预览位置", "preview_position", &["顶部", "底部", "左侧", "右侧"], ""))
+                        .child(settings_select_row(s, "预览位置", "preview_position", &["顶部", "底部", "左侧", "右侧"], ""))
                         .child(settings_section_header("地图"))
-                        .child(settings_cycle_row(s, "地图提供方", "map_provider", &["全局（离线瓦片）", "天地图（未联网）"], ""))
-                        .child(settings_cycle_row(s, "地图标记大小", "map_marker_size", &["小 48", "中 64", "大 88", "特大 120"], ""))
-                        .child(settings_cycle_row(s, "地图主题", "map_theme", &["标准", "卫星"], "（离线）"));
+                        .child(settings_select_row(s, "地图提供方", "map_provider", &["全球（默认）", "中国（天地图）"], ""))
+                        .child(settings_select_row(s, "地图标记大小", "map_marker_size", &["小", "中", "大", "特大"], ""))
+                        .child(settings_select_row(s, "地图主题", "map_theme", &["标准", "卫星"], "（离线）"));
                 }
                 2 => {
                     body = body
                         .child(settings_section_header("导航"))
-                        .child(settings_cycle_row(s, "鼠标滚轮", "mouse_wheel_mode", &["上一张/下一张", "缩放"], ""))
-                        .child(settings_row("幻灯片间隔", lap_pill("settings-slideshow-interval", format!("{} 秒", s.slideshow_interval_ms.get() / 1000), false, |st: &mut AppState, _| {
-                            let values = [1000u64, 3000, 5000, 10000, 30000, 60000];
-                            let cur = st.slideshow_interval_ms.get();
-                            let next = values.iter().copied().find(|v| *v > cur).unwrap_or(values[0]);
-                            st.slideshow_interval_ms.set(next);
-                            st.slideshow_next.set(0.0);
-                            *st.dialog_result.borrow_mut() = format!("幻灯片间隔: {} 秒 已保存", next / 1000);
-                            let _ = save_ui_state(st);
-                        })))
-                        .child(settings_cycle_row(s, "幻灯片过渡", "slideshow_transition", &["滑动", "淡入淡出", "无"], ""))
-                        .child(settings_cycle_row(s, "图像适应", "image_fit_mode", &["适应窗口", "仅缩小"], ""))
+                        .child(settings_select_row(s, "鼠标滚轮", "mouse_wheel_mode", &["上一张/下一张照片 (Ctrl 缩放)", "放大/缩小"], ""))
+                        .child(settings_row("幻灯片间隔", lap_select("settings-slideshow-interval".to_string(), format!("{} 秒", s.slideshow_interval_ms.get() / 1000), s.slideshow_interval_ms.get() != 1000,
+                            [1000u64, 3000, 5000, 10000, 30000, 60000].iter().enumerate().map(|(i, v)| (i.to_string(), format!("{} 秒", v / 1000))).collect(),
+                            [1000u64, 3000, 5000, 10000, 30000, 60000].iter().position(|v| *v == s.slideshow_interval_ms.get()).unwrap_or(0).to_string(),
+                            |st: &mut AppState, id: &str| {
+                                let values = [1000u64, 3000, 5000, 10000, 30000, 60000];
+                                let Some(&next) = id.parse::<usize>().ok().and_then(|i| values.get(i)) else { return };
+                                st.slideshow_interval_ms.set(next);
+                                st.slideshow_next.set(0.0);
+                                *st.dialog_result.borrow_mut() = format!("幻灯片间隔: {} 秒 已保存", next / 1000);
+                                let _ = save_ui_state(st);
+                            })))
+                        .child(settings_select_row(s, "幻灯片过渡", "slideshow_transition", &["滑动", "淡入淡出", "无"], ""))
+                        .child(settings_select_row(s, "图像适应", "image_fit_mode", &["适应窗口", "仅缩小"], ""))
                         .child(settings_section_header("显示"))
-                        .child(settings_row("查看器背景", lap_pill("settings-viewer-bg", ["主题", "黑色", "深灰", "中灰", "浅灰", "白色"][s.view_background.get() as usize].to_string(), s.view_background.get() != 0, |st: &mut AppState, _| {
-                            st.view_background.set((st.view_background.get() + 1) % 6);
-                            *st.dialog_result.borrow_mut() = format!("查看器背景: {} 已保存", ["主题", "黑色", "深灰", "中灰", "浅灰", "白色"][st.view_background.get() as usize]);
-                            let _ = save_ui_state(st);
-                        })))
+                        .child(settings_row("查看器背景", lap_select("settings-viewer-bg".to_string(), ["跟随主题", "黑色", "深灰色", "中灰色", "浅灰色", "白色"][s.view_background.get() as usize].to_string(), s.view_background.get() != 0,
+                            ["跟随主题", "黑色", "深灰色", "中灰色", "浅灰色", "白色"].iter().enumerate().map(|(i, l)| (i.to_string(), (*l).to_string())).collect(),
+                            (s.view_background.get() as usize).min(5).to_string(),
+                            |st: &mut AppState, id: &str| {
+                                if let Ok(v) = id.parse::<usize>() {
+                                    st.view_background.set((v.min(5)) as u8);
+                                    *st.dialog_result.borrow_mut() = format!("查看器背景: {} 已保存", ["跟随主题", "黑色", "深灰色", "中灰色", "浅灰色", "白色"][st.view_background.get() as usize]);
+                                    let _ = save_ui_state(st);
+                                }
+                            })))
                         .child(settings_row("原图预览", lap_pill("settings-viewer-original", if s.viewer_original_preview.get() { "开".to_string() } else { "关".to_string() }, s.viewer_original_preview.get(), |st: &mut AppState, _| {
                             st.viewer_original_preview.set(!st.viewer_original_preview.get());
                             *st.dialog_result.borrow_mut() = format!("原图预览: {} 已保存", if st.viewer_original_preview.get() { "开" } else { "关" });
                             let _ = save_ui_state(st);
                         })))
-                        .child(settings_cycle_row(s, "导航器显示", "navigator_view_mode", &["自动", "始终显示", "始终隐藏"], ""))
-                        .child(settings_cycle_row(s, "导航器大小", "navigator_view_size", &["160 px", "240 px", "320 px", "400 px"], ""))
+                        .child(settings_select_row(s, "导航器显示", "navigator_view_mode", &["自动", "总是显示", "总是隐藏"], ""))
+                        .child(settings_select_row(s, "导航器大小", "navigator_view_size", &["小 (160 px)", "中 (240 px)", "大 (320 px)", "特大 (400 px)"], ""))
                         .child(settings_toggle_row(s, "导航器清晰度网格", "navigator_sharpness_grid", ""))
                         .child(settings_section_header("视频"))
                         .child(settings_toggle_row(s, "自动播放视频", "auto_play_video", ""))
@@ -6734,9 +6873,9 @@ fn lap_dialog(s: &AppState) -> El {
                     body = body
                         .child(settings_section_header("配对文件"))
                         .child(settings_toggle_row(s, "分组 RAW+JPEG 配对", "group_raw_pairs", ""))
-                        .child(settings_cycle_row(s, "分组显示源", "raw_pair_display_source", &["JPEG", "RAW"], ""))
+                        .child(settings_select_row(s, "分组显示源", "raw_pair_display_source", &["JPEG", "RAW"], ""))
                         .child(settings_section_header("预览源"))
-                        .child(settings_cycle_row(s, "RAW 预览来源", "raw_preview_source", &["嵌入预览", "渲染预览", "提亮预览"], ""))
+                        .child(settings_select_row(s, "RAW 预览来源", "raw_preview_source", &["嵌入预览", "渲染预览", "提亮预览"], ""))
                         .child(ui_label("RAW 解码/渲染设置仅持久化；真实相机 RAW 夹具尚未入库，当前走已提取预览/代理路径。", 10.0, 400.0, ui_muted()));
                 }
                 4 => {
@@ -6774,11 +6913,11 @@ fn lap_dialog(s: &AppState) -> El {
                 5 => {
                     body = body
                         .child(settings_section_header("搜索模型"))
-                        .child(settings_cycle_row(s, "图像搜索模型", "image_search_model", &["默认（英文）", "多语言"], ""))
+                        .child(settings_select_row(s, "图像搜索模型", "image_search_model", &["默认（英文）", "多语言"], ""))
                         .child(ui_label(format!("多语言模型状态: {} (text_model_multilingual.onnx / tokenizer_multilingual.json)", if resource_models_dir().join("text_model_multilingual.onnx").is_file() && resource_models_dir().join("tokenizer_multilingual.json").is_file() { "已找到" } else { "未下载，语义搜索会报模型错误" }), 10.0, 400.0, ui_muted()))
-                        .child(settings_cycle_row(s, "相似阈值", "image_search_threshold", &["严格", "聚焦", "标准", "宽松"], ""))
+                        .child(settings_select_row(s, "相似阈值", "image_search_threshold", &["严格", "聚焦", "标准", "宽松"], ""))
                         .child(settings_section_header("相似图片"))
-                        .child(settings_cycle_row(s, "相似分组严格度", "similar_group_threshold", &["非常严格", "严格", "中等", "宽松"], ""))
+                        .child(settings_select_row(s, "相似分组严格度", "similar_group_threshold", &["极严格", "严格", "适中", "宽松"], ""))
                         .child(settings_row_el("相似扫描（前 400 个已嵌入文件）", lap_pill("similar-scan-run", "扫描相似".to_string(), false, |st: &mut AppState, _| {
                             let db = st.db_path.borrow().clone();
                             let idx = settings_extra_value(st, "similar_group_threshold").parse::<usize>().unwrap_or(1).min(lap_core::SIMILAR_GROUP_THRESHOLDS.len() - 1);
@@ -6790,7 +6929,7 @@ fn lap_dialog(s: &AppState) -> El {
                         })))
                         .child(settings_section_header("人物搜索"))
                         .child(settings_toggle_row(s, "启用人脸识别", "face_enabled", "（检测/嵌入后端已存在）"))
-                        .child(settings_cycle_row(s, "人脸聚类阈值", "face_cluster_threshold", &["很高", "高", "中", "低"], ""))
+                        .child(settings_select_row(s, "人脸聚类阈值", "face_cluster_threshold", &["极高 (严格)", "高", "中 (推荐)", "低 (宽松)"], ""))
                         .child(settings_row_el("重复与相似（内容哈希分组 + 相似组）", lap_pill("settings-dedup-open", "重复与相似".to_string(), false, |st: &mut AppState, _| open_dedup_dialog(st))))
                         .child(settings_section_header("智能相册（SHELL-10）：当前搜索必须是 `rule:` 规则"))
                         .child(row().w_full().h(34.0).px(10.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
@@ -6850,6 +6989,20 @@ fn lap_dialog(s: &AppState) -> El {
                             .child(ui_label("DB 路径", 13.0, 400.0, ui_text()))
                             .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
                                 .child(text_input(&s.settings_db_edit, TextStyle::new(10.5, 400.0)).w_full().label("数据库路径").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_db_edit)))
+                            .child(lap_pill("settings-db-browse", "选择…".to_string(), false, |st: &mut AppState, tx: &mut Tx| {
+                                let dir = st.db_path.borrow().parent().map(|p| p.to_path_buf());
+                                tx.open_folder(FileDialogOptions { title: "选择资料库所在文件夹".to_string(), directory: dir, ..Default::default() }, |st: &mut AppState, result, _| {
+                                    match result {
+                                        Ok(Some(p)) => {
+                                            let file_name = st.db_path.borrow().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "default.db".to_string());
+                                            st.settings_db_edit.text = p.join(file_name).to_string_lossy().into_owned();
+                                            *st.dialog_result.borrow_mut() = "已选择 DB 路径，点击应用切换".to_string();
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => *st.dialog_result.borrow_mut() = format!("无法打开目录选择: {e}"),
+                                    }
+                                });
+                            }))
                             .child(lap_pill("settings-db-apply", "应用".to_string(), false, |st: &mut AppState, _| {
                                 let value = st.settings_db_edit.text.trim().to_string();
                                 *st.dialog_result.borrow_mut() = match apply_db_path_live(st, &value) {
@@ -6864,6 +7017,19 @@ fn lap_dialog(s: &AppState) -> El {
                             .child(ui_label("缓存路径", 13.0, 400.0, ui_text()))
                             .child(row().h(30.0).grow(1.0).px(8.0).center_y().radius(8.0).fill(ui_control()).border(1.0, ui_border())
                                 .child(text_input(&s.settings_cache_edit, TextStyle::new(10.5, 400.0)).w_full().label("缩略图缓存路径").color(ui_text()).on_edit(|st: &mut AppState| &mut st.settings_cache_edit)))
+                            .child(lap_pill("settings-cache-browse", "选择…".to_string(), false, |st: &mut AppState, tx: &mut Tx| {
+                                let dir = state_cache_root(st).or_else(|| Some(rune_default_cache_dir()));
+                                tx.open_folder(FileDialogOptions { title: "选择缩略图缓存文件夹".to_string(), directory: dir, ..Default::default() }, |st: &mut AppState, result, _| {
+                                    match result {
+                                        Ok(Some(p)) => {
+                                            st.settings_cache_edit.text = p.to_string_lossy().into_owned();
+                                            *st.dialog_result.borrow_mut() = "已选择缓存路径，点击应用切换".to_string();
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => *st.dialog_result.borrow_mut() = format!("无法打开目录选择: {e}"),
+                                    }
+                                });
+                            }))
                             .child(lap_pill("settings-cache-apply", "应用".to_string(), false, |st: &mut AppState, _| {
                                 let value = st.settings_cache_edit.text.trim().to_string();
                                 *st.dialog_result.borrow_mut() = match apply_cache_path_live(st, &value) {
@@ -7399,10 +7565,16 @@ fn lap_dialog(s: &AppState) -> El {
                         col().gap(8.0)
                             .child(ui_label("官方 Lap 正在运行，退出后才能导入", 12.0, 400.0, ui_text()))
                             .child(ui_label(format!("来源：{}", info.source_dir.clone().unwrap_or_default()), 11.0, 400.0, ui_muted()))
+                            .child(ui_label(format!("DB 目录：{}", info.db_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "未知".to_string())), 11.0, 400.0, ui_muted()))
+                            .child(ui_label(format!("缓存目录：{}", info.thumbnail_root.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "未知".to_string())), 11.0, 400.0, ui_muted()))
+                            .child(official_import_browse_pill(info.source_dir.clone().map(PathBuf::from)))
                     } else if info.libraries.is_empty() {
                         col().gap(8.0)
                             .child(ui_label("本机未找到官方 Lap 资料库", 12.0, 400.0, ui_text()))
                             .child(ui_label(format!("来源：{}", info.source_dir.clone().unwrap_or_default()), 11.0, 400.0, ui_muted()))
+                            .child(ui_label(format!("DB 目录：{}", info.db_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "未知".to_string())), 11.0, 400.0, ui_muted()))
+                            .child(ui_label(format!("缓存目录：{}", info.thumbnail_root.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "未知".to_string())), 11.0, 400.0, ui_muted()))
+                            .child(official_import_browse_pill(info.source_dir.clone().map(PathBuf::from)))
                     } else {
                         let selected = s.official_import_selected.borrow().clone();
                         let all_selected = info.libraries.iter().all(|lib| selected.contains(&lib.id));
@@ -7410,6 +7582,7 @@ fn lap_dialog(s: &AppState) -> El {
                         list = list.child(row().w_full().gap(8.0).center_y()
                             .child(ui_label(format!("来源：{}", info.source_dir.clone().unwrap_or_default()), 11.0, 400.0, ui_muted()))
                             .child(rune::el().grow(1.0))
+                            .child(official_import_browse_pill(info.source_dir.clone().map(PathBuf::from)))
                             .child(lap_pill("official-import-select-all", if all_selected { "取消全选".to_string() } else { "全选".to_string() }, false, move |st: &mut AppState, _| {
                                 let all_selected = st.official_import_info.borrow().as_ref().is_some_and(|info| {
                                     info.libraries.iter().all(|lib| st.official_import_selected.borrow().contains(&lib.id))
@@ -7421,6 +7594,8 @@ fn lap_dialog(s: &AppState) -> El {
                                     *sel = info.libraries.iter().map(|lib| lib.id.clone()).collect();
                                 }
                             })));
+                        list = list.child(ui_label(format!("DB 目录：{}", info.db_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "未知".to_string())), 11.0, 400.0, ui_muted()));
+                        list = list.child(ui_label(format!("缓存目录：{}", info.thumbnail_root.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "未知".to_string())), 11.0, 400.0, ui_muted()));
                         for lib in &info.libraries {
                             let id = lib.id.clone();
                             let checked = selected.contains(&lib.id);
@@ -7501,7 +7676,7 @@ fn lap_dialog(s: &AppState) -> El {
             st.dialog.set(cancel_target);
             st.dialog_permanent_armed.set(false);
             if cancel_target == 4 {
-                *st.official_import_info.borrow_mut() = Some(official_lap_import_info());
+                *st.official_import_info.borrow_mut() = Some(official_import_info_for(st));
             }
         }));
     if dlg == 3 {
@@ -14162,6 +14337,7 @@ fn main() {
             dialog_result: RefCell::new(String::new()),
             official_import_info: RefCell::new(Some(official_lap_import_info())),
             official_import_selected: RefCell::new(std::collections::HashSet::new()),
+            official_import_source: RefCell::new(None),
             dialog_permanent_armed: Cell::new(false),
             db_path: Rc::new(RefCell::new(cli.db_path.clone())),
             op_path: Rc::new(cli.thumb_path.clone()),
@@ -14375,5 +14551,45 @@ mod settings_json_tests {
         assert!(!official_lap_process_matches(1, "lap-rune-bridge", 999));
         assert!(!official_lap_process_matches(1, "Lap", 1), "self pid must never match");
         assert!(!official_lap_process_matches(1, "Lap Helper", 999));
+    }
+
+    #[test]
+    fn chosen_source_dir_resolves_nondefault_db_and_cache() {
+        let root = std::env::temp_dir().join(format!("lap-rune-src-test-a-{}", std::process::id()));
+        let data = root.join("data");
+        let dbs = root.join("elsewhere/dbs");
+        let thumbs = root.join("elsewhere/thumbs");
+        std::fs::create_dir_all(&dbs).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(thumbs.join("default")).unwrap();
+        std::fs::write(dbs.join("default.db"), b"fixture").unwrap();
+        std::fs::write(
+            data.join("app-config.json"),
+            format!(
+                "{{\"db_storage_dir\":{},\"thumbnail_cache_dir\":{},\"libraries\":[{{\"id\":\"default\",\"name\":\"Chosen Library\"}}]}}",
+                json_quoted(&dbs.to_string_lossy()),
+                json_quoted(&thumbs.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        let info = official_lap_import_info_from(Some(&data));
+        assert_eq!(info.db_dir.as_deref(), Some(dbs.as_path()));
+        assert_eq!(info.thumbnail_root.as_deref(), Some(thumbs.as_path()));
+        assert_eq!(info.libraries.len(), 1);
+        assert_eq!(info.libraries[0].name, "Chosen Library");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chosen_db_dir_scans_libraries() {
+        let root = std::env::temp_dir().join(format!("lap-rune-src-test-b-{}", std::process::id()));
+        let dbs = root.join("dbs");
+        std::fs::create_dir_all(&dbs).unwrap();
+        std::fs::write(dbs.join("default.db"), b"fixture").unwrap();
+        let info = official_lap_import_info_from(Some(&dbs));
+        assert_eq!(info.db_dir.as_deref(), Some(dbs.as_path()));
+        assert_eq!(info.libraries.len(), 1);
+        assert_eq!(info.libraries[0].id, "default");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
